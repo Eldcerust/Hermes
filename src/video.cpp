@@ -1798,6 +1798,9 @@ namespace video {
       if (config.numRefFrames) {
         if (video_format[encoder_t::REF_FRAMES_RESTRICT]) {
           ctx->refs = config.numRefFrames;
+        } else if (encoder.name == "nvenc"sv) {
+          // Applied below as dpb_size.
+          BOOST_LOG(info) << "NVENC on this GPU cannot choose its reference frames; limiting its decoded picture buffer to "sv << config.numRefFrames << " instead."sv;
         } else {
           BOOST_LOG(warning) << "Client requested reference frame limit, but encoder doesn't support it!"sv;
         }
@@ -1929,6 +1932,14 @@ namespace video {
       }
       for (auto &option : (config.dynamicRange ? video_format.hdr_options : video_format.sdr_options)) {
         handle_option(option);
+      }
+      // NVENC without multiple-reference support (Pascal, such as a GTX 1060)
+      // refuses ctx->refs, so the client's limit was dropped and the stream
+      // used the driver's automatic picture buffer. dpb_size sets that buffer
+      // (maxNumRefFramesInDPB), which also caps the references, as Sunshine's
+      // own NVENC encoder does on these GPUs.
+      if (encoder.name == "nvenc"sv && config.numRefFrames > 0 && !video_format[encoder_t::REF_FRAMES_RESTRICT]) {
+        av_dict_set_int(&options, "dpb_size", config.numRefFrames, 0);
       }
       if (config::video.vaapi.quality >= 0 && encoder.name == "vaapi") {
         av_dict_set_int(&options, "quality", config::video.vaapi.quality, 0);

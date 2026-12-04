@@ -46,6 +46,7 @@ run `scripts/bump-version.sh <major|minor|patch>` — it moves everything under
 - Offer "Save order" after Alphabetize changes the app order, instead of sometimes reporting that the apps were already alphabetized.
 - Say on the Pairing page that unpairing a device ends any stream it had open, which Hermes already does, instead of telling the user to end it with Force Close. Show an error when the unpair request fails instead of reporting success.
 - Show the translated message when closing an app from the Apps page fails, instead of the raw `apps.close_failed` key.
+- NVENC on GPUs that cannot choose reference frames (Pascal, such as a GTX 1060) now honours the client's reference frame limit by limiting its decoded picture buffer. Before, Hermes logged "Client requested reference frame limit, but encoder doesn't support it!" and the stream used the driver's automatic buffer, which a TV decoder that expects one reference frame must then hold.
 - Answer a client's app artwork request with a 404 or 500 when the image is missing or can't be read, instead of a 200 reply with an invalid length and no image.
 - Look for the picture again when the plane KMS capture reads has been empty for a quarter of a second, as when Gamescope moves its output to another plane or the compositor restarts, instead of streaming a frozen picture until the client reconnects.
 - Allow touch and keyboard reordering of apps and make it possible to drop an app at either end of the list.
