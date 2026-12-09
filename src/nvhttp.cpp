@@ -484,10 +484,7 @@ namespace nvhttp {
     for (const auto &device : client_root.named_devices) {
       device->allow_direct_internet = false;
     }
-    cert_chain.clear();
-    for (auto &named_cert : client.named_devices) {
-      cert_chain.add(named_cert);
-    }
+    cert_chain.replace(client.named_devices);
 
     client_root = client;
   }
