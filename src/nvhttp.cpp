@@ -330,7 +330,9 @@ namespace nvhttp {
     return commands;
   }
 
-  void save_state() {
+  bool save_state() {
+    std::lock_guard state_file_lock {http::state_file_mutex};
+
     nlohmann::json root = nlohmann::json::object();
     // If the state file exists, try to read it.
     if (fs::exists(config::nvhttp.file_state)) {
@@ -339,7 +341,7 @@ namespace nvhttp {
         in >> root;
       } catch (std::exception &e) {
         BOOST_LOG(error) << "Couldn't read "sv << config::nvhttp.file_state << ": "sv << e.what();
-        return;
+        return false;
       }
     }
 
@@ -394,13 +396,21 @@ namespace nvhttp {
 
     root["root"]["named_devices"] = named_cert_nodes;
 
+    std::string contents;
     try {
-      std::ofstream out(config::nvhttp.file_state);
-      out << root.dump(4);  // Pretty-print with an indent of 4 spaces.
+      contents = root.dump(4);  // Pretty-print with an indent of 4 spaces.
     } catch (std::exception &e) {
-      BOOST_LOG(error) << "Couldn't write "sv << config::nvhttp.file_state << ": "sv << e.what();
-      return;
+      BOOST_LOG(error) << "Couldn't serialize "sv << config::nvhttp.file_state << ": "sv << e.what();
+      return false;
     }
+
+    // Replace the file atomically so a failed write can't truncate the paired devices.
+    if (!file_handler::write_file_atomic(config::nvhttp.file_state, contents)) {
+      BOOST_LOG(error) << "Couldn't write "sv << config::nvhttp.file_state;
+      return false;
+    }
+
+    return true;
   }
 
   void load_state() {
@@ -489,18 +499,24 @@ namespace nvhttp {
     client_root = client;
   }
 
-  void add_authorized_client(const p_named_cert_t& named_cert_p) {
+  bool add_authorized_client(const p_named_cert_t& named_cert_p) {
     client_t &client = client_root;
     client.named_devices.push_back(named_cert_p);
+
+    if (!config::sunshine.flags[config::flag::FRESH_STATE]) {
+      if (!save_state()) {
+        // A pairing that can't be stored would silently disappear on restart. Refuse it.
+        std::erase(client.named_devices, named_cert_p);
+        return false;
+      }
+      load_state();
+    }
 
 #if defined HERMES_TRAY && HERMES_TRAY >= 1
     system_tray::update_tray_paired(named_cert_p->name);
 #endif
 
-    if (!config::sunshine.flags[config::flag::FRESH_STATE]) {
-      save_state();
-      load_state();
-    }
+    return true;
   }
 
   std::shared_ptr<rtsp_stream::launch_session_t> make_launch_session(bool host_audio, bool input_only, const args_t &args, const crypto::named_cert_t* named_cert_p) {
@@ -800,7 +816,10 @@ namespace nvhttp {
 
       // Keep sess alive until the single remove_session() below. Erasing it
       // here made that later cleanup dereference a destroyed map value.
-      add_authorized_client(named_cert_p);
+      if (!add_authorized_client(named_cert_p)) {
+        tree.put("root.paired", 0);
+        BOOST_LOG(error) << "Pairing refused: couldn't save the paired device"sv;
+      }
     } else {
       tree.put("root.paired", 0);
       BOOST_LOG(warning) << "Pair attempt failed due to same_hash: " << same_hash << ", verify: " << verify;
@@ -2513,7 +2532,10 @@ namespace nvhttp {
     client_t client;
     client_root = client;
     cert_chain.clear();
-    save_state();
+    if (!save_state()) {
+      // Revocation stays in effect for this run; report that it isn't persisted.
+      throw state_save_error {"Couldn't save paired devices; the change will be lost on restart"};
+    }
     load_state();
   }
 
@@ -2577,7 +2599,9 @@ namespace nvhttp {
         if (allow_direct_internet.has_value()) {
           named_cert_p->allow_direct_internet = *allow_direct_internet;
         }
-        save_state();
+        if (!save_state()) {
+          throw state_save_error {"Couldn't save paired devices; the change will be lost on restart"};
+        }
         return true;
       }
     }
@@ -2598,8 +2622,14 @@ namespace nvhttp {
       }
     }
 
-    save_state();
-    load_state();
+    const bool saved = save_state();
+    if (saved) {
+      load_state();
+    } else {
+      // Don't reload the old file: that would restore the removed device. Keep the
+      // removal in effect for this run and drop its certificate now.
+      cert_chain.replace(client.named_devices);
+    }
 
     if (removed) {
       auto session = rtsp_stream::find_session(uuid);
@@ -2610,6 +2640,10 @@ namespace nvhttp {
       if (client.named_devices.empty()) {
         proc::proc.terminate();
       }
+    }
+
+    if (!saved) {
+      throw state_save_error {"Couldn't save paired devices; the change will be lost on restart"};
     }
 
     return removed;

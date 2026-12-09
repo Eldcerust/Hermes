@@ -806,6 +806,26 @@ namespace confighttp {
 
 
   /**
+   * @brief Report that a paired-device change couldn't be saved to disk.
+   * @param response The HTTP response object.
+   * @param error The persistence failure.
+   */
+  void send_state_save_error(resp_https_t response, const nvhttp::state_save_error &error) {
+    constexpr SimpleWeb::StatusCode code = SimpleWeb::StatusCode::server_error_internal_server_error;
+    nlohmann::json tree;
+    tree["status_code"] = static_cast<int>(code);
+    tree["status"] = false;
+    tree["error"] = error.what();
+    tree["message"] = error.what();
+    SimpleWeb::CaseInsensitiveMultimap headers;
+    headers.emplace("Content-Type", "application/json");
+    headers.emplace("X-Frame-Options", "DENY");
+    headers.emplace("Content-Security-Policy", "frame-ancestors 'none';");
+
+    response->write(code, tree.dump(), headers);
+  }
+
+  /**
    * @brief Validate the request content type and send bad request when mismatch.
    * @param response The HTTP response object.
    * @param request The HTTP request object.
@@ -1595,6 +1615,9 @@ namespace confighttp {
         allow_direct_internet
       );
       send_response(response, output_tree);
+    } catch (const nvhttp::state_save_error &e) {
+      BOOST_LOG(error) << "Update Client: "sv << e.what();
+      send_state_save_error(response, e);
     } catch (std::exception &e) {
       BOOST_LOG(warning) << "Update Client: "sv << e.what();
       bad_request(response, request, e.what());
@@ -1630,6 +1653,9 @@ namespace confighttp {
       std::string uuid = input_tree.value("uuid", "");
       output_tree["status"] = nvhttp::unpair_client(uuid);
       send_response(response, output_tree);
+    } catch (const nvhttp::state_save_error &e) {
+      BOOST_LOG(error) << "Unpair: "sv << e.what();
+      send_state_save_error(response, e);
     } catch (std::exception &e) {
       BOOST_LOG(warning) << "Unpair: "sv << e.what();
       bad_request(response, request, e.what());
@@ -1650,7 +1676,14 @@ namespace confighttp {
 
     print_req(request);
 
-    nvhttp::erase_all_clients();
+    try {
+      nvhttp::erase_all_clients();
+    } catch (const nvhttp::state_save_error &e) {
+      BOOST_LOG(error) << "Unpair all: "sv << e.what();
+      proc::proc.terminate();
+      send_state_save_error(response, e);
+      return;
+    }
     proc::proc.terminate();
     nlohmann::json output_tree;
     output_tree["status"] = true;
