@@ -43,4 +43,21 @@ namespace nvhttp {
     return nullptr;
   }
 
+  /**
+   * @brief The paired-client record a request was authorized with, if any.
+   * @details Requests carry it in their untyped `userp` slot.
+   */
+  inline crypto::p_named_cert_t request_client(const std::shared_ptr<void> &userp) {
+    return std::static_pointer_cast<const crypto::named_cert_t>(userp);
+  }
+
+  /**
+   * @brief Attach a paired-client record to a request.
+   * @details `userp` is a `std::shared_ptr<void>`, which can't hold a pointer to
+   * const. The record stays immutable: it is only read back through request_client().
+   */
+  inline void set_request_client(std::shared_ptr<void> &userp, crypto::p_named_cert_t client) {
+    userp = std::const_pointer_cast<crypto::named_cert_t>(std::move(client));
+  }
+
 }  // namespace nvhttp

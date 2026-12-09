@@ -111,10 +111,17 @@ namespace crypto {
     bool enable_legacy_ordering;
     bool allow_client_commands;
     bool always_use_virtual_display;
-    std::atomic_bool allow_direct_internet {false};  ///< Shared by HTTPS and pending RTSP sessions.
+    bool allow_direct_internet {false};
   };
 
-  using p_named_cert_t = std::shared_ptr<named_cert_t>;
+  /**
+   * @brief A published paired-device record.
+   * @details Records are immutable once they are in the registry: an edit publishes
+   * a new record in place of the old one, so a thread that holds a record always
+   * sees one consistent version of it. Build new records through a mutable
+   * std::shared_ptr<named_cert_t> before publishing them.
+   */
+  using p_named_cert_t = std::shared_ptr<const named_cert_t>;
 
   /**
    * @brief Hashes the given plaintext using SHA-256.
@@ -152,7 +159,7 @@ namespace crypto {
     cert_chain_t(const cert_chain_t &) = delete;
     cert_chain_t &operator=(const cert_chain_t &) = delete;
 
-    void add(p_named_cert_t& named_cert_p);
+    void add(const p_named_cert_t &named_cert_p);
 
     void clear();
 

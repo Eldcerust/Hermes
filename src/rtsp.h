@@ -140,6 +140,23 @@ namespace rtsp_stream {
   int stop_device_sessions(const std::string_view &uuid, bool internet_only);
 
   /**
+   * @brief Apply a device's new name and permissions to every stream it runs.
+   * @return The number of streams updated.
+   */
+  int update_device_sessions(const std::string_view &uuid, const std::string &name, crypto::PERM perm);
+
+  /**
+   * @brief Re-authorize a pending launch against the device's current record.
+   * @details The launch was authorized at /launch. Before the stream is admitted,
+   * the device must still be paired, still allowed to view, and still approved
+   * for direct Internet access when it connected from outside the local network.
+   * On success the launch carries the current record and its permissions.
+   * Launches from the Web UI carry no paired client and are always allowed.
+   * @return False when the launch must be refused.
+   */
+  bool refresh_launch_authorization(launch_session_t &session);
+
+  /**
    * @brief Get the number of active sessions.
    * @return Count of active sessions.
    */

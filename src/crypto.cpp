@@ -33,7 +33,7 @@ namespace crypto {
     return _certs;
   }
 
-  void cert_chain_t::add(p_named_cert_t& named_cert_p) {
+  void cert_chain_t::add(const p_named_cert_t &named_cert_p) {
     // Build the store outside the lock; only the publish step is serialized.
     auto entry = make_entry(named_cert_p);
 

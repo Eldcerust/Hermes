@@ -773,6 +773,25 @@ namespace rtsp_stream {
       return false;
     }
 
+    int update_device_sessions(const std::string_view &uuid, const std::string &name, crypto::PERM perm) {
+      std::vector<std::shared_ptr<stream::session_t>> matched;
+      {
+        auto lg = _session_slots.lock();
+        for (const auto &slot : *_session_slots) {
+          if (slot && stream::session::uuid_match(*slot, uuid)) {
+            matched.push_back(slot);
+          }
+        }
+      }
+
+      // Revoking view permission stops the stream, which waits, so this runs
+      // after the list is unlocked.
+      for (const auto &session : matched) {
+        stream::session::update_device_info(*session, name, perm);
+      }
+      return static_cast<int>(matched.size());
+    }
+
     int stop_device_sessions(const std::string_view &uuid, bool internet_only) {
       std::vector<std::shared_ptr<stream::session_t>> matched;
       {
@@ -835,6 +854,10 @@ namespace rtsp_stream {
 
   bool cancel_pending_launch(const std::string_view &uuid) {
     return server.cancel_pending_launch(uuid);
+  }
+
+  int update_device_sessions(const std::string_view &uuid, const std::string &name, crypto::PERM perm) {
+    return server.update_device_sessions(uuid, name, perm);
   }
 
   int stop_device_sessions(const std::string_view &uuid, bool internet_only) {
@@ -1174,20 +1197,22 @@ namespace rtsp_stream {
     respond(sock, session, &seqn, 200, "OK", req->sequenceNumber, {});
   }
 
-  /**
-   * @brief Whether the device that launched may still stream from where it connected.
-   * @details It must still be paired, and approved for direct Internet access when
-   * it connected from outside the local network. Launches from the Web UI carry no
-   * paired client.
-   */
-  bool launch_still_authorized(const launch_session_t &session) {
+  bool refresh_launch_authorization(launch_session_t &session) {
     if (!session.paired_client) {
       return true;
     }
-    if (!nvhttp::current_paired_client(session.paired_client.get())) {
+    auto current = nvhttp::current_paired_client(session.paired_client.get());
+    if (!current) {
       return false;
     }
-    return !session.internet_route || session.paired_client->allow_direct_internet.load();
+    // The launch was authorized with the record current at /launch. Carry the
+    // record current now, and its permissions, into the stream.
+    session.paired_client = current;
+    session.perm = current->perm;
+    if (!(current->perm & crypto::PERM::_allow_view)) {
+      return false;
+    }
+    return !session.internet_route || current->allow_direct_internet;
   }
 
   void cmd_announce(rtsp_server_t *server, tcp::socket &sock, launch_session_t &session, msg_t &&req) {
@@ -1498,7 +1523,7 @@ namespace rtsp_stream {
     const auto peer_address = sock.remote_endpoint().address();
     // Revoking direct Internet access later ends the streams classified here.
     session.internet_route = !net::paired_client_origin_allowed(false, peer_address);
-    if (!launch_still_authorized(session)) {
+    if (!refresh_launch_authorization(session)) {
       respond(sock, session, &option, 403, "Forbidden", req->sequenceNumber, {});
       return;
     }
@@ -1555,10 +1580,15 @@ namespace rtsp_stream {
 
     // A revocation that found this session before it was running could not
     // stop it. Check again now that it can be stopped.
-    if (!launch_still_authorized(session)) {
+    if (!refresh_launch_authorization(session)) {
       stream::session::graceful_stop(*stream_session);
       respond(sock, session, &option, 403, "Forbidden", req->sequenceNumber, {});
       return;
+    }
+    if (session.paired_client) {
+      // An edit made while the stream started may have missed it. Apply the
+      // permissions read just now.
+      stream::session::update_device_info(*stream_session, session.paired_client->name, session.perm);
     }
 
     respond(sock, session, &option, 200, "OK", req->sequenceNumber, {});

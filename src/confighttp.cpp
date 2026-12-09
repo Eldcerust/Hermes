@@ -58,6 +58,7 @@
 #include "logging.h"
 #include "network.h"
 #include "nvhttp.h"
+#include "paired_client_registry.h"
 #include "platform/common.h"
 #include "process.h"
 #include "rtsp.h"
@@ -1845,18 +1846,18 @@ namespace confighttp {
     response->write(status, output.dump(), headers);
   }
 
-  std::shared_ptr<crypto::named_cert_t> authenticate_hestia_paired_client(const resp_https_t &response, const req_https_t &request) {
+  crypto::p_named_cert_t authenticate_hestia_paired_client(const resp_https_t &response, const req_https_t &request) {
     // The handshake verified the certificate once, and keep-alive carries that
     // record to every later request on the connection. Authorize with the
     // current record instead: the device may have been unpaired or had its
     // permissions changed since. Handlers read request->userp after this.
-    auto client = nvhttp::current_paired_client(std::static_pointer_cast<crypto::named_cert_t>(request->userp).get());
-    request->userp = client;
+    auto client = nvhttp::current_paired_client(nvhttp::request_client(request->userp).get());
+    nvhttp::set_request_client(request->userp, client);
     if (!client) {
       send_hestia_error(response, SimpleWeb::StatusCode::client_error_unauthorized, "unauthorized", "A paired client certificate is required");
       return {};
     }
-    if (!net::paired_client_origin_allowed(client->allow_direct_internet.load(), request->remote_endpoint().address())) {
+    if (!net::paired_client_origin_allowed(client->allow_direct_internet, request->remote_endpoint().address())) {
       send_hestia_error(response, SimpleWeb::StatusCode::client_error_forbidden, "wan_access_disabled", "Direct Internet connections are disabled for this device in Hermes Device Management.");
       return {};
     }
@@ -2060,7 +2061,7 @@ namespace confighttp {
         send_hestia_error(response, SimpleWeb::StatusCode::client_error_bad_request, "unsupported_feature", "Gamescope is not available on this host");
         return;
       }
-      const auto client = std::static_pointer_cast<crypto::named_cert_t>(request->userp);
+      const auto client = nvhttp::request_client(request->userp);
       nvhttp::store_hestia_session_prepare(client->uuid, {
         .virtual_display = virtual_display["enabled"].get<bool>(),
         .width = stream["requested_width"].get<int>(),
@@ -2112,7 +2113,7 @@ namespace confighttp {
       return;
     }
 
-    const auto client = std::static_pointer_cast<crypto::named_cert_t>(request->userp);
+    const auto client = nvhttp::request_client(request->userp);
     nvhttp::clear_hestia_session_prepare(client->uuid);
     const bool stopped = nvhttp::find_and_stop_session(client->uuid, true);
     BOOST_LOG(debug) << "[HestiaAPI] session stop requested by client=" << client->uuid
@@ -2549,7 +2550,7 @@ namespace confighttp {
     if (!authenticate_hestia_client(response, request, crypto::PERM::view, "stream info")) {
       return;
     }
-    const auto client = std::static_pointer_cast<crypto::named_cert_t>(request->userp);
+    const auto client = nvhttp::request_client(request->userp);
 
     const auto readiness = video::last_capture_readiness();
     nlohmann::json body {{"ok", true}, {"readiness", nullptr}};
@@ -4557,7 +4558,7 @@ fi')CLIP";
 
       crypto::p_named_cert_t client;
       if (nvhttp::verify_paired_client_certificate(certificate.get(), client)) {
-        request->userp = std::move(client);
+        nvhttp::set_request_client(request->userp, std::move(client));
       } else {
         BOOST_LOG(info) << "[HestiaAPI] unpaired client certificate rejected";
       }

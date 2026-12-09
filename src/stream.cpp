@@ -481,7 +481,8 @@ namespace stream {
     bool session_scoped_virtual_display {false};
     std::string display_name;
     uuid_util::uuid_t display_guid {};
-    crypto::PERM permission;
+    // Updated from the Web UI thread while the control stream reads it.
+    std::atomic<crypto::PERM> permission;
 
     std::list<crypto::command_entry_t> do_cmds;
     std::list<crypto::command_entry_t> undo_cmds;
@@ -1295,13 +1296,13 @@ namespace stream {
         std::copy(payload.end() - 16, payload.end(), std::begin(iv));
       }
 
-      input::passthrough(session->input, std::move(plaintext), session->permission);
+      input::passthrough(session->input, std::move(plaintext), session->permission.load());
     });
 
     server->map(packetTypes[IDX_EXEC_SERVER_CMD], [server](session_t *session, const std::string_view &payload) {
       BOOST_LOG(debug) << "type [IDX_EXEC_SERVER_CMD]"sv;
 
-      if (!(session->permission & crypto::PERM::server_cmd)) {
+      if (!(session->permission.load() & crypto::PERM::server_cmd)) {
         BOOST_LOG(debug) << "Permission Exec Server Cmd deined for [" << session->device_name << "]";
         return;
       }
@@ -1339,7 +1340,7 @@ namespace stream {
     server->map(packetTypes[IDX_SET_CLIPBOARD], [server](session_t *session, const std::string_view &payload) {
       BOOST_LOG(info) << "type [IDX_SET_CLIPBOARD]: "sv << payload << " size: " << payload.size();
 
-      if (!(session->permission & crypto::PERM::clipboard_set)) {
+      if (!(session->permission.load() & crypto::PERM::clipboard_set)) {
         BOOST_LOG(debug) << "Permission Clipboard Set deined for [" << session->device_name << "]";
         return;
       }
@@ -1348,7 +1349,7 @@ namespace stream {
     server->map(packetTypes[IDX_FILE_TRANSFER_NONCE_REQUEST], [server](session_t *session, const std::string_view &payload) {
       BOOST_LOG(info) << "type [IDX_FILE_TRANSFER_NONCE_REQUEST]: "sv << payload << " size: " << payload.size();
 
-      if (!(session->permission & crypto::PERM::file_upload)) {
+      if (!(session->permission.load() & crypto::PERM::file_upload)) {
         BOOST_LOG(debug) << "Permission File Upload deined for [" << session->device_name << "]";
         return;
       }
@@ -1410,7 +1411,7 @@ namespace stream {
       // IDX_INPUT_DATA callback will attempt to decrypt unencrypted data, therefore we need pass it directly
       if (type == packetTypes[IDX_INPUT_DATA]) {
         plaintext.erase(std::begin(plaintext), std::begin(plaintext) + 4);
-        input::passthrough(session->input, std::move(plaintext), session->permission);
+        input::passthrough(session->input, std::move(plaintext), session->permission.load());
       } else {
         server->call(type, session, next_payload, true);
       }
@@ -2495,7 +2496,7 @@ namespace stream {
     }
 
     bool update_device_info(session_t& session, const std::string& name, const crypto::PERM& newPerm) {
-      session.permission = newPerm;
+      session.permission.store(newPerm);
       if (!(newPerm & crypto::PERM::_allow_view)) {
         BOOST_LOG(debug) << "Session: View permission revoked for [" << session.device_name << "], disconnecting...";
         session.termination_reason.store(termination_reason_e::PERMISSION_REVOKED, std::memory_order_relaxed);
@@ -2505,9 +2506,10 @@ namespace stream {
 
       BOOST_LOG(debug) << "Session: Permission updated for [" << session.device_name << "]";
 
+      // The stream threads read device_name without a lock, so a new name
+      // applies to the device's next stream.
       if (session.device_name != name) {
-        BOOST_LOG(debug) << "Session: Device name changed from [" << session.device_name << "] to [" << name << "]";
-        session.device_name = name;
+        BOOST_LOG(debug) << "Session: Device name changed from [" << session.device_name << "] to [" << name << "]; it applies to the next stream";
       }
 
       return false;

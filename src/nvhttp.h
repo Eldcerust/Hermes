@@ -119,6 +119,27 @@ namespace nvhttp {
    */
   crypto::p_named_cert_t current_paired_client(const crypto::named_cert_t *verified);
 
+  /**
+   * @brief Pair a device: add its record to the registry and save it.
+   * @details The first device paired with the server gets full permission.
+   * @param named_cert_p The new record. It is published, and not changed again, once added.
+   * @return False when the record couldn't be saved; the pairing is refused.
+   */
+  bool add_authorized_client(std::shared_ptr<crypto::named_cert_t> named_cert_p);
+
+  /**
+   * @brief Load the paired devices from the state file, as at startup.
+   * @details Revocations that an earlier run couldn't save are read from the
+   * journal beside the state file and applied over it.
+   */
+  void load_state();
+
+  /**
+   * @brief Try again to save revocations that an earlier save couldn't store.
+   * @return True when nothing is pending any more.
+   */
+  bool retry_pending_state_save();
+
   struct hestia_session_prepare_t {
     bool virtual_display = false;
     int width = 0;
