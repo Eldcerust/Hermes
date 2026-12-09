@@ -8445,8 +8445,8 @@ namespace VDISPLAY {
     return {true, nullptr};
   }
 
-  static bool wait_for_hermes_scanout_color(int capture_fd, bool hdr) {
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds {1500};
+  static bool wait_for_hermes_scanout_color(int capture_fd, bool hdr, std::chrono::milliseconds timeout = std::chrono::milliseconds {1500}) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
     do {
       hermes_kms::color_t color;
       uint32_t fourcc = 0;
@@ -8557,6 +8557,20 @@ namespace VDISPLAY {
     // Wait for frame-associated metadata before encoder probing reads it.
     if (wait_for_hermes_scanout_color(capture_fd, hdr)) {
       BOOST_LOG(info) << "[VDISPLAY/KScreen] " << output << " scanout confirmed " << (hdr ? "HDR" : "SDR");
+      return true;
+    }
+    // The first launch after the host sat idle can miss that window while the
+    // next launch, seconds later, confirms in well under 100 ms. A desktop in
+    // power saving does not draw, so count this as user activity, ask KScreen
+    // to light the outputs, and give the scanout one more, longer chance
+    // before failing the launch.
+    BOOST_LOG(info) << "[VDISPLAY/KScreen] " << output << " has not shown a " << (hdr ? "HDR" : "SDR")
+                    << " frame yet; waking the desktop and waiting again.";
+    simulate_user_activity();
+    kscreen::run_layout_command("kscreen-doctor --dpms on");
+    if (wait_for_hermes_scanout_color(capture_fd, hdr, std::chrono::milliseconds {3000})) {
+      BOOST_LOG(info) << "[VDISPLAY/KScreen] " << output << " scanout confirmed " << (hdr ? "HDR" : "SDR")
+                      << " after waking the desktop";
       return true;
     }
     BOOST_LOG(error) << "[VDISPLAY/KScreen] " << output << " did not commit the requested "
