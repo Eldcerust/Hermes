@@ -472,6 +472,8 @@ namespace stream {
     std::uint32_t isolated_runtime_owner_id {};
     std::string device_name;
     std::string device_uuid;
+    /// Classified at RTSP admission, before the session is listed; never changes.
+    bool internet_route {false};
     bool isolated_session {false};
     std::string isolated_runtime_id;
     std::string isolated_seat_id;
@@ -2511,6 +2513,16 @@ namespace stream {
       return false;
     }
 
+    bool internet_route(const session_t &session) {
+      return session.internet_route;
+    }
+
+    void revoke_internet_access(session_t &session) {
+      BOOST_LOG(info) << "Session: Direct Internet access revoked for [" << session.device_name << "], disconnecting...";
+      session.termination_reason.store(termination_reason_e::PERMISSION_REVOKED, std::memory_order_relaxed);
+      graceful_stop(session);
+    }
+
     std::atomic<termination_reason_e> last_termination_reason_v {termination_reason_e::UNKNOWN};
 
     // Reconnection/termination observability. Updated once per session-end (the
@@ -2860,6 +2872,7 @@ namespace stream {
       session->device_name = launch_session.device_name;
       session->video.client_name = launch_session.device_name;
       session->device_uuid = launch_session.unique_id;
+      session->internet_route = launch_session.internet_route;
       session->permission = launch_session.perm;
       session->isolated_session = launch_session.isolated_session;
       session->isolated_runtime_owner_id = launch_session.isolated_runtime_owner_id;

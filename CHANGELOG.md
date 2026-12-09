@@ -20,6 +20,8 @@ run `scripts/bump-version.sh <major|minor|patch>` — it moves everything under
 - Save an app's Exit Timeout of 0 as 0, which closes the app immediately, instead of replacing it with the 5 second default.
 - Keep device names that contain parentheses, such as "Steam Deck (OLED)", when Hermes restarts. Devices with the same name are still told apart with " (2)", " (3)" and so on.
 - Offer "Save order" after Alphabetize changes the app order, instead of sometimes reporting that the apps were already alphabetized.
+- Withdraw a device's access as soon as it is unpaired: HTTPS connections it already had open are refused on their next request, and its pending launch and streams end. Permission changes also apply to connections that are already open.
+- Turning off a device's direct Internet permission ends its streams over the Internet, and leaves its streams on the local network running.
 - Answer a client's app artwork request with a 404 or 500 when the image is missing or can't be read, instead of a 200 reply with an invalid length and no image.
 - Allow touch and keyboard reordering of apps and make it possible to drop an app at either end of the list.
 - Keep a requested SDR stream in SDR when the login screen hands a Hermes-KMS display to KDE Plasma.

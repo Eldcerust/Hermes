@@ -74,7 +74,7 @@ namespace stream {
       HANDSHAKE_FAILED,  ///< Video/audio handshake never completed
       PROTOCOL_ERROR,  ///< Malformed/failed control-stream exchange
       SERVER_STOPPED,  ///< Host stopped the session (API stop, shutdown)
-      PERMISSION_REVOKED,  ///< View permission was revoked mid-session
+      PERMISSION_REVOKED,  ///< View or direct Internet permission was revoked mid-session
     };
 
     std::string_view termination_reason_str(termination_reason_e reason);
@@ -121,6 +121,10 @@ namespace stream {
     bool uuid_match(const session_t& session, const std::string_view& uuid);
     bool isolated(const session_t &session);
     bool update_device_info(session_t& session, const std::string& name, const crypto::PERM& newPerm);
+    /// Whether the client streams from outside the local network, as RTSP admission classified it.
+    bool internet_route(const session_t &session);
+    /// End a stream whose device lost its direct Internet permission.
+    void revoke_internet_access(session_t &session);
     int start(session_t &session, const std::string &addr_string);
     void stop(session_t &session, termination_reason_e reason = termination_reason_e::UNKNOWN);
     void graceful_stop(session_t& session);

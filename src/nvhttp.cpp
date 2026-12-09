@@ -35,6 +35,7 @@
 #include "logging.h"
 #include "network.h"
 #include "nvhttp.h"
+#include "paired_client_registry.h"
 #include "platform/common.h"
 #include "process.h"
 #include "rtsp.h"
@@ -230,6 +231,10 @@ namespace nvhttp {
   // server threads. Helpers can remove a session while the caller holds this.
   std::recursive_mutex pair_session_mutex;
   client_t client_root;
+  // Every HTTPS request re-resolves its client against client_root, from the
+  // GameStream and the Hestia API server threads, while the Web UI thread pairs,
+  // unpairs and edits devices. Recursive: save_state() runs inside edits.
+  std::recursive_mutex client_root_mutex;
   std::atomic<uint32_t> session_id_counter;
 
   uint32_t launch_count() {
@@ -353,6 +358,7 @@ namespace nvhttp {
     root["root"] = nlohmann::json::object();
     root["root"]["uniqueid"] = http::unique_id;
 
+    std::lock_guard client_lock {client_root_mutex};
     client_t &client = client_root;
     nlohmann::json named_cert_nodes = nlohmann::json::array();
 
@@ -490,6 +496,7 @@ namespace nvhttp {
       }
     }
 
+    std::lock_guard client_lock {client_root_mutex};
     // A pending RTSP launch may still hold a record from the old chain.
     // Require a fresh authorized launch on WAN after its record is replaced.
     for (const auto &device : client_root.named_devices) {
@@ -501,13 +508,18 @@ namespace nvhttp {
   }
 
   bool add_authorized_client(const p_named_cert_t& named_cert_p) {
-    client_t &client = client_root;
-    client.named_devices.push_back(named_cert_p);
+    {
+      std::lock_guard client_lock {client_root_mutex};
+      client_root.named_devices.push_back(named_cert_p);
+    }
 
     if (!config::sunshine.flags[config::flag::FRESH_STATE]) {
       if (!save_state()) {
         // A pairing that can't be stored would silently disappear on restart. Refuse it.
-        std::erase(client.named_devices, named_cert_p);
+        {
+          std::lock_guard client_lock {client_root_mutex};
+          std::erase(client_root.named_devices, named_cert_p);
+        }
         return false;
       }
       load_state();
@@ -847,9 +859,50 @@ namespace nvhttp {
     return (crypto::named_cert_t*)request->userp.get();
   }
 
+  void write_unauthorized(resp_https_t response, req_https_t request) {
+    pt::ptree tree;
+    tree.put("root.<xmlattr>.status_code"s, 401);
+    tree.put("root.<xmlattr>.query"s, request->path);
+    tree.put("root.<xmlattr>.status_message"s, "The client is not authorized. Certificate verification failed."s);
+    std::ostringstream data;
+    pt::write_xml(data, tree);
+    response->write(data.str());
+    response->close_connection_after_response = true;
+  }
+
+  /**
+   * @brief Authorize this request with the client's current registry record.
+   * @details The handshake verified the client once, and keep-alive carries that
+   * record to every later request on the connection. Swap it for the current one,
+   * so handlers see permission changes, and drop it once the device is unpaired,
+   * so the connection loses its authorization with it.
+   * @return False when the client is no longer paired.
+   */
+  bool refresh_verified_cert(const req_https_t &request) {
+    auto current = current_paired_client(get_verified_cert(request));
+    const bool paired = current != nullptr;
+    request->userp = std::move(current);
+    return paired;
+  }
+
+  template <class Handler>
+  auto require_paired_client(Handler handler) {
+    return [handler = std::move(handler)](resp_https_t response, req_https_t request) {
+      if (!refresh_verified_cert(request)) {
+        write_unauthorized(response, request);
+        return;
+      }
+      handler(response, request);
+    };
+  }
+
   template <class Handler>
   auto require_paired_client_origin(Handler handler) {
     return [handler = std::move(handler)](resp_https_t response, req_https_t request) {
+      if (!refresh_verified_cert(request)) {
+        write_unauthorized(response, request);
+        return;
+      }
       if (net::paired_client_origin_allowed(get_verified_cert(request)->allow_direct_internet.load(), request->remote_endpoint().address())) {
         handler(response, request);
         return;
@@ -1325,8 +1378,9 @@ namespace nvhttp {
 
   nlohmann::json get_all_clients() {
     nlohmann::json named_cert_nodes = nlohmann::json::array();
-    client_t &client = client_root;
     std::list<std::string> connected_uuids = rtsp_stream::get_all_session_uuids();
+    std::lock_guard client_lock {client_root_mutex};
+    client_t &client = client_root;
 
     for (auto &named_cert : client.named_devices) {
       nlohmann::json named_cert_node;
@@ -2339,6 +2393,14 @@ namespace nvhttp {
     return certificate != nullptr && cert_chain.verify(certificate, named_cert_out) == nullptr;
   }
 
+  p_named_cert_t current_paired_client(const crypto::named_cert_t *verified) {
+    if (!verified) {
+      return nullptr;
+    }
+    std::lock_guard client_lock {client_root_mutex};
+    return find_current_paired_client(client_root.named_devices, *verified);
+  }
+
   void store_hestia_session_prepare(const std::string &client_uuid, hestia_session_prepare_t prepare) {
     std::lock_guard lock(pending_hestia_session_prepares_mutex);
     pending_hestia_session_prepares[client_uuid] = {
@@ -2435,23 +2497,10 @@ namespace nvhttp {
       return true;
     };
 
-    https_server.on_verify_failed = [](resp_https_t resp, req_https_t req) {
-      pt::ptree tree;
-      auto g = util::fail_guard([&]() {
-        std::ostringstream data;
-
-        pt::write_xml(data, tree);
-        resp->write(data.str());
-        resp->close_connection_after_response = true;
-      });
-
-      tree.put("root.<xmlattr>.status_code"s, 401);
-      tree.put("root.<xmlattr>.query"s, req->path);
-      tree.put("root.<xmlattr>.status_message"s, "The client is not authorized. Certificate verification failed."s);
-    };
+    https_server.on_verify_failed = write_unauthorized;
 
     https_server.default_resource["GET"] = not_found<SunshineHTTPS>;
-    https_server.resource["^/serverinfo$"]["GET"] = serverinfo<SunshineHTTPS>;
+    https_server.resource["^/serverinfo$"]["GET"] = require_paired_client(serverinfo<SunshineHTTPS>);
     https_server.resource["^/pair$"]["GET"] = pair<SunshineHTTPS>;
     https_server.resource["^/applist$"]["GET"] = require_paired_client_origin(applist);
     https_server.resource["^/appasset$"]["GET"] = require_paired_client_origin(appasset);
@@ -2525,19 +2574,44 @@ namespace nvhttp {
     return one_time_pin;
   }
 
+  /**
+   * @brief Withdraw what an unpaired device was still allowed to do.
+   * @details Its HTTPS connections lose their authorization on their next request.
+   * A launch waiting for its RTSP handshake would still be admitted from a local
+   * address, and a stream already running keeps going, so end both here.
+   */
+  void revoke_unpaired_device(const std::string &uuid) {
+    rtsp_stream::cancel_pending_launch(uuid);
+    clear_hestia_session_prepare(uuid);
+    rtsp_stream::stop_device_sessions(uuid, false);
+  }
+
   void
   erase_all_clients() {
-    for (const auto &device : client_root.named_devices) {
-      device->allow_direct_internet = false;
+    std::vector<std::string> removed;
+    {
+      std::lock_guard client_lock {client_root_mutex};
+      for (const auto &device : client_root.named_devices) {
+        device->allow_direct_internet = false;
+        removed.push_back(device->uuid);
+      }
+      client_t client;
+      client_root = client;
+      cert_chain.clear();
     }
-    client_t client;
-    client_root = client;
-    cert_chain.clear();
-    if (!save_state()) {
+    const bool saved = save_state();
+    if (saved) {
+      load_state();
+    }
+
+    for (const auto &uuid : removed) {
+      revoke_unpaired_device(uuid);
+    }
+
+    if (!saved) {
       // Revocation stays in effect for this run; report that it isn't persisted.
       throw state_save_error {"Couldn't save paired devices; the change will be lost on restart"};
     }
-    load_state();
   }
 
   void stop_session(stream::session_t& session, bool graceful) {
@@ -2584,42 +2658,66 @@ namespace nvhttp {
   ) {
     find_and_udpate_session_info(uuid, name, newPerm);
 
-    client_t &client = client_root;
-    auto it = client.named_devices.begin();
-    for (; it != client.named_devices.end(); ++it) {
-      auto named_cert_p = *it;
-      if (named_cert_p->uuid == uuid) {
-        named_cert_p->name = name;
-        named_cert_p->display_mode = display_mode;
-        named_cert_p->perm = newPerm;
-        named_cert_p->do_cmds = do_cmds;
-        named_cert_p->undo_cmds = undo_cmds;
-        named_cert_p->enable_legacy_ordering = enable_legacy_ordering;
-        named_cert_p->allow_client_commands = allow_client_commands;
-        named_cert_p->always_use_virtual_display = always_use_virtual_display;
-        if (allow_direct_internet.has_value()) {
-          named_cert_p->allow_direct_internet = *allow_direct_internet;
+    bool updated = false;
+    {
+      std::lock_guard client_lock {client_root_mutex};
+      client_t &client = client_root;
+      auto it = client.named_devices.begin();
+      for (; it != client.named_devices.end(); ++it) {
+        auto named_cert_p = *it;
+        if (named_cert_p->uuid == uuid) {
+          named_cert_p->name = name;
+          named_cert_p->display_mode = display_mode;
+          named_cert_p->perm = newPerm;
+          named_cert_p->do_cmds = do_cmds;
+          named_cert_p->undo_cmds = undo_cmds;
+          named_cert_p->enable_legacy_ordering = enable_legacy_ordering;
+          named_cert_p->allow_client_commands = allow_client_commands;
+          named_cert_p->always_use_virtual_display = always_use_virtual_display;
+          if (allow_direct_internet.has_value()) {
+            named_cert_p->allow_direct_internet = *allow_direct_internet;
+          }
+          updated = true;
+          break;
         }
-        if (!save_state()) {
-          throw state_save_error {"Couldn't save paired devices; the change will be lost on restart"};
-        }
-        return true;
       }
     }
 
-    return false;
+    // The record is shared with HTTPS requests and pending launches, so new
+    // requests and RTSP admission from the Internet already see the change.
+    // A stream already running over the Internet has to be ended; the device's
+    // local streams are left alone.
+    if (!updated) {
+      return false;
+    }
+
+    const bool saved = save_state();
+
+    if (allow_direct_internet == false) {
+      rtsp_stream::stop_device_sessions(uuid, true);
+    }
+
+    if (!saved) {
+      throw state_save_error {"Couldn't save paired devices; the change will be lost on restart"};
+    }
+
+    return true;
   }
 
   bool unpair_client(const std::string_view uuid) {
     bool removed = false;
-    client_t &client = client_root;
-    for (auto it = client.named_devices.begin(); it != client.named_devices.end();) {
-      if ((*it)->uuid == uuid) {
-        (*it)->allow_direct_internet = false;
-        it = client.named_devices.erase(it);
-        removed = true;
-      } else {
-        ++it;
+    bool none_left = false;
+    {
+      std::lock_guard client_lock {client_root_mutex};
+      client_t &client = client_root;
+      for (auto it = client.named_devices.begin(); it != client.named_devices.end();) {
+        if ((*it)->uuid == uuid) {
+          (*it)->allow_direct_internet = false;
+          it = client.named_devices.erase(it);
+          removed = true;
+        } else {
+          ++it;
+        }
       }
     }
 
@@ -2629,16 +2727,18 @@ namespace nvhttp {
     } else {
       // Don't reload the old file: that would restore the removed device. Keep the
       // removal in effect for this run and drop its certificate now.
-      cert_chain.replace(client.named_devices);
+      std::lock_guard client_lock {client_root_mutex};
+      cert_chain.replace(client_root.named_devices);
     }
 
     if (removed) {
-      auto session = rtsp_stream::find_session(uuid);
-      if (session) {
-        stop_session(*session, true);
-      }
+      revoke_unpaired_device(std::string {uuid});
 
-      if (client.named_devices.empty()) {
+      {
+        std::lock_guard client_lock {client_root_mutex};
+        none_left = client_root.named_devices.empty();
+      }
+      if (none_left) {
         proc::proc.terminate();
       }
     }

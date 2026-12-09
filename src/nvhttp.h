@@ -109,6 +109,16 @@ namespace nvhttp {
    */
   bool verify_paired_client_certificate(X509 *certificate, crypto::p_named_cert_t &named_cert_out);
 
+  /**
+   * @brief Re-resolve a client verified at the TLS handshake against the current registry.
+   * @details HTTP keep-alive serves later requests on a connection with the record
+   * verified at its handshake. Authorize every request with the record returned here,
+   * which reflects unpairing and permission changes made since.
+   * @param verified The record the connection was verified with, or nullptr.
+   * @return The current record, or nullptr when the client is no longer paired.
+   */
+  crypto::p_named_cert_t current_paired_client(const crypto::named_cert_t *verified);
+
   struct hestia_session_prepare_t {
     bool virtual_display = false;
     int width = 0;

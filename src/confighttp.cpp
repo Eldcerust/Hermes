@@ -1846,7 +1846,12 @@ namespace confighttp {
   }
 
   std::shared_ptr<crypto::named_cert_t> authenticate_hestia_paired_client(const resp_https_t &response, const req_https_t &request) {
-    auto client = std::static_pointer_cast<crypto::named_cert_t>(request->userp);
+    // The handshake verified the certificate once, and keep-alive carries that
+    // record to every later request on the connection. Authorize with the
+    // current record instead: the device may have been unpaired or had its
+    // permissions changed since. Handlers read request->userp after this.
+    auto client = nvhttp::current_paired_client(std::static_pointer_cast<crypto::named_cert_t>(request->userp).get());
+    request->userp = client;
     if (!client) {
       send_hestia_error(response, SimpleWeb::StatusCode::client_error_unauthorized, "unauthorized", "A paired client certificate is required");
       return {};

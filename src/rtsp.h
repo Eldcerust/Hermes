@@ -51,6 +51,8 @@ namespace rtsp_stream {
     std::string unique_id;
     crypto::PERM perm;
     std::shared_ptr<const crypto::named_cert_t> paired_client;
+    /// Set at RTSP admission: the client connected from outside the local network.
+    bool internet_route {false};
 
     bool input_only;
     bool host_audio;
@@ -127,6 +129,15 @@ namespace rtsp_stream {
    * other client's handshake.
    */
   bool cancel_pending_launch(const std::string_view &uuid);
+
+  /**
+   * @brief Gracefully end a device's streams.
+   * @param uuid The device.
+   * @param internet_only End only the streams it runs from outside the local
+   *        network, because it lost its direct Internet permission.
+   * @return The number of streams asked to end.
+   */
+  int stop_device_sessions(const std::string_view &uuid, bool internet_only);
 
   /**
    * @brief Get the number of active sessions.
