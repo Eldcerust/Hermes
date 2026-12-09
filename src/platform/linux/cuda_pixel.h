@@ -93,4 +93,49 @@ namespace cuda::pixel {
     return static_cast<std::uint16_t>(code << 6);
   }
 
+  /**
+   * The chroma byte the original 8-bit BGRA to NV12 kernel writes for a 2x2
+   * block, from the unorm U or V of its four pixels.
+   *
+   * That kernel scales chroma by 256. At full range a saturated primary comes
+   * out slightly above 1.0, so the average can reach 256, which a plain store
+   * into a byte wraps to 0 on the GPU (red and blue turn green). Clamp it.
+   */
+  CUDA_PIXEL_FN std::uint8_t nv12_chroma_sample(float lt, float rt, float lb, float rb) {
+    return static_cast<std::uint8_t>(quantize((lt * 256.0f + lb * 256.0f + rt * 256.0f + rb * 256.0f) * 0.25f, 255));
+  }
+
+  /// Where a captured image lands in the output frame.
+  struct letterbox_t {
+    int width, height;  ///< Size of the picture in output pixels.
+    int offset_x, offset_y;  ///< Top-left corner of the picture.
+    float scale;  ///< Captured pixels per output pixel.
+  };
+
+  /**
+   * Fit a captured image into the output frame, keeping its aspect ratio and
+   * centring it.
+   *
+   * The offsets are rounded down to even values. NV12 and P010 store one
+   * interleaved U,V pair for every two pixels, and the kernels write each pair
+   * at the pixel's x plus the offset, so an odd offset puts every pair one
+   * sample off and swaps U and V (red and blue).
+   */
+  CUDA_PIXEL_FN letterbox_t letterbox(int in_width, int in_height, int out_width, int out_height) {
+    const float scale_x = out_width / (float) in_width;
+    const float scale_y = out_height / (float) in_height;
+    const float scalar = scale_x < scale_y ? scale_x : scale_y;
+    const float out_width_f = in_width * scalar;
+    const float out_height_f = in_height * scalar;
+
+    letterbox_t fit;
+    fit.width = static_cast<int>(out_width_f);
+    fit.height = static_cast<int>(out_height_f);
+    // Always positive, so truncation rounds down.
+    fit.offset_x = static_cast<int>((out_width - out_width_f) / 2) & ~1;
+    fit.offset_y = static_cast<int>((out_height - out_height_f) / 2) & ~1;
+    fit.scale = 1.0f / scalar;
+    return fit;
+  }
+
 }  // namespace cuda::pixel
