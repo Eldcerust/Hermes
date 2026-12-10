@@ -143,7 +143,7 @@ namespace rtsp_stream {
    * @brief Apply a device's new name and permissions to every stream it runs.
    * @return The number of streams updated.
    */
-  int update_device_sessions(const std::string_view &uuid, const std::string &name, crypto::PERM perm);
+  int update_device_sessions(const std::string_view &uuid, const std::string &name, crypto::PERM perm, std::uint32_t revision);
 
   /**
    * @brief Re-authorize a pending launch against the device's current record.

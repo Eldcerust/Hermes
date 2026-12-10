@@ -120,7 +120,13 @@ namespace stream {
     std::string uuid(const session_t& session);
     bool uuid_match(const session_t& session, const std::string_view& uuid);
     bool isolated(const session_t &session);
-    bool update_device_info(session_t& session, const std::string& name, const crypto::PERM& newPerm);
+    /**
+     * @brief Apply a device's new name and permissions to a stream.
+     * @param revision The revision of the registry record they came from. An
+     *        update older than the one the stream already has is ignored.
+     * @return True when the stream was stopped because view permission was revoked.
+     */
+    bool update_device_info(session_t& session, const std::string& name, const crypto::PERM& newPerm, std::uint32_t revision);
     /// Whether the client streams from outside the local network, as RTSP admission classified it.
     bool internet_route(const session_t &session);
     /// End a stream whose device lost its direct Internet permission.

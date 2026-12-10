@@ -5,6 +5,7 @@
 #include "../tests_common.h"
 
 #include <atomic>
+#include <functional>
 #include <filesystem>
 #include <fstream>
 #include <set>
@@ -308,12 +309,109 @@ TEST_F(PairedDeviceRegistryTest, GrantingAccessDoesNotWriteAJournal) {
   restore_state_file(old_contents);
 }
 
-TEST_F(PairedDeviceRegistryTest, AnUnreadableJournalKeepsEveryDeviceOffTheInternet) {
+TEST_F(PairedDeviceRegistryTest, AnUnreadableJournalFailsClosed) {
   ASSERT_TRUE(nvhttp::add_authorized_client(make_device("phone", true)));
+  ASSERT_TRUE(nvhttp::add_authorized_client(make_device("tablet")));
   std::ofstream(journal_path()) << "{ not json";
 
   nvhttp::load_state();
+  for (const auto *uuid : {"phone", "tablet"}) {
+    const auto device = current(uuid);
+    ASSERT_NE(device, nullptr) << uuid;
+    EXPECT_EQ(device->perm, crypto::PERM::_no) << uuid;
+    EXPECT_FALSE(device->allow_direct_internet) << uuid;
+  }
+  // Kept for inspection, out of the way of the next save.
+  EXPECT_FALSE(fs::exists(journal_path()));
+  EXPECT_TRUE(fs::exists(journal_path() + ".unreadable"));
+
+  // The save stores the lockout; permissions come back only when granted again.
+  EXPECT_TRUE(nvhttp::retry_pending_state_save());
+  nvhttp::load_state();
+  EXPECT_EQ(current("phone")->perm, crypto::PERM::_no);
+  ASSERT_TRUE(edit_device("phone", "phone", crypto::PERM::_default));
+  EXPECT_EQ(current("phone")->perm, crypto::PERM::_default);
+}
+
+TEST_F(PairedDeviceRegistryTest, AJournalWithAnUnknownEntryFailsClosed) {
+  ASSERT_TRUE(nvhttp::add_authorized_client(make_device("phone")));
+  std::ofstream(journal_path()) << R"({"revocations": [{"type": "something-new", "uuid": "phone", "cert": "phone-cert"}]})";
+
+  nvhttp::load_state();
+  EXPECT_EQ(current("phone")->perm, crypto::PERM::_no);
+}
+
+TEST_F(PairedDeviceRegistryTest, AnAllDevicesEntryWrittenAfterAFailedSaveSurvivesARestart) {
+  ASSERT_TRUE(nvhttp::add_authorized_client(make_device("phone")));
+  std::ofstream(journal_path()) << "{ not json";
+  // Startup can't read the journal...
+  nvhttp::load_state();
+  ASSERT_EQ(current("phone")->perm, crypto::PERM::_no);
+  // ...and then can't save either.
+  const auto old_contents = break_state_file();
+  EXPECT_FALSE(nvhttp::retry_pending_state_save());
+  // A later revocation rewrites the journal; the lockout must stay in it.
+  EXPECT_THROW(nvhttp::unpair_client("anchor"), nvhttp::state_save_error);
+
+  restore_state_file(old_contents);
+  nvhttp::load_state();
   ASSERT_NE(current("phone"), nullptr);
-  EXPECT_FALSE(current("phone")->allow_direct_internet);
-  EXPECT_EQ(current("phone")->perm, crypto::PERM::_all);
+  EXPECT_EQ(current("phone")->perm, crypto::PERM::_no);
+  EXPECT_EQ(current("anchor"), nullptr);
+}
+
+namespace {
+  std::string save_error_message(const std::function<void()> &change) {
+    try {
+      change();
+    } catch (const nvhttp::state_save_error &e) {
+      return e.what();
+    }
+    return {};
+  }
+}  // namespace
+
+TEST_F(PairedDeviceRegistryTest, SaveErrorsSayWhetherTheChangeSurvivesARestart) {
+  ASSERT_TRUE(nvhttp::add_authorized_client(make_device("phone")));
+  ASSERT_TRUE(nvhttp::add_authorized_client(make_device("tablet")));
+  ASSERT_TRUE(edit_device("tablet", "tablet", crypto::PERM::_default));
+  const auto old_contents = break_state_file();
+
+  // A revocation the journal holds.
+  EXPECT_NE(save_error_message([] { nvhttp::unpair_client("phone"); }).find("stays in effect after a restart"), std::string::npos);
+
+  // A grant isn't journaled.
+  EXPECT_NE(save_error_message([] { edit_device("tablet", "tablet", crypto::PERM::_all); }).find("will be lost on restart"), std::string::npos);
+
+  // A revocation the journal couldn't hold either.
+  fs::remove(journal_path());
+  fs::create_directory(journal_path());
+  EXPECT_NE(save_error_message([] { edit_device("tablet", "tablet", crypto::PERM::_default); }).find("or record the change for a restart"), std::string::npos);
+
+  fs::remove_all(journal_path());
+  restore_state_file(old_contents);
+}
+
+TEST_F(PairedDeviceRegistryTest, EveryPublishedRecordHasANewerRevision) {
+  ASSERT_TRUE(nvhttp::add_authorized_client(make_device("phone")));
+  const auto first = current("phone")->revision;
+  ASSERT_TRUE(edit_device("phone", "phone", crypto::PERM::_default));
+  const auto second = current("phone")->revision;
+  EXPECT_GT(second, first);
+  nvhttp::load_state();
+  EXPECT_GT(current("phone")->revision, second);
+}
+
+TEST_F(PairedDeviceRegistryTest, PendingLaunchCarriesTheRevisionOfTheRecordItRead) {
+  ASSERT_TRUE(nvhttp::add_authorized_client(make_device("phone")));
+
+  rtsp_stream::launch_session_t launch;
+  launch.paired_client = current("phone");
+  launch.perm = crypto::PERM::_all;
+  const auto at_launch = launch.paired_client->revision;
+
+  ASSERT_TRUE(edit_device("phone", "phone", crypto::PERM::_default));
+  ASSERT_TRUE(rtsp_stream::refresh_launch_authorization(launch));
+  EXPECT_GT(launch.paired_client->revision, at_launch);
+  EXPECT_EQ(launch.paired_client->revision, current("phone")->revision);
 }

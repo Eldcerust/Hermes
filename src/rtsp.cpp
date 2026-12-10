@@ -773,7 +773,7 @@ namespace rtsp_stream {
       return false;
     }
 
-    int update_device_sessions(const std::string_view &uuid, const std::string &name, crypto::PERM perm) {
+    int update_device_sessions(const std::string_view &uuid, const std::string &name, crypto::PERM perm, std::uint32_t revision) {
       std::vector<std::shared_ptr<stream::session_t>> matched;
       {
         auto lg = _session_slots.lock();
@@ -787,7 +787,7 @@ namespace rtsp_stream {
       // Revoking view permission stops the stream, which waits, so this runs
       // after the list is unlocked.
       for (const auto &session : matched) {
-        stream::session::update_device_info(*session, name, perm);
+        stream::session::update_device_info(*session, name, perm, revision);
       }
       return static_cast<int>(matched.size());
     }
@@ -856,8 +856,8 @@ namespace rtsp_stream {
     return server.cancel_pending_launch(uuid);
   }
 
-  int update_device_sessions(const std::string_view &uuid, const std::string &name, crypto::PERM perm) {
-    return server.update_device_sessions(uuid, name, perm);
+  int update_device_sessions(const std::string_view &uuid, const std::string &name, crypto::PERM perm, std::uint32_t revision) {
+    return server.update_device_sessions(uuid, name, perm, revision);
   }
 
   int stop_device_sessions(const std::string_view &uuid, bool internet_only) {
@@ -1587,8 +1587,9 @@ namespace rtsp_stream {
     }
     if (session.paired_client) {
       // An edit made while the stream started may have missed it. Apply the
-      // permissions read just now.
-      stream::session::update_device_info(*stream_session, session.paired_client->name, session.perm);
+      // record read just now; if an edit has meanwhile applied a newer one,
+      // its revision keeps this from overwriting it.
+      stream::session::update_device_info(*stream_session, session.paired_client->name, session.perm, session.paired_client->revision);
     }
 
     respond(sock, session, &option, 200, "OK", req->sequenceNumber, {});

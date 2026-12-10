@@ -40,6 +40,7 @@ extern "C" {
 #include "platform/common.h"
 #include "process.h"
 #include "session_activity_counter.h"
+#include "session_permission.h"
 #include "stream.h"
 #include "stream_history.h"
 #include "sync.h"
@@ -481,8 +482,8 @@ namespace stream {
     bool session_scoped_virtual_display {false};
     std::string display_name;
     uuid_util::uuid_t display_guid {};
-    // Updated from the Web UI thread while the control stream reads it.
-    std::atomic<crypto::PERM> permission;
+    // Updated from the Web UI and RTSP threads while the control stream reads it.
+    session_permission_t permission;
 
     std::list<crypto::command_entry_t> do_cmds;
     std::list<crypto::command_entry_t> undo_cmds;
@@ -1296,13 +1297,13 @@ namespace stream {
         std::copy(payload.end() - 16, payload.end(), std::begin(iv));
       }
 
-      input::passthrough(session->input, std::move(plaintext), session->permission.load());
+      input::passthrough(session->input, std::move(plaintext), session->permission.get());
     });
 
     server->map(packetTypes[IDX_EXEC_SERVER_CMD], [server](session_t *session, const std::string_view &payload) {
       BOOST_LOG(debug) << "type [IDX_EXEC_SERVER_CMD]"sv;
 
-      if (!(session->permission.load() & crypto::PERM::server_cmd)) {
+      if (!(session->permission.get() & crypto::PERM::server_cmd)) {
         BOOST_LOG(debug) << "Permission Exec Server Cmd deined for [" << session->device_name << "]";
         return;
       }
@@ -1340,7 +1341,7 @@ namespace stream {
     server->map(packetTypes[IDX_SET_CLIPBOARD], [server](session_t *session, const std::string_view &payload) {
       BOOST_LOG(info) << "type [IDX_SET_CLIPBOARD]: "sv << payload << " size: " << payload.size();
 
-      if (!(session->permission.load() & crypto::PERM::clipboard_set)) {
+      if (!(session->permission.get() & crypto::PERM::clipboard_set)) {
         BOOST_LOG(debug) << "Permission Clipboard Set deined for [" << session->device_name << "]";
         return;
       }
@@ -1349,7 +1350,7 @@ namespace stream {
     server->map(packetTypes[IDX_FILE_TRANSFER_NONCE_REQUEST], [server](session_t *session, const std::string_view &payload) {
       BOOST_LOG(info) << "type [IDX_FILE_TRANSFER_NONCE_REQUEST]: "sv << payload << " size: " << payload.size();
 
-      if (!(session->permission.load() & crypto::PERM::file_upload)) {
+      if (!(session->permission.get() & crypto::PERM::file_upload)) {
         BOOST_LOG(debug) << "Permission File Upload deined for [" << session->device_name << "]";
         return;
       }
@@ -1411,7 +1412,7 @@ namespace stream {
       // IDX_INPUT_DATA callback will attempt to decrypt unencrypted data, therefore we need pass it directly
       if (type == packetTypes[IDX_INPUT_DATA]) {
         plaintext.erase(std::begin(plaintext), std::begin(plaintext) + 4);
-        input::passthrough(session->input, std::move(plaintext), session->permission.load());
+        input::passthrough(session->input, std::move(plaintext), session->permission.get());
       } else {
         server->call(type, session, next_payload, true);
       }
@@ -2495,8 +2496,13 @@ namespace stream {
       return session.isolated_session;
     }
 
-    bool update_device_info(session_t& session, const std::string& name, const crypto::PERM& newPerm) {
-      session.permission.store(newPerm);
+    bool update_device_info(session_t& session, const std::string& name, const crypto::PERM& newPerm, std::uint32_t revision) {
+      // The Web UI and a starting stream can both apply a record; whichever
+      // carries the newer revision wins, in whatever order they arrive.
+      if (!session.permission.apply(newPerm, revision)) {
+        BOOST_LOG(debug) << "Session: Ignoring an older permission update for [" << session.device_name << "]";
+        return false;
+      }
       if (!(newPerm & crypto::PERM::_allow_view)) {
         BOOST_LOG(debug) << "Session: View permission revoked for [" << session.device_name << "], disconnecting...";
         session.termination_reason.store(termination_reason_e::PERMISSION_REVOKED, std::memory_order_relaxed);
@@ -2875,7 +2881,10 @@ namespace stream {
       session->video.client_name = launch_session.device_name;
       session->device_uuid = launch_session.unique_id;
       session->internet_route = launch_session.internet_route;
-      session->permission = launch_session.perm;
+      session->permission.reset(
+        launch_session.perm,
+        launch_session.paired_client ? launch_session.paired_client->revision : 0
+      );
       session->isolated_session = launch_session.isolated_session;
       session->isolated_runtime_owner_id = launch_session.isolated_runtime_owner_id;
       session->isolated_runtime_id = launch_session.isolated_runtime_id;

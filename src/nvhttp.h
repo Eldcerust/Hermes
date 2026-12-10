@@ -411,7 +411,7 @@ namespace nvhttp {
    * @param[in]  name     New name
    * @param[in]  newPerm  New permission
    */
-  void update_session_info(stream::session_t& session, const std::string& name, const crypto::PERM newPerm);
+  void update_session_info(stream::session_t& session, const std::string& name, const crypto::PERM newPerm, std::uint32_t revision);
 
   /**
    * @brief      Finds and udpate session information.
@@ -420,7 +420,7 @@ namespace nvhttp {
    * @param[in]  name     New name
    * @param[in]  newPerm  New permission
    */
-  bool find_and_udpate_session_info(const std::string& uuid, const std::string& name, const crypto::PERM newPerm);
+  bool find_and_udpate_session_info(const std::string& uuid, const std::string& name, const crypto::PERM newPerm, std::uint32_t revision);
 
   /**
    * @brief      Update device info

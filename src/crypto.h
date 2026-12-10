@@ -112,6 +112,9 @@ namespace crypto {
     bool allow_client_commands;
     bool always_use_virtual_display;
     bool allow_direct_internet {false};
+    /// Set when the record is published. A later record for the same device
+    /// has a higher revision, so a stream can tell a newer change from an older one.
+    std::uint32_t revision {0};
   };
 
   /**
