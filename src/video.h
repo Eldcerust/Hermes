@@ -358,6 +358,16 @@ namespace video {
 
   using packet_t = std::unique_ptr<packet_raw_t>;
 
+  /// Supply the existing HDR10 reference peak when mastering primaries are
+  /// known and the display did not report a peak.
+  inline bool apply_mastering_peak_fallback(SS_HDR_METADATA &metadata) {
+    if (metadata.maxDisplayLuminance != 0 || metadata.displayPrimaries[0].x == 0) {
+      return false;
+    }
+    metadata.maxDisplayLuminance = 1000;
+    return true;
+  }
+
   struct hdr_info_raw_t {
     explicit hdr_info_raw_t(bool enabled):
         enabled {enabled},

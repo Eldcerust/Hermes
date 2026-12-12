@@ -13,6 +13,7 @@ extern "C" {
 
 #include <src/platform/common.h>
 #include <src/platform/linux/hermes_kms_color.h>
+#include <src/video.h>
 
 namespace {
   using namespace VDISPLAY::hermes_kms;
@@ -145,4 +146,20 @@ TEST(HermesColor, PackedPqUsesExactP010RangeAndAveragesChroma) {
     EXPECT_EQ(y[4], 0xff);
     EXPECT_EQ(uv[4], 0xff);
   }
+}
+
+TEST(HermesColor, SharesTheReferenceMasteringPeakWhenPrimariesAreKnown) {
+  SS_HDR_METADATA metadata {};
+  EXPECT_FALSE(video::apply_mastering_peak_fallback(metadata));
+  EXPECT_EQ(metadata.maxDisplayLuminance, 0);
+
+  metadata.displayPrimaries[0].x = 35400;
+  metadata.maxContentLightLevel = 400;
+  EXPECT_TRUE(video::apply_mastering_peak_fallback(metadata));
+  EXPECT_EQ(metadata.maxDisplayLuminance, 1000);
+  EXPECT_EQ(metadata.maxContentLightLevel, 400);
+
+  metadata.maxDisplayLuminance = 600;
+  EXPECT_FALSE(video::apply_mastering_peak_fallback(metadata));
+  EXPECT_EQ(metadata.maxDisplayLuminance, 600);
 }
