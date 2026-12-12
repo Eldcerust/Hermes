@@ -41,6 +41,8 @@ run `scripts/bump-version.sh <major|minor|patch>` — it moves everything under
 - Save an app's Exit Timeout of 0 as 0, which closes the app immediately, instead of replacing it with the 5 second default.
 - Keep device names that contain parentheses, such as "Steam Deck (OLED)", when Hermes restarts. Devices with the same name are still told apart with " (2)", " (3)" and so on.
 - Offer "Save order" after Alphabetize changes the app order, instead of sometimes reporting that the apps were already alphabetized.
+- Say on the Pairing page that unpairing a device ends any stream it had open, which Hermes already does, instead of telling the user to end it with Force Close. Show an error when the unpair request fails instead of reporting success.
+- Show the translated message when closing an app from the Apps page fails, instead of the raw `apps.close_failed` key.
 - Answer a client's app artwork request with a 404 or 500 when the image is missing or can't be read, instead of a 200 reply with an invalid length and no image.
 - Allow touch and keyboard reordering of apps and make it possible to drop an app at either end of the list.
 - Keep a requested SDR stream in SDR when the login screen hands a Hermes-KMS display to KDE Plasma.

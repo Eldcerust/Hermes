@@ -447,7 +447,6 @@
     "unpair_all_success": "Minden eszköz nincs párosítva.",
     "unpair_desc": "Távolítsa el a párosított eszközöket. Az aktív munkamenettel rendelkező, különállóan nem párosított eszközök továbbra is kapcsolatban maradnak, de nem tudnak munkamenetet indítani vagy folytatni.",
     "unpair_single_no_devices": "Nincsenek párosított eszközök.",
-    "unpair_single_success": "Előfordulhat azonban, hogy az eszköz(ök) még mindig aktív munkamenetben van(nak). A fenti \"Force Close\" (Bezárás kikényszerítése) gomb segítségével fejezze be a nyitott munkameneteket.",
     "unpair_single_unknown": "Ismeretlen kliens",
     "unpair_title": "Eszközök párosításának feloldása"
   },

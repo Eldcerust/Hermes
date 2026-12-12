@@ -447,7 +447,6 @@
     "unpair_all_success": "已取消配對所有裝置。",
     "unpair_desc": "刪除已配對的裝置。未配對的裝置若有使用中的工作階段，將保持連線，但無法啟動或恢復工作階段。",
     "unpair_single_no_devices": "沒有已配對的裝置。",
-    "unpair_single_success": "然而，該裝置仍可能處於使用中的工作階段。請使用上方的「強制關閉」按鈕結束任何使用中的工作階段。",
     "unpair_single_unknown": "未知的用戶端",
     "unpair_title": "解除配對裝置"
   },

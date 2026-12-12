@@ -505,7 +505,6 @@
     "unpair_all_success": "Alla enheter frånkopplade.",
     "unpair_all_error": "Fel vid frånkoppling",
     "unpair_single_no_devices": "Det finns inga parkopplade enheter.",
-    "unpair_single_success": "Enheten/enheterna kan dock fortfarande vara i en aktiv session. Använd knappen 'Tvinga stängning' ovan för att avsluta eventuella öppna sessioner.",
     "unpair_single_unknown": "Okänd klient"
   },
   "resource_card": {

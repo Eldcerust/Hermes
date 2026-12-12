@@ -447,7 +447,6 @@
     "unpair_all_success": "Tất cả các thiết bị đã ngắt kết nối.",
     "unpair_desc": "Hãy ngắt kết nối các thiết bị đã ghép nối. Các thiết bị đã ghép nối nhưng đang có phiên hoạt động sẽ vẫn kết nối, nhưng không thể bắt đầu hoặc tiếp tục phiên.",
     "unpair_single_no_devices": "Không có thiết bị nào được ghép đôi.",
-    "unpair_single_success": "Tuy nhiên, thiết bị (các thiết bị) có thể vẫn đang trong phiên hoạt động. Nhấn nút 'Buộc đóng' ở trên để kết thúc tất cả các phiên đang mở.",
     "unpair_single_unknown": "Khách hàng không xác định",
     "unpair_title": "Ngắt kết nối thiết bị"
   },

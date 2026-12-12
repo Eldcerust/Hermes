@@ -436,7 +436,6 @@
     "unpair_all_success": "Rimozione Riuscita.",
     "unpair_desc": "Rimuove i dispositivi accoppiati. I dispositivi separati con una sessione attiva rimarranno collegati, ma non potranno avviare o riprendere una sessione.",
     "unpair_single_no_devices": "Non ci sono dispositivi accoppiati.",
-    "unpair_single_success": "Tuttavia, il dispositivo o i dispositivi possono essere ancora in una sessione attiva. Usa il pulsante 'Force Close' sopra per terminare qualsiasi sessione aperta.",
     "unpair_single_unknown": "Client Sconosciuto",
     "unpair_title": "Rimuovi Dispositivi"
   },
