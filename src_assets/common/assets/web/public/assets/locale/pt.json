@@ -439,7 +439,6 @@
     "unpair_all_success": "Desemparelhado com sucesso!",
     "unpair_desc": "Remova seus dispositivos emparelhados. Dispositivos desemparelhados individualmente com uma sessão ativa permanecerão conectados, mas não podem iniciar ou retomar uma sessão.",
     "unpair_single_no_devices": "Não há dispositivos emparelhados.",
-    "unpair_single_success": "No entanto, os dispositivos ainda podem estar em uma sessão ativa. Use o botão 'Forçar Fechar' acima para finalizar todas as sessões abertas.",
     "unpair_single_unknown": "Cliente Desconhecido",
     "unpair_title": "Desconectar dispositivos"
   },

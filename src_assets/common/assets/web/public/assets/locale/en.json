@@ -890,7 +890,8 @@
         "unpair_all_success": "All devices unpaired.",
         "unpair_all_error": "Error while unpairing",
         "unpair_single_no_devices": "There are no paired devices.",
-        "unpair_single_success": "However, the device(s) may still be in an active session. Use the 'Force Close' button above to end any open sessions.",
+        "unpair_single_error": "Could not unpair the device: ",
+        "unpair_single_success": "Device unpaired. Any stream it had open has ended.",
         "unpair_single_unknown": "Unknown Client"
     },
     "resource_card": {
