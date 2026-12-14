@@ -1021,4 +1021,199 @@ done
   [ "$did_broker" = 1 ]
 )
 
+# SteamOS says ID_LIKE=arch but is not installed like Arch.
+(
+  os_release_file="$workdir/os-release-steamos"
+  printf 'NAME="SteamOS"\nID=steamos\nID_LIKE=arch\nVERSION_ID=3.8.1\nVARIANT_ID=steamdeck\n' >"$os_release_file"
+  detect_distro
+  [ "$distro" = steamos ] || { echo "FAIL: SteamOS was detected as $distro" >&2; exit 1; }
+  # It installs the Arch package, never its debug package.
+  [ "$(hermes_package_name)" = hermes-streaming ]
+  assets='https://example.invalid/hermes-streaming-debug-0.8.0-1-x86_64.pkg.tar.zst
+https://example.invalid/hermes-streaming-0.8.0-1-x86_64.pkg.tar.zst'
+  url=$(release_asset_url "$assets" "$(hermes_package_pattern)")
+  [ "$url" = https://example.invalid/hermes-streaming-0.8.0-1-x86_64.pkg.tar.zst ]
+  [ "$(hermes_asset_version "$url")" = 0.8.0-1 ]
+)
+(
+  os_release_file="$workdir/os-release-cachyos"
+  printf 'NAME="CachyOS Linux"\nID=cachyos\nID_LIKE=arch\n' >"$os_release_file"
+  detect_distro
+  [ "$distro" = arch ] || { echo "FAIL: CachyOS was detected as $distro" >&2; exit 1; }
+)
+# Only SteamOS, or a derivative with its layout and a read-only /usr, leaves
+# pacman: an Arch system that installs Hermes with pacman today keeps doing so.
+(
+  steamos_offload="$workdir/no-offload"
+  ro=0
+  usr_read_only() { [ "$ro" = 1 ]; }
+  detected() {
+    printf '%b' "$1" >"$workdir/os-release-case"
+    os_release_file="$workdir/os-release-case"
+    detect_distro
+    [ "$distro" = "$2" ] || { echo "FAIL: $1 (read-only /usr: $ro, offload: $3) was detected as $distro, not $2" >&2; exit 1; }
+  }
+  # A read-only /usr that a pacman hook remounts is still Arch.
+  ro=1
+  detected 'ID=arch\n' arch none
+  detected 'ID=cachyos\nID_LIKE=arch\n' arch none
+  # SteamOS in developer mode, /usr writable, is still SteamOS: updates wipe /usr.
+  ro=0
+  detected 'ID=steamos\nID_LIKE=arch\n' steamos none
+  # A derivative that calls itself like SteamOS: pacman while /usr is writable.
+  detected 'ID=holo\nID_LIKE="steamos arch"\n' arch none
+  ro=1
+  detected 'ID=holo\nID_LIKE="steamos arch"\n' steamos none
+  # Or one that only keeps SteamOS' offload directory.
+  mkdir -p "$workdir/offload"
+  steamos_offload="$workdir/offload"
+  detected 'ID=arch\n' steamos present
+  ro=0
+  detected 'ID=arch\n' arch present
+)
+
+# Which libraries SteamOS keeps its own, and where the unlisted ones live.
+for so in libgbm.so.1 libEGL.so.1 libpipewire-0.3.so.0 libpulse.so.0 libQt6Core.so.6; do
+  steamos_host_library "$so" || { echo "FAIL: $so should come from SteamOS" >&2; exit 1; }
+done
+for so in libssl.so.4 libc.so.6 libdrm.so.2 libvulkan.so.1 libsystemd.so.0; do
+  if steamos_host_library "$so"; then
+    echo "FAIL: $so should be bundled" >&2
+    exit 1
+  fi
+done
+[ "$(steamos_unlisted_library_package ld-linux-x86-64.so.2)" = glibc ]
+[ "$(steamos_unlisted_library_package libXtst.so.6)" = libxtst ]
+[ "$(steamos_unlisted_library_package libxcb-dri3.so.0)" = libxcb ]
+if steamos_unlisted_library_package libssl.so.4 >/dev/null; then
+  echo "FAIL: libssl has a provides entry and needs no fallback" >&2
+  exit 1
+fi
+
+# Library lookup against Arch-style repositories, the archive snapshot for a
+# soname the live ones dropped, and checksum checks. Needs bsdtar, as SteamOS
+# has.
+if command -v bsdtar >/dev/null 2>&1; then
+  (
+    repos="$workdir/arch-repos"
+    # package ROOT REPO NAME FILE [PROVIDES...]: a package with one library per
+    # provides entry, listed in ROOT/REPO's database.
+    package() {
+      local root=$1 repo=$2 name=$3 file=$4 tree entry provide so
+      shift 4
+      tree="$workdir/pkgtree-$file"
+      mkdir -p "$tree/usr/lib/private" "$root/$repo/os/x86_64" "$root/$repo/entries/$name-1"
+      for provide in "$@"; do
+        so="${provide%%=*}.${provide#*=}"
+        so=${so%-64}
+        printf 'ELF %s\n' "$so" >"$tree/usr/lib/$so"
+      done
+      printf 'private\n' >"$tree/usr/lib/private/libprivate.so.1"
+      bsdtar -czf "$root/$repo/os/x86_64/$file" -C "$tree" usr
+      entry="$root/$repo/entries/$name-1/desc"
+      printf '%%FILENAME%%\n%s\n\n%%NAME%%\n%s\n\n%%SHA256SUM%%\n%s\n\n' \
+        "$file" "$name" "$(sha256sum "$root/$repo/os/x86_64/$file" | cut -d' ' -f1)" >"$entry"
+      if [ "$#" -gt 0 ]; then
+        printf '%%PROVIDES%%\n' >>"$entry"
+        printf '%s\n' "$@" >>"$entry"
+        printf '\n' >>"$entry"
+      fi
+      (cd "$root/$repo/entries" && bsdtar -czf "../os/x86_64/$repo.db" -- *)
+    }
+    package "$repos/live" core glibc glibc-2.44-1-x86_64.pkg.tar.zst
+    package "$repos/live" core openssl openssl-4.0.1-1-x86_64.pkg.tar.zst libcrypto.so=4-64 libssl.so=4-64
+    package "$repos/live" extra miniupnpc miniupnpc-2.4.0-1-x86_64.pkg.tar.zst libminiupnpc.so=22-64
+    package "$repos/archive/2026/11/30" core glibc glibc-2.44-1-x86_64.pkg.tar.zst
+    package "$repos/archive/2026/11/30" extra miniupnpc miniupnpc-2.3.3-1-x86_64.pkg.tar.zst libminiupnpc.so=21-64
+
+    ARCH_MIRROR="file://$repos/live"
+    ARCH_ARCHIVE="file://$repos/archive"
+    steamos_archive_date=2026/11/30
+    steamos_stage="$workdir/steamos-stage"
+    mkdir -p "$steamos_stage/lib" "$steamos_stage/share/hermes-portable"
+    steamos_index="$workdir/arch-index"
+    steamos_index_repos "$ARCH_MIRROR" "$steamos_index"
+
+    steamos_library_package libssl.so.4
+    [ "$steamos_package" = openssl ] && [ "$steamos_package_base" = "$ARCH_MIRROR" ]
+    steamos_library_package libc.so.6
+    [ "$steamos_package" = glibc ]
+    [ -z "$steamos_archive_index" ] || { echo "FAIL: the archive was read for a live soname" >&2; exit 1; }
+
+    # Only the top of usr/lib is bundled.
+    steamos_library_package libssl.so.4
+    steamos_fetch_package "$steamos_package" "$steamos_package_base" "$steamos_package_index" >/dev/null
+    steamos_copy_libraries
+    [ -f "$steamos_stage/lib/libssl.so.4" ] && [ -f "$steamos_stage/lib/libcrypto.so.4" ]
+    [ ! -e "$steamos_stage/lib/libprivate.so.1" ] || { echo "FAIL: a private library was bundled" >&2; exit 1; }
+
+    # A soname the live repositories dropped comes, with its package, from the
+    # snapshot of the day the Hermes package was built.
+    steamos_library_package libminiupnpc.so.21 >/dev/null
+    [ "$steamos_package" = miniupnpc ] && [ "$steamos_package_base" = "$ARCH_ARCHIVE/2026/11/30" ]
+    steamos_fetch_package "$steamos_package" "$steamos_package_base" "$steamos_package_index" >/dev/null
+    steamos_copy_libraries
+    [ -f "$steamos_stage/lib/libminiupnpc.so.21" ] || { echo "FAIL: the archived library was not bundled" >&2; exit 1; }
+    grep -qx miniupnpc-2.3.3-1-x86_64.pkg.tar.zst "$steamos_stage/share/hermes-portable/arch-packages"
+
+    if (steamos_library_package libnothere.so.1 >/dev/null 2>&1); then
+      echo "FAIL: an unknown soname was resolved" >&2
+      exit 1
+    fi
+
+    # A package that does not match the repository's digest is refused.
+    printf 'tampered\n' >>"$repos/live/extra/os/x86_64/miniupnpc-2.4.0-1-x86_64.pkg.tar.zst"
+    if (steamos_fetch_package miniupnpc "$ARCH_MIRROR" "$steamos_index" >/dev/null 2>&1); then
+      echo "FAIL: a tampered Arch package passed its checksum" >&2
+      exit 1
+    fi
+  )
+else
+  echo "skip: SteamOS library lookup (bsdtar is not installed)"
+fi
+
+# The portable install's user service and menu entries.
+(
+  distro=steamos
+  STEAMOS_PREFIX="$workdir/opt-hermes"
+  HOME="$workdir/home"
+  unset XDG_CONFIG_HOME XDG_DATA_HOME
+  mkdir -p "$STEAMOS_PREFIX/bin" "$STEAMOS_PREFIX/lib/systemd/user" "$STEAMOS_PREFIX/share/applications" \
+    "$STEAMOS_PREFIX/share/icons/hicolor/scalable/apps" "$STEAMOS_PREFIX/share/hermes-portable"
+  printf '#!/bin/sh\n' >"$STEAMOS_PREFIX/bin/hermes"
+  chmod +x "$STEAMOS_PREFIX/bin/hermes"
+  printf '<svg/>\n' >"$STEAMOS_PREFIX/share/icons/hicolor/scalable/apps/hermes.svg"
+  printf '[Unit]\nDescription=Hermes\n\n[Service]\nExecStartPre=/bin/sleep 5\nExecStart=hermes\nExecStopPost=-/usr/bin/hermes-monitor-recovery\n' \
+    >"$STEAMOS_PREFIX/lib/systemd/user/hermes.service"
+  printf '[Desktop Entry]\nExec=/usr/bin/env systemctl start --user hermes\n\n[Desktop Action RunInTerminal]\nExec=gio launch /usr/share/applications/io.github.mroz59.Hermes.terminal.desktop\n' \
+    >"$STEAMOS_PREFIX/share/applications/io.github.mroz59.Hermes.desktop"
+  printf '[Desktop Entry]\nExec=hermes\nTerminal=true\n' >"$STEAMOS_PREFIX/share/applications/io.github.mroz59.Hermes.terminal.desktop"
+  # hermes-gamemode was left out (its Qt did not load), so is its entry.
+  printf '[Desktop Entry]\nExec=/usr/bin/hermes-gamemode\n' >"$STEAMOS_PREFIX/share/applications/io.github.mroz59.Hermes.GameMode.desktop"
+  printf 'version=0.8.0-1\nchannel=release\n' >"$STEAMOS_PREFIX/share/hermes-portable/manifest"
+  # Enabled by an earlier pacman install, whose unit an update deleted.
+  mkdir -p "$HOME/.config/systemd/user/graphical-session.target.wants"
+  ln -s /usr/lib/systemd/user/hermes.service "$HOME/.config/systemd/user/graphical-session.target.wants/hermes.service"
+
+  steamos_install_user_files >/dev/null
+  unit="$HOME/.config/systemd/user/hermes.service"
+  apps="$HOME/.local/share/applications"
+  grep -qx "ExecStart=$STEAMOS_PREFIX/bin/hermes" "$unit"
+  grep -qx "ExecStopPost=-$STEAMOS_PREFIX/bin/hermes-monitor-recovery" "$unit"
+  grep -qx "Environment=PATH=$STEAMOS_PREFIX/bin:/usr/local/bin:/usr/bin" "$unit"
+  grep -qx 'ExecStartPre=/bin/sleep 5' "$unit"
+  [ "$(readlink "$HOME/.config/systemd/user/graphical-session.target.wants/hermes.service")" = "$unit" ] ||
+    { echo "FAIL: the old pacman unit stayed enabled" >&2; exit 1; }
+  grep -qx 'Exec=/usr/bin/env systemctl start --user hermes' "$apps/io.github.mroz59.Hermes.desktop"
+  grep -qx "Exec=gio launch $apps/io.github.mroz59.Hermes.terminal.desktop" "$apps/io.github.mroz59.Hermes.desktop"
+  grep -qx "Exec=$STEAMOS_PREFIX/bin/hermes" "$apps/io.github.mroz59.Hermes.terminal.desktop"
+  [ ! -e "$apps/io.github.mroz59.Hermes.GameMode.desktop" ] || { echo "FAIL: a menu entry for a missing tool" >&2; exit 1; }
+  [ -f "$HOME/.local/share/icons/hicolor/scalable/apps/hermes.svg" ]
+  [ "$(installed_package_version hermes-streaming)" = 0.8.0-1 ]
+  if installed_package_version hermes-kms-dkms-git >/dev/null; then
+    echo "FAIL: SteamOS reported a Hermes-KMS package" >&2
+    exit 1
+  fi
+)
+
 echo "Installer offline helper tests passed."

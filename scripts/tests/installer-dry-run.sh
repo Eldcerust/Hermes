@@ -15,12 +15,17 @@ user=${1:?usage: installer-dry-run.sh USER}
 script="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/install.sh"
 fixtures=$(mktemp -d -t hermes-dry-run.XXXXXX)
 chmod 755 "$fixtures"
-trap 'rm -rf -- "$fixtures"' EXIT
+# SteamOS' /opt is a bind mount of /home/.steamos/offload/opt; the SteamOS
+# run gets a directory in the user's home bound there the same way.
+home=$(getent passwd "$user" | cut -d: -f6)
+offload=$(mktemp -d "$home/.hermes-dry-run-opt.XXXXXX")
+trap 'rm -rf -- "$fixtures" "$offload"' EXIT
 
 os_release() {
   case "$1" in
     arch) printf 'NAME="Arch Linux"\nID=arch\nPRETTY_NAME="Arch Linux"\n' ;;
     cachyos) printf 'NAME="CachyOS Linux"\nID=cachyos\nID_LIKE=arch\nPRETTY_NAME="CachyOS"\n' ;;
+    steamos) printf 'NAME="SteamOS"\nID=steamos\nID_LIKE=arch\nVERSION_ID=3.8.1\nVARIANT_ID=steamdeck\nPRETTY_NAME="SteamOS"\n' ;;
     ubuntu-*) printf 'NAME="Ubuntu"\nID=ubuntu\nVERSION_ID=%s\nPRETTY_NAME="Ubuntu %s"\n' "${1#ubuntu-}" "${1#ubuntu-}" ;;
     fedora-*) printf 'NAME="Fedora Linux"\nID=fedora\nVERSION_ID=%s\nPRETTY_NAME="Fedora Linux %s"\n' "${1#fedora-}" "${1#fedora-}" ;;
   esac
@@ -30,16 +35,18 @@ failures=0
 # check DISTRO "ARGS" PATTERN... : each pattern must appear in the output, a
 # pattern starting with ! must not.
 check() {
-  local distro=$1 args=$2 pattern log rc=0
+  local distro=$1 args=$2 pattern log rc=0 opt=""
   shift 2
+  [ "$distro" != steamos ] || opt=$offload
   os_release "$distro" >"$fixtures/os-release-$distro"
   log="$fixtures/$distro${args// /}.log"
   # shellcheck disable=SC2086 # args are word-split on purpose
   unshare -m --propagation private bash -c '
     mount --bind "$1" /etc/os-release
-    shift
+    [ -z "$2" ] || mount --bind "$2" /opt
+    shift 2
     exec sudo --preserve-env=GITHUB_TOKEN,GH_TOKEN -u "$@"
-  ' _ "$fixtures/os-release-$distro" "$user" bash "$script" --dry-run --yes $args >"$log" 2>&1 || rc=$?
+  ' _ "$fixtures/os-release-$distro" "$opt" "$user" bash "$script" --dry-run --yes $args >"$log" 2>&1 || rc=$?
   if [ "$rc" -ne 0 ]; then
     echo "FAIL: $distro $args exited $rc" >&2
     sed 's/^/    /' "$log" >&2
@@ -68,6 +75,9 @@ check ubuntu-24.04 "" 'apt-get install -y .*/hermes_[0-9][^ ]*_ubuntu24[.]04_amd
 check ubuntu-26.04 "--nightly" 'apt-get install -y .*/hermes_[0-9][^ ]*_ubuntu26[.]04_amd64[.]deb'
 check fedora-43 "" 'dnf install -y .*/hermes-[0-9][^ ]*[.]fc43[.]x86_64[.]rpm' "dnf install -y .*/${kms_core}-0[.]4[.]1-[^ ]*[.]noarch[.]rpm"
 check fedora-44 "" 'dnf install -y .*/hermes-[0-9][^ ]*[.]fc44[.]x86_64[.]rpm' "dnf install -y .*/${kms_core}-0[.]4[.]1-[^ ]*[.]fc44[.]noarch[.]rpm"
+# SteamOS unpacks the Arch package into /opt/hermes: no pacman, no driver.
+check steamos "" 'Would unpack hermes-streaming-[0-9][^ ]*-x86_64[.]pkg[.]tar[.]zst' \
+  'install -D -m 0644 .*/etc/udev/rules.d/60-hermes.rules' '!pacman -U' '!hermes-streaming-debug' '!hermes-kms-dkms'
 check fedora-45 "--nightly" 'dnf install -y .*/hermes-[0-9][^ ]*[.]fc45[.]x86_64[.]rpm' "dnf install -y .*/${kms_core}-0[.]4[.]1-[^ ]*[.]noarch[.]rpm"
 
 if [ "$failures" -ne 0 ]; then

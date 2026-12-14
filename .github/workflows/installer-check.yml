@@ -41,7 +41,11 @@ jobs:
           grep -q 'post_install_checks()' scripts/install.sh
       - name: Offline installer helper tests
         shell: bash
-        run: bash scripts/tests/installer-offline.sh
+        run: |
+          set -euo pipefail
+          # bsdtar, which SteamOS has, for the SteamOS library lookup tests.
+          command -v bsdtar >/dev/null || { sudo apt-get update && sudo apt-get install -y libarchive-tools; }
+          bash scripts/tests/installer-offline.sh
       - name: ShellCheck errors
         shell: bash
         run: |

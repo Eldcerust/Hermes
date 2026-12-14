@@ -6,6 +6,9 @@
 # (including Hermes' own Gamescope build), and streaming the login screen
 # before anyone has logged in. Nothing optional is installed without asking.
 #
+# On SteamOS, whose system image is read-only, it installs a portable Hermes
+# in /opt/hermes instead of using pacman (see "SteamOS: a portable install").
+#
 # Run it as the user Hermes will stream for, not as root; it asks sudo for the
 # steps that need it:
 #
@@ -13,6 +16,9 @@
 #
 # or, from a checkout, `scripts/install.sh --help` for the options.
 set -euo pipefail
+
+# Login shells set USER; `su -c`, containers and some service managers do not.
+USER="${USER:-$(id -un)}"
 
 HERMES_REPO="Open-Pantheon/Hermes"
 KMS_REPO="Open-Pantheon/Hermes-KMS"
@@ -143,24 +149,41 @@ Environment:
   GITHUB_TOKEN or GH_TOKEN
               read release metadata with your own GitHub API quota instead
               of the anonymous one (60 requests an hour per address)
+  HERMES_ARCH_MIRROR
+              on SteamOS, the Arch mirror the bundled libraries come from
+              (default https://geo.mirror.pkgbuild.com)
 EOF
 }
 
 distro=""
 distro_version=""
+os_release_file=/etc/os-release
+steamos_offload=/home/.steamos/offload
 
 detect_distro() {
-  [ -r /etc/os-release ] || die "cannot read /etc/os-release; this installer supports Arch, CachyOS, Ubuntu and Fedora."
-  # shellcheck disable=SC1091
-  . /etc/os-release
+  [ -r "$os_release_file" ] || die "cannot read ${os_release_file}; this installer supports Arch, CachyOS, SteamOS, Ubuntu and Fedora."
+  # shellcheck disable=SC1090
+  . "$os_release_file"
   local ids=" ${ID:-} ${ID_LIKE:-} "
   distro_version=${VERSION_ID:-}
   case "$ids" in
-    *" arch "* | *" cachyos "*) distro=arch ;;
+    *" arch "* | *" cachyos "* | *" steamos "*) distro=arch ;;
     *" fedora "*) distro=fedora ;;
     *" ubuntu "*) distro=ubuntu ;;
-    *) die "${PRETTY_NAME:-this distribution} is not supported here. Hermes packages exist for Arch/CachyOS, Ubuntu 24.04/26.04 and Fedora 43/44/45; see https://github.com/${HERMES_REPO}#installing." ;;
+    *) die "${PRETTY_NAME:-this distribution} is not supported here. Hermes packages exist for Arch/CachyOS, Ubuntu 24.04/26.04 and Fedora 43/44/45, and SteamOS gets a portable install; see https://github.com/${HERMES_REPO}#installing." ;;
   esac
+  # SteamOS says it is like Arch, but pacman cannot install into its image:
+  # /usr is read-only and every update replaces it. It gets a portable install
+  # instead, and so does a derivative that keeps SteamOS' layout and a
+  # read-only /usr. Every other Arch system keeps pacman, as before, even one
+  # whose /usr is mounted read-only and remounted by a pacman hook.
+  if [ "$distro" = arch ]; then
+    if [ "${ID:-}" = steamos ]; then
+      distro=steamos
+    elif { [[ "$ids" == *" steamos "* ]] || [ -d "$steamos_offload" ]; } && usr_read_only; then
+      distro=steamos
+    fi
+  fi
   # Derivatives report their own VERSION_ID; the packages follow the base.
   if [ "$distro" = ubuntu ] && [ "${ID:-}" != ubuntu ] && [ -n "${UBUNTU_CODENAME:-}" ]; then
     case "$UBUNTU_CODENAME" in
@@ -514,11 +537,14 @@ installed_package_version() {
       dpkg-query -W -f='${Version}' "$pkg" 2>/dev/null ;;
     fedora) command -v rpm >/dev/null 2>&1 || return 1
       rpm -q --qf '%{VERSION}-%{RELEASE}\n' "$pkg" 2>/dev/null ;;
+    # Only Hermes itself is installed on SteamOS.
+    steamos) [ "$pkg" = hermes-streaming ] || return 1
+      steamos_installed_version ;;
   esac
 }
 
 hermes_package_name() {
-  case "$distro" in arch) echo hermes-streaming ;; *) echo hermes ;; esac
+  case "$distro" in arch | steamos) echo hermes-streaming ;; *) echo hermes ;; esac
 }
 
 # Release asset patterns. The version must start with a digit: the Arch
@@ -526,7 +552,7 @@ hermes_package_name() {
 # carry gamescope-hermes-debug), which a bare prefix match would pick up.
 hermes_package_pattern() {
   case "$distro" in
-    arch) echo '/hermes-streaming-[0-9][^/]*-x86_64[.]pkg[.]tar[.]zst$' ;;
+    arch | steamos) echo '/hermes-streaming-[0-9][^/]*-x86_64[.]pkg[.]tar[.]zst$' ;;
     ubuntu) echo "/hermes_[0-9][^/]*_ubuntu${distro_version//./[.]}_amd64[.]deb$" ;;
     fedora) echo "/hermes-[0-9][^/]*[.]fc${distro_version}[.]x86_64[.]rpm$" ;;
   esac
@@ -574,7 +600,7 @@ hermes_asset_version() {
   local name
   name=$(url_basename "$1")
   case "$distro" in
-    arch) [[ "$name" == hermes-streaming-[0-9]*-x86_64.pkg.tar.zst ]] || return 1
+    arch | steamos) [[ "$name" == hermes-streaming-[0-9]*-x86_64.pkg.tar.zst ]] || return 1
       name=${name#hermes-streaming-}
       echo "${name%-x86_64.pkg.tar.zst}" ;;
     ubuntu) [[ "$name" == hermes_[0-9]*_ubuntu${distro_version}_amd64.deb ]] || return 1
@@ -592,7 +618,7 @@ candidate_relation() {
   if [ "$installed" = "$candidate" ]; then echo same
   elif [ "$distro" = ubuntu ] && command -v dpkg >/dev/null 2>&1; then
     if dpkg --compare-versions "$candidate" gt "$installed"; then echo newer; else echo older; fi
-  elif [ "$distro" = arch ] && command -v vercmp >/dev/null 2>&1; then
+  elif { [ "$distro" = arch ] || [ "$distro" = steamos ]; } && command -v vercmp >/dev/null 2>&1; then
     result=$(vercmp "$candidate" "$installed")
     if [ "$result" -gt 0 ]; then echo newer
     elif [ "$result" -lt 0 ]; then echo older
@@ -896,6 +922,456 @@ install_kms_from_source() {
 }
 
 # ---------------------------------------------------------------------------
+# SteamOS: a portable install
+#
+# SteamOS keeps /usr read-only and replaces it on every update, together with
+# every change in /etc that is not on its keep list. It also lags Arch, whose
+# package needs a newer glibc and OpenSSL than SteamOS has. So Hermes is
+# unpacked from the Arch package into STEAMOS_PREFIX, with the libraries it
+# needs taken from Arch's own packages:
+#  - /opt is a bind mount of /home/.steamos/offload/opt, which updates keep.
+#  - The tree is root's: hermes runs with file capabilities, so nothing it
+#    loads may be writable by the account that runs it.
+#  - The executables load the bundled glibc (their interpreter) and find the
+#    bundled libraries through DT_RPATH. Capabilities make the loader ignore
+#    LD_LIBRARY_PATH, and DT_RPATH, unlike DT_RUNPATH, also serves the
+#    dependencies of the libraries themselves.
+#  - The GPU driver stack, the sound server's client libraries and Qt are the
+#    host's (see steamos_host_library).
+
+STEAMOS_PREFIX=/opt/hermes
+ARCH_MIRROR=${HERMES_ARCH_MIRROR:-https://geo.mirror.pkgbuild.com}
+ARCH_ARCHIVE=https://archive.archlinux.org/repos
+STEAMOS_CAPABILITIES=cap_sys_admin,cap_mknod,cap_sys_chroot+p
+
+steamos_stage=""
+steamos_index=""
+steamos_archive_index=""
+steamos_archive_date=""
+
+# Libraries taken from the host: they must match its GPU drivers, its sound
+# server or the Qt plugins its desktop loads.
+steamos_host_library() {
+  case "$1" in
+    libgbm.so.* | libEGL.so.* | libGL.so.* | libGLX.so.* | libGLdispatch.so.* | libOpenGL.so.* | libGLESv2.so.*) return 0 ;;
+    libpipewire-0.3.so.* | libpulse.so.* | libpulse-simple.so.* | libpulse-mainloop-glib.so.*) return 0 ;;
+    libQt6*.so.*) return 0 ;;
+  esac
+  return 1
+}
+
+# Arch packages whose libraries are not listed among their provides.
+steamos_unlisted_library_package() {
+  case "$1" in
+    ld-linux-x86-64.so.2 | libc.so.6 | libm.so.6 | libmvec.so.1 | libresolv.so.2 | libdl.so.2 | \
+      libpthread.so.0 | librt.so.1 | libutil.so.1 | libanl.so.1) echo glibc ;;
+    libdrm.so.* | libdrm_*.so.*) echo libdrm ;;
+    libX11.so.* | libX11-xcb.so.*) echo libx11 ;;
+    libxcb.so.* | libxcb-*.so.*) echo libxcb ;;
+    libXau.so.*) echo libxau ;;
+    libXdmcp.so.*) echo libxdmcp ;;
+    libXext.so.*) echo libxext ;;
+    libXfixes.so.*) echo libxfixes ;;
+    libXi.so.*) echo libxi ;;
+    libXrandr.so.*) echo libxrandr ;;
+    libXrender.so.*) echo libxrender ;;
+    libXtst.so.*) echo libxtst ;;
+    *) return 1 ;;
+  esac
+}
+
+is_elf() {
+  [ -f "$1" ] && [ "$(head -c 4 -- "$1")" = "$(printf '\177ELF')" ]
+}
+
+# Index the core and extra repositories under $1 into $2, one line each:
+# "pkg NAME REPO FILENAME SHA256" and "so SONAME NAME" for the libraries a
+# package lists among its provides (libfoo.so=1-64 is libfoo.so.1).
+steamos_index_repos() {
+  local base=$1 index=$2 repo db
+  : >"$index"
+  for repo in core extra; do
+    db="${workdir}/${repo}-$(basename "$index").db"
+    curl -fsSL -o "$db" "${base}/${repo}/os/x86_64/${repo}.db" || return 1
+    bsdtar -xOf "$db" '*/desc' | awk -v repo="$repo" '
+      function flush(  i) {
+        if (name != "") {
+          print "pkg", name, repo, file, sha
+          for (i = 1; i <= count; i++) print "so", provides[i], name
+        }
+        name = ""; file = ""; sha = ""; count = 0
+      }
+      /^%[A-Z0-9]+%$/ { key = $0; if (key == "%FILENAME%") flush(); next }
+      $0 == "" { key = ""; next }
+      key == "%FILENAME%" { file = $0 }
+      key == "%NAME%" { name = $0 }
+      key == "%SHA256SUM%" { sha = $0 }
+      key == "%PROVIDES%" && $0 ~ /^lib[^=]*[.]so=[^-]+-64$/ {
+        split($0, part, "="); version = part[2]; sub(/-64$/, "", version)
+        provides[++count] = part[1] "." version
+      }
+      END { flush() }
+    ' >>"$index" || return 1
+  done
+  grep -q '^pkg glibc ' "$index"
+}
+
+# The Arch Linux Archive's snapshot of the day the Hermes package was built:
+# the libraries it was linked against, for a stable release built before a
+# library changed its soname in the live repositories.
+steamos_use_archive() {
+  [ -z "$steamos_archive_index" ] || return 0
+  [ -n "$steamos_archive_date" ] || return 1
+  info "Falling back to the Arch Linux Archive of ${steamos_archive_date}..."
+  steamos_archive_index="${workdir}/arch-archive-index"
+  steamos_index_repos "${ARCH_ARCHIVE}/${steamos_archive_date}" "$steamos_archive_index" || {
+    warn "Could not read the Arch Linux Archive of ${steamos_archive_date}."
+    steamos_archive_index=""
+    return 1
+  }
+}
+
+# The package that provides soname $1, into steamos_package, and where to
+# get it: steamos_package_base (repositories) and steamos_package_index (their
+# index). A soname the live repositories no longer have (the library moved to
+# a new soname since the Hermes package was built) comes from the archive
+# snapshot, and so does its package. Lookups set globals rather than print,
+# so that loading the archive index is not lost in a subshell.
+steamos_package=""
+steamos_package_base=""
+steamos_package_index=""
+steamos_library_package() {
+  local so=$1
+  steamos_package_base=$ARCH_MIRROR
+  steamos_package_index=$steamos_index
+  steamos_package=$(awk -v so="$so" '$1 == "so" && $2 == so { print $3; exit }' "$steamos_index")
+  [ -z "$steamos_package" ] || return 0
+  steamos_package=$(steamos_unlisted_library_package "$so") && return 0
+  steamos_use_archive || return 1
+  steamos_package=$(awk -v so="$so" '$1 == "so" && $2 == so { print $3; exit }' "$steamos_archive_index")
+  [ -n "$steamos_package" ] || return 1
+  steamos_package_base="${ARCH_ARCHIVE}/${steamos_archive_date}"
+  steamos_package_index=$steamos_archive_index
+}
+
+# Download package $1 from the repositories at $2, indexed in $3, check it
+# against the index's SHA-256 and unpack its libraries (and, with $4, that
+# file) into steamos_unpacked.
+steamos_unpacked=""
+steamos_fetch_package() {
+  local name=$1 base=$2 index=$3 extra=${4:-} entry repo file sha actual
+  entry=$(awk -v n="$name" '$1 == "pkg" && $2 == n { print $3, $4, $5; exit }' "$index")
+  [ -n "$entry" ] || die "no Arch package named ${name} at ${base}."
+  read -r repo file sha <<<"$entry"
+  steamos_unpacked="${workdir}/arch/${file}"
+  [ ! -d "$steamos_unpacked" ] || return 0
+  info "Arch package ${file}"
+  curl -fsSL -o "${workdir}/${file}" "${base}/${repo}/os/x86_64/${file}" ||
+    die "could not download ${file}."
+  actual=$(sha256sum "${workdir}/${file}")
+  actual=${actual%% *}
+  [ "$actual" = "$sha" ] || die "Checksum mismatch for ${file} against the Arch repository; aborting."
+  mkdir -p "$steamos_unpacked"
+  # A package without libraries matches nothing, which bsdtar reports.
+  bsdtar -xf "${workdir}/${file}" -C "$steamos_unpacked" 'usr/lib/*.so*' ${extra:+"$extra"} 2>/dev/null || true
+  rm -f -- "${workdir}/${file}"
+  printf '%s\n' "$file" >>"${steamos_stage}/share/hermes-portable/arch-packages"
+}
+
+# Copy the libraries just unpacked into the stage: the top of usr/lib only,
+# not plugin or private directories.
+steamos_copy_libraries() {
+  local dir="${steamos_unpacked}/usr/lib"
+  [ -d "$dir" ] || return 0
+  find "$dir" -maxdepth 1 \( -type f -o -type l \) -name '*.so*' -exec cp -a -t "${steamos_stage}/lib/" -- {} +
+}
+
+steamos_patchelf_bin=""
+steamos_patchelf() {
+  "${steamos_stage}/lib/ld-linux-x86-64.so.2" --library-path "${steamos_stage}/lib" "$steamos_patchelf_bin" "$@"
+}
+
+# Bundle every library the executables need, except the host's, following
+# each library's own dependencies.
+steamos_bundle_libraries() {
+  local stage=$steamos_stage so file queue=() seen=' '
+  # The loader, and patchelf to read and rewrite the executables.
+  for so in ld-linux-x86-64.so.2 libc.so.6 libstdc++.so.6 libgcc_s.so.1; do
+    steamos_library_package "$so" || die "no Arch package provides ${so}."
+    steamos_fetch_package "$steamos_package" "$steamos_package_base" "$steamos_package_index"
+    steamos_copy_libraries
+  done
+  steamos_fetch_package patchelf "$ARCH_MIRROR" "$steamos_index" usr/bin/patchelf
+  steamos_patchelf_bin="${steamos_unpacked}/usr/bin/patchelf"
+  [ -x "$steamos_patchelf_bin" ] || die "the Arch patchelf package has no usr/bin/patchelf."
+  steamos_patchelf --version >/dev/null || die "the bundled glibc cannot run patchelf on this system."
+
+  for file in "${stage}"/bin/* "${stage}"/lib/hermes/*; do
+    is_elf "$file" || continue
+    mapfile -t -O "${#queue[@]}" queue < <(steamos_patchelf --print-needed "$file")
+  done
+  while [ "${#queue[@]}" -gt 0 ]; do
+    so=${queue[0]}
+    queue=("${queue[@]:1}")
+    case "$seen" in *" ${so} "*) continue ;; esac
+    seen+="${so} "
+    steamos_host_library "$so" && continue
+    [ ! -e "${stage}/lib/hermes/${so}" ] || continue
+    if [ ! -e "${stage}/lib/${so}" ]; then
+      steamos_library_package "$so" || die "no Arch package provides ${so}, which Hermes needs."
+      steamos_fetch_package "$steamos_package" "$steamos_package_base" "$steamos_package_index"
+      steamos_copy_libraries
+      [ -e "${stage}/lib/${so}" ] || die "the Arch package ${steamos_package} has no ${so}."
+    fi
+    mapfile -t -O "${#queue[@]}" queue < <(steamos_patchelf --print-needed "$(readlink -f "${stage}/lib/${so}")")
+  done
+}
+
+# Whether $1 resolves every library, version and symbol it needs from the
+# bundle and the host; prints what does not.
+steamos_check_executable() {
+  local out
+  out=$(LD_TRACE_LOADED_OBJECTS=1 LD_WARN=yes LD_BIND_NOW=yes \
+    "${steamos_stage}/lib/ld-linux-x86-64.so.2" --library-path "${steamos_stage}/lib/hermes:${steamos_stage}/lib" \
+    "$1" 2>&1) || true
+  ! grep -E 'not found|undefined symbol|error while loading|cannot open' <<<"$out"
+}
+
+steamos_check_executables() {
+  local file problems
+  for file in "${steamos_stage}"/bin/*; do
+    is_elf "$file" || continue
+    problems=$(steamos_check_executable "$file") && continue
+    case "${file##*/}" in
+      hermes)
+        printf '%s\n' "$problems" | head -n 20 >&2
+        die "the bundled Hermes cannot load on this system; nothing was installed."
+        ;;
+      *)
+        # The Qt tools use the host's Qt, which can be older than the one
+        # they were built with. Hermes runs without them.
+        warn "${file##*/} cannot load on this system and is left out:"
+        printf '%s\n' "$problems" | head -n 5 | while IFS= read -r line; do warn "  ${line}"; done
+        notes+=("${file##*/} was left out: SteamOS' Qt is older than the one it was built with.")
+        rm -f -- "$file"
+        ;;
+    esac
+  done
+}
+
+# Whether the staged Hermes finds its assets beside its executable rather
+# than only in /usr/share/hermes, which SteamOS cannot have: such a build
+# answers --assets-dir. An older one reads the configuration and starts its
+# log before it rejects the command, so it gets a home of its own. This also
+# runs Hermes once on the bundled libraries.
+steamos_check_relocatable() {
+  local version=$1 home="${workdir}/probe-home" out
+  mkdir -p "$home"
+  out=$(HOME="$home" XDG_CONFIG_HOME="${home}/.config" XDG_STATE_HOME="${home}/.local/state" \
+    timeout 30 "${steamos_stage}/lib/ld-linux-x86-64.so.2" --library-path "${steamos_stage}/lib/hermes:${steamos_stage}/lib" \
+    "${steamos_stage}/bin/hermes" --assets-dir 2>/dev/null) || true
+  case "$out" in
+    /*) return 0 ;;
+  esac
+  die "Hermes ${version} only reads its web UI from /usr/share/hermes, which SteamOS' read-only /usr cannot hold. Install a newer build: add --nightly, or wait for the release after it."
+}
+
+steamos_patch_executables() {
+  local file
+  for file in "${steamos_stage}"/bin/*; do
+    is_elf "$file" || continue
+    steamos_patchelf --set-interpreter "${STEAMOS_PREFIX}/lib/ld-linux-x86-64.so.2" \
+      --force-rpath --set-rpath "${STEAMOS_PREFIX}/lib/hermes:${STEAMOS_PREFIX}/lib" "$file" ||
+      die "could not point ${file##*/} at the bundled libraries."
+  done
+}
+
+# Lay the package out under the stage, as it will be under STEAMOS_PREFIX.
+steamos_stage_package() {
+  local pkg=$1 version=$2 asset=$3 digest=$4 stage=$steamos_stage builddate
+  mkdir -p "${stage}/bin" "${stage}/lib/hermes" "${stage}/share/hermes-portable"
+  cp -a "${pkg}/usr/bin/." "${stage}/bin/"
+  [ ! -d "${pkg}/usr/lib/hermes" ] || cp -a "${pkg}/usr/lib/hermes/." "${stage}/lib/hermes/"
+  cp -a "${pkg}/usr/share/hermes" "${pkg}/usr/share/icons" "${pkg}/usr/share/applications" "${stage}/share/"
+  mkdir -p "${stage}/lib/systemd/user" "${stage}/lib/udev/rules.d" "${stage}/lib/modules-load.d"
+  cp -a "${pkg}/usr/lib/systemd/user/hermes.service" "${stage}/lib/systemd/user/"
+  cp -a "${pkg}/usr/lib/udev/rules.d/60-hermes.rules" "${stage}/lib/udev/rules.d/"
+  cp -a "${pkg}/usr/lib/modules-load.d/60-hermes.conf" "${stage}/lib/modules-load.d/"
+  : >"${stage}/share/hermes-portable/arch-packages"
+  builddate=$(awk -F ' = ' '$1 == "builddate" { print $2 }' "${pkg}/.PKGINFO")
+  [ -z "$builddate" ] || steamos_archive_date=$(date -u -d "@${builddate}" +%Y/%m/%d)
+  {
+    printf 'version=%s\n' "$version"
+    printf 'channel=%s\n' "$CHANNEL"
+    printf 'asset=%s\n' "$asset"
+    printf 'sha256=%s\n' "$digest"
+  } >"${stage}/share/hermes-portable/manifest"
+}
+
+# Replace STEAMOS_PREFIX with the stage in one rename, so a failed step
+# leaves the previous install as it was. A running Hermes keeps its files.
+steamos_install_tree() {
+  local new="${STEAMOS_PREFIX}.new" old="${STEAMOS_PREFIX}.old"
+  as_root rm -rf -- "$new" "$old"
+  as_root cp -a -- "$steamos_stage" "$new"
+  as_root chown -R root:root -- "$new"
+  as_root chmod -R u+rwX,go+rX,go-w -- "$new"
+  # After chown, which clears file capabilities.
+  as_root setcap "$STEAMOS_CAPABILITIES" "${new}/bin/hermes"
+  if [ -e "$STEAMOS_PREFIX" ]; then
+    as_root mv -- "$STEAMOS_PREFIX" "$old"
+  fi
+  as_root mv -- "$new" "$STEAMOS_PREFIX"
+  as_root rm -rf -- "$old"
+}
+
+# Virtual input: the udev rule for /dev/uinput and /dev/uhid and loading
+# uhid at boot. SteamOS drops /etc changes on update unless they are on its
+# keep list, so the list gets them too.
+steamos_install_system_files() {
+  local keep="${workdir}/atomic-update-hermes.conf"
+  printf '%s\n' '# Hermes (installed by scripts/install.sh)' \
+    /etc/udev/rules.d/60-hermes.rules /etc/modules-load.d/hermes.conf >"$keep"
+  as_root install -D -m 0644 "${STEAMOS_PREFIX}/lib/udev/rules.d/60-hermes.rules" /etc/udev/rules.d/60-hermes.rules
+  as_root install -D -m 0644 "${STEAMOS_PREFIX}/lib/modules-load.d/60-hermes.conf" /etc/modules-load.d/hermes.conf
+  as_root install -D -m 0644 "$keep" /etc/atomic-update.conf.d/hermes.conf
+  as_root modprobe uinput || true
+  as_root modprobe uhid || true
+  as_root udevadm control --reload-rules || true
+  as_root udevadm trigger --property-match=DEVNAME=/dev/uinput || true
+  as_root udevadm trigger --property-match=DEVNAME=/dev/uhid || true
+}
+
+# The user service and the menu entries, in the home directory, which SteamOS
+# updates leave alone.
+steamos_install_user_files() {
+  local units="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+  local data="${XDG_DATA_HOME:-$HOME/.local/share}" file name tool link
+  local apps="${data}/applications"
+  if [ "$DRY_RUN" = 1 ]; then
+    info "Would write ${units}/hermes.service and the Hermes entries in ${apps}."
+    return 0
+  fi
+  mkdir -p "$units" "$apps" "${data}/icons"
+  # The packaged unit names hermes and its helpers in /usr/bin; Hermes finds
+  # hermes-gamescope-launch on PATH.
+  sed -e "s#^ExecStart=hermes\$#ExecStart=${STEAMOS_PREFIX}/bin/hermes#" \
+    -e "s#/usr/bin/hermes#${STEAMOS_PREFIX}/bin/hermes#g" \
+    -e "/^\[Service\]\$/a Environment=PATH=${STEAMOS_PREFIX}/bin:/usr/local/bin:/usr/bin" \
+    "${STEAMOS_PREFIX}/lib/systemd/user/hermes.service" >"${units}/hermes.service"
+  ok "Wrote ${units}/hermes.service."
+  # A Hermes installed with pacman before (SteamOS with its read-only mode
+  # off) was enabled by links to /usr/lib/systemd/user/hermes.service, which
+  # the next SteamOS update deletes, and systemctl will not enable this unit
+  # over them. Point them here instead: the service stays enabled.
+  for link in "$units"/*.wants/hermes.service; do
+    [ -L "$link" ] || continue
+    if [ "$(readlink -- "$link")" != "${units}/hermes.service" ]; then
+      ln -sfn -- "${units}/hermes.service" "$link"
+      info "Pointed ${link} at ${units}/hermes.service."
+    fi
+  done
+  for file in "${STEAMOS_PREFIX}"/share/applications/*.desktop; do
+    name=${file##*/}
+    case "$name" in
+      *.GameMode.desktop) tool=hermes-gamemode ;;
+      *) tool=hermes ;;
+    esac
+    if [ ! -x "${STEAMOS_PREFIX}/bin/${tool}" ]; then
+      rm -f -- "${apps}/${name}"
+      continue
+    fi
+    sed -e "s#/usr/share/applications/#${apps}/#g" \
+      -e "s#/usr/bin/hermes#${STEAMOS_PREFIX}/bin/hermes#g" \
+      -e "s#^Exec=hermes\$#Exec=${STEAMOS_PREFIX}/bin/hermes#" \
+      "$file" >"${apps}/${name}"
+  done
+  cp -R "${STEAMOS_PREFIX}/share/icons/." "${data}/icons/"
+  if command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database "$apps" >/dev/null 2>&1 || true
+  fi
+  ok "Added Hermes to the application menu (${apps})."
+}
+
+steamos_installed_version() {
+  local manifest="${STEAMOS_PREFIX}/share/hermes-portable/manifest"
+  [ -f "$manifest" ] || return 1
+  awk -F = '$1 == "version" { print $2 }' "$manifest"
+}
+
+# Install the Arch package $1 (Hermes $2) as a portable tree in STEAMOS_PREFIX.
+steamos_install() {
+  local file=$1 version=$2 digest pkg
+  step "Portable Hermes for SteamOS"
+  explain <<EOF
+SteamOS keeps /usr read-only and replaces it on update, so Hermes is unpacked
+into ${STEAMOS_PREFIX}, which updates keep, with the libraries it needs from
+Arch's packages. The GPU drivers, sound server and Qt stay SteamOS' own.
+EOF
+  if [ "$DRY_RUN" = 1 ]; then
+    info "Would unpack $(basename "$file") with its Arch libraries into ${STEAMOS_PREFIX}."
+    steamos_install_system_files
+    steamos_install_user_files
+    return 0
+  fi
+  digest=$(sha256sum "$file")
+  digest=${digest%% *}
+  pkg="${workdir}/package"
+  steamos_stage="${workdir}/portable"
+  rm -rf -- "$pkg" "$steamos_stage" "${workdir}/arch"
+  mkdir -p "$pkg" "$steamos_stage"
+  bsdtar -xf "$file" -C "$pkg" || die "could not unpack $(basename "$file")."
+  [ -x "${pkg}/usr/bin/hermes" ] || die "$(basename "$file") has no usr/bin/hermes."
+  steamos_stage_package "$pkg" "$version" "$(basename "$file")" "$digest"
+
+  info "Reading the Arch package index from ${ARCH_MIRROR}..."
+  steamos_index="${workdir}/arch-index"
+  steamos_index_repos "$ARCH_MIRROR" "$steamos_index" ||
+    die "could not read the Arch repositories at ${ARCH_MIRROR}; nothing was installed."
+  steamos_bundle_libraries
+  steamos_check_executables
+  steamos_check_relocatable "$version"
+  steamos_patch_executables
+  steamos_install_tree
+  steamos_install_system_files
+  steamos_install_user_files
+  ok "Hermes ${version} installed in ${STEAMOS_PREFIX}."
+}
+
+# Whether /usr is mounted read-only (an image-based system).
+usr_read_only() {
+  local options
+  options=$(findmnt -no OPTIONS --target /usr 2>/dev/null) || return 1
+  case ",${options}," in *,ro,*) return 0 ;; esac
+  return 1
+}
+
+steamos_preflight() {
+  local tool options
+  if [ "$DRY_RUN" = 0 ]; then
+    for tool in bsdtar setcap getcap udevadm findmnt find; do
+      command -v "$tool" >/dev/null || die "${tool} is required for the SteamOS install."
+    done
+  fi
+  # /opt has to be SteamOS' offload bind mount, on the /home file system,
+  # for updates to keep Hermes, and allow the file capabilities it needs.
+  if [ "$(stat -c %d /opt 2>/dev/null)" != "$(stat -c %d /home)" ]; then
+    die "/opt is not on the /home file system here, so a SteamOS update would remove Hermes from it."
+  fi
+  options=$(findmnt -no OPTIONS --target /opt 2>/dev/null || true)
+  case ",${options}," in
+    *,nosuid,*) die "/opt is mounted nosuid, which disables the file capabilities Hermes needs for KMS capture." ;;
+  esac
+}
+
+# Pieces that need the system image to change, which SteamOS does not allow.
+steamos_skip_extras() {
+  step "Optional pieces"
+  info "Hermes-KMS, EVDI, Hermes' Gamescope and login screen streaming need packages"
+  info "or kernel modules in SteamOS' read-only image; they are not installed here."
+}
+
+# ---------------------------------------------------------------------------
 # Steps
 
 preflight() {
@@ -913,12 +1389,18 @@ preflight() {
   fi
   detect_distro
   info "Distribution: ${distro} ${distro_version}, kernel $(uname -r), user ${USER}."
+  if [ "$distro" = steamos ]; then
+    steamos_preflight
+  fi
   if systemctl --user is-active --quiet hermes 2>/dev/null; then
     service_was_active=1
   fi
   if [ "$DRY_RUN" = 0 ]; then
     info "sudo will ask for your password once."
-    sudo -v || die "sudo is needed to install packages."
+    if ! sudo -v; then
+      [ "$distro" != steamos ] || die "sudo is needed to install Hermes. SteamOS' account has no password at first: set one with passwd, then run this again."
+      die "sudo is needed to install packages."
+    fi
   fi
   workdir=$(mktemp -d -t hermes-install.XXXXXX)
   if [ "$distro" = ubuntu ]; then
@@ -928,7 +1410,7 @@ preflight() {
 
 install_hermes() {
   step "Hermes"
-  local tag=latest pattern assets url file
+  local tag=latest pattern assets url file version
   [ "$CHANNEL" = nightly ] && tag=nightly
   pattern=$(hermes_package_pattern)
   info "Looking for the ${CHANNEL} package in ${HERMES_REPO}..."
@@ -950,7 +1432,12 @@ install_hermes() {
   fi
   file="${workdir}/$(url_basename "$url")"
   download_verified "$url" "$file"
-  install_local_package "$file"
+  if [ "$distro" = steamos ]; then
+    version=$(hermes_asset_version "$url") || die "could not parse the version of $(url_basename "$url")."
+    steamos_install "$file" "$version"
+  else
+    install_local_package "$file"
+  fi
   ok "Hermes installed."
 }
 
@@ -1809,7 +2296,23 @@ post_install_checks() {
     info "Dry run only: no packages, services or configuration were changed."
     return 0
   fi
-  if command -v hermes >/dev/null 2>&1; then
+  if [ "$distro" = steamos ]; then
+    if [ -x "${STEAMOS_PREFIX}/bin/hermes" ]; then
+      ok "Hermes executable found in ${STEAMOS_PREFIX}/bin."
+    else
+      warn "Hermes executable missing from ${STEAMOS_PREFIX}/bin."
+    fi
+    if [ "$(timeout 30 "${STEAMOS_PREFIX}/bin/hermes" --assets-dir 2>/dev/null)" = "${STEAMOS_PREFIX}/share/hermes" ]; then
+      ok "Hermes runs from ${STEAMOS_PREFIX} and reads its web UI there."
+    else
+      warn "${STEAMOS_PREFIX}/bin/hermes did not report ${STEAMOS_PREFIX}/share/hermes as its assets."
+    fi
+    if command -v getcap >/dev/null 2>&1 && getcap "${STEAMOS_PREFIX}/bin/hermes" 2>/dev/null | grep -q cap_sys_admin; then
+      ok "Hermes has the capabilities KMS capture needs."
+    else
+      warn "Hermes is missing its file capabilities; KMS capture will not work."
+    fi
+  elif command -v hermes >/dev/null 2>&1; then
     ok "Hermes executable found in PATH."
   else
     warn "Hermes executable missing from PATH."
@@ -1851,6 +2354,7 @@ summary() {
     info "Update summary (1=updated; 0=unchanged/skipped): Hermes=$updated_hermes KMS=$updated_kms Gamescope=$updated_gamescope EVDI=$updated_evdi"
   fi
   info "Web UI: https://localhost:47990 (create a username and password on first visit)."
+  [ "$distro" = steamos ] && info "Installed in ${STEAMOS_PREFIX}, which SteamOS updates keep."
   [ "$kms_ready" = 1 ] && info "Hermes-KMS: DKMS installed for this kernel."
   [ "$did_kwin_virtual" = 1 ] && info "KWin virtual desktop: enabled (needs KDE Plasma 6 Wayland)."
   [ "$did_broker" = 1 ] && info "Private-seat brokers: configured."
@@ -1919,7 +2423,9 @@ update_hermes() {
     return 0
   fi
   backup_config_for_update
-  if [ "$relation" = same ]; then
+  if [ "$distro" = steamos ]; then
+    steamos_install "$file" "$candidate"
+  elif [ "$relation" = same ]; then
     install_local_update_package "$file"
   else
     install_local_package "$file"
@@ -2191,10 +2697,13 @@ EOF
 
 run_updater() {
   update_hermes
-  update_kms
-  update_gamescope
-  update_evdi
-  update_isolation_method
+  # Nothing else can be installed on SteamOS.
+  if [ "$distro" != steamos ]; then
+    update_kms
+    update_gamescope
+    update_evdi
+    update_isolation_method
+  fi
   finish_update_service
   post_install_checks
   summary
@@ -2229,6 +2738,12 @@ main() {
       command -v sudo >/dev/null || die "sudo is required."
       command -v udevadm >/dev/null || die "udevadm is required."
     fi
+    # Only SteamOS is refused: this setup also serves distributions the
+    # package installer does not, so detect_distro must not run here.
+    # shellcheck disable=SC1090
+    if [ -r "$os_release_file" ] && [ "$(. "$os_release_file" && echo "${ID:-}")" = steamos ]; then
+      die "Hermes-KMS is not installed on SteamOS, so there is no pre-login capture to set up."
+    fi
     workdir=$(mktemp -d -t hermes-install.XXXXXX)
     configure_prelogin_render_access || die "could not configure Hermes-KMS host render access."
     return 0
@@ -2239,10 +2754,14 @@ main() {
     return 0
   fi
   install_hermes
-  install_kms
-  install_evdi_if_needed
-  install_isolated
-  setup_prelogin
+  if [ "$distro" = steamos ]; then
+    steamos_skip_extras
+  else
+    install_kms
+    install_evdi_if_needed
+    install_isolated
+    setup_prelogin
+  fi
   enable_service
   post_install_checks
   summary

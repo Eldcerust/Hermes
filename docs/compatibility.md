@@ -395,7 +395,8 @@ module is built and how the package is installed.
 | CachyOS / Arch | Verified | Development target. In-tree PKGBUILDs. |
 | Debian / Ubuntu | Expected to work | One `.deb` per supported LTS (24.04, 26.04), built in CI; not exercised as a desktop. Match the `ubuntuNN.NN` in the filename to your release. |
 | Fedora | Expected to work | One `.rpm` per supported release (43, 44), built in CI; not exercised as a desktop. Match the `.fcNN` in the filename to your release. |
-| Bazzite / Silverblue / SteamOS | Partial | See below. |
+| Bazzite / Silverblue | Partial | See below. |
+| SteamOS | Partial | Hermes only, as a portable install in `/opt/hermes`; no Hermes-KMS, EVDI or isolated sessions. Checked against SteamOS 3.8's packages, not yet on a Steam Deck. See below. |
 
 ### Image-based distributions
 
@@ -407,6 +408,12 @@ installing it to `/usr/lib/modules/<kver>/extra`, with optional MOK signing.
 
 Separately, `packaging/container` holds a runtime image that runs Hermes on a
 headless sway session with audio and XWayland.
+
+SteamOS is neither ostree nor bootc: its image is replaced whole on update,
+along with any change in `/etc` that it does not keep. The installer unpacks the
+Arch package into `/opt/hermes`, which SteamOS keeps on `/home`, with the
+libraries it needs from Arch
+([SteamOS](getting_started.md#steamos)).
 
 ## GPUs and encoders
 
