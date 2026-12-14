@@ -3799,6 +3799,16 @@ namespace video {
     return probe_encoders(prefer_vulkan);
   }
 
+  int ensure_encoder_for_launch(bool prefer_vulkan) {
+    const auto &configured_encoder = config::video.encoder;
+    const bool requested_vulkan = prefer_vulkan && configured_encoder.empty();
+    if (chosen_encoder && chosen_encoder_preferred_vulkan == requested_vulkan &&
+        (configured_encoder != vulkan.name || chosen_encoder == &vulkan)) {
+      return 0;
+    }
+    return probe_encoders(prefer_vulkan);
+  }
+
   int probe_encoders(bool prefer_vulkan) {
     // An explicit host choice always wins over a client's Auto preference.
     prefer_vulkan = prefer_vulkan && config::video.encoder.empty();

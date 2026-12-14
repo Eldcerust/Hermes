@@ -1461,7 +1461,7 @@ namespace nvhttp {
   static video::capture_readiness_status_e check_preferred_capture(
     const video::config_t &stream, const std::string &client, bool prefer_vulkan, std::string &failure
   ) {
-    if (video::probe_encoders(prefer_vulkan)) {
+    if (video::ensure_encoder_for_launch(prefer_vulkan)) {
       failure = "No working video encoder was found";
       return video::capture_readiness_status_e::failed;
     }

@@ -406,6 +406,13 @@ namespace video {
   int probe_encoders(bool prefer_vulkan = false);
 
   /**
+   * @brief Reuse the encoder selected during launch preparation, or probe
+   * when a resume changes the encoder preference.
+   * @warning Only call with no active client streams.
+   */
+  int ensure_encoder_for_launch(bool prefer_vulkan);
+
+  /**
    * @brief Codec and color depth for a capture readiness check.
    *
    * An HDR launch may legitimately use SDR when the output cannot provide

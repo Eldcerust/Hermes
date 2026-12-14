@@ -1187,10 +1187,6 @@ namespace confighttp {
   void getFaviconImage(resp_https_t response, req_https_t request) {
     print_req(request);
 
-    if (!checkIPOrigin(response, request)) {
-      return;
-    }
-
     send_web_asset(response, request, WEB_DIR "images/hermes.ico", "image/x-icon");
   }
 
@@ -1203,10 +1199,6 @@ namespace confighttp {
    */
   void getHermesLogoImage(resp_https_t response, req_https_t request) {
     print_req(request);
-
-    if (!checkIPOrigin(response, request)) {
-      return;
-    }
 
     send_web_asset(response, request, WEB_DIR "images/logo-hermes-45.png", "image/png");
   }
@@ -1229,10 +1221,6 @@ namespace confighttp {
    */
   void getNodeModules(resp_https_t response, req_https_t request) try {
     print_req(request);
-
-    if (!checkIPOrigin(response, request)) {
-      return;
-    }
 
     fs::path webDirPath(WEB_DIR);
     fs::path nodeModulesPath(webDirPath / "assets");
@@ -2196,7 +2184,7 @@ namespace confighttp {
           notices.push_back(std::move(notice));
         } else if (status.encoder == "vulkan" && stream["hdr_mode"] == "hdr" &&
                    (config::video.hevc_hdr10plus || config::video.hevc_dolby_vision)) {
-          const auto notice = "Vulkan Video alpha supports HDR10. HDR10+ and Dolby Vision use the VA-API encoder."s;
+          const auto notice = "Vulkan (beta) supports HDR10. HDR10+ and Dolby Vision require the VA-API encoder."s;
           BOOST_LOG(info) << "[HestiaAPI] Notice for the client: "sv << notice;
           notices.push_back(notice);
         }
@@ -3636,10 +3624,6 @@ namespace confighttp {
    */
   void getLocale(resp_https_t response, req_https_t request) {
     print_req(request);
-
-    if (!checkIPOrigin(response, request)) {
-      return;
-    }
 
     nlohmann::json output_tree;
     output_tree["status"] = true;
