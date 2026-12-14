@@ -593,6 +593,10 @@ static int check_capabilities(const AVVulkanDeviceContext *vk, int fd) {
         VK_KHR_VIDEO_ENCODE_H264_EXTENSION_NAME,
         VK_KHR_VIDEO_ENCODE_H265_EXTENSION_NAME,
         VK_KHR_VIDEO_ENCODE_AV1_EXTENSION_NAME,
+        VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME,
+        VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME,
+        VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME,
+        VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME,
         "VK_KHR_video_encode_intra_refresh",
         "VK_VALVE_video_encode_rgb_conversion",
     };
@@ -610,6 +614,17 @@ static int check_capabilities(const AVVulkanDeviceContext *vk, int fd) {
            hermes_vulkan_has_encode_queue(vk, AV_CODEC_ID_H264),
            hermes_vulkan_has_encode_queue(vk, AV_CODEC_ID_HEVC),
            hermes_vulkan_has_encode_queue(vk, AV_CODEC_ID_AV1));
+    const VkPhysicalDeviceExternalSemaphoreInfo semaphore = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_SEMAPHORE_INFO,
+        .handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
+    };
+    VkExternalSemaphoreProperties sync_file = {
+        .sType = VK_STRUCTURE_TYPE_EXTERNAL_SEMAPHORE_PROPERTIES,
+    };
+    vkGetPhysicalDeviceExternalSemaphoreProperties(vk->phys_dev, &semaphore, &sync_file);
+    printf("capability.sync_fd_import=%d\ncapability.sync_fd_export=%d\n",
+           (sync_file.externalSemaphoreFeatures & VK_EXTERNAL_SEMAPHORE_FEATURE_IMPORTABLE_BIT) != 0,
+           (sync_file.externalSemaphoreFeatures & VK_EXTERNAL_SEMAPHORE_FEATURE_EXPORTABLE_BIT) != 0);
 
     if (properties.properties.vendorID == 0x1002) {
         struct drm_amdgpu_info_firmware firmware = {0};

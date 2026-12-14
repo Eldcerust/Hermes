@@ -12,6 +12,7 @@
 #include <list>
 #include <mutex>
 #include <thread>
+#include <tuple>
 
 // lib includes
 #include <boost/pointer_cast.hpp>
@@ -915,9 +916,13 @@ namespace video {
   struct vulkan_adapter_t {
     std::string selector;
     std::optional<vulkan_uuid_t> uuid;
+    std::string name;
+    VkDriverId driver {};
+    VkPhysicalDeviceType type {};
+    VkDeviceSize local_memory {};
   };
 
-  static std::vector<vulkan_adapter_t> discrete_vulkan_adapters() {
+  static std::vector<vulkan_adapter_t> vulkan_adapters() {
     auto loader = dyn::handle({"libvulkan.so.1"});
     if (!loader) {
       return {};
@@ -946,7 +951,11 @@ namespace video {
     });
     auto enumerate = reinterpret_cast<PFN_vkEnumeratePhysicalDevices>(get_proc(instance, "vkEnumeratePhysicalDevices"));
     auto properties = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(get_proc(instance, "vkGetPhysicalDeviceProperties2"));
+    auto memory_properties = reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties>(get_proc(instance, "vkGetPhysicalDeviceMemoryProperties"));
     auto queue_families = reinterpret_cast<PFN_vkGetPhysicalDeviceQueueFamilyProperties>(get_proc(instance, "vkGetPhysicalDeviceQueueFamilyProperties"));
+    if (!enumerate || !properties || !memory_properties || !queue_families) {
+      return {};
+    }
 
     uint32_t count = 0;
     if (enumerate(instance, &count, nullptr) != VK_SUCCESS || count == 0) {
@@ -959,16 +968,6 @@ namespace video {
     std::vector<vulkan_adapter_t> adapters;
     for (uint32_t index = 0; index < count; ++index) {
       const auto physical_device = devices[index];
-      VkPhysicalDeviceIDProperties id {};
-      id.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
-      VkPhysicalDeviceProperties2 device {};
-      device.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
-      device.pNext = &id;
-      properties(physical_device, &device);
-      if (device.properties.deviceType != VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) {
-        continue;
-      }
-
       uint32_t queue_count = 0;
       queue_families(physical_device, &queue_count, nullptr);
       std::vector<VkQueueFamilyProperties> queues(queue_count);
@@ -980,9 +979,24 @@ namespace video {
         continue;
       }
 
+      VkPhysicalDeviceDriverProperties driver {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+      VkPhysicalDeviceIDProperties id {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES, &driver};
+      VkPhysicalDeviceProperties2 device {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &id};
+      properties(physical_device, &device);
+
+      VkPhysicalDeviceMemoryProperties memory {};
+      memory_properties(physical_device, &memory);
+      VkDeviceSize local_memory = 0;
+      for (uint32_t heap = 0; heap < memory.memoryHeapCount; ++heap) {
+        if (memory.memoryHeaps[heap].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) {
+          local_memory += memory.memoryHeaps[heap].size;
+        }
+      }
+
       vulkan_uuid_t uuid;
       std::ranges::copy(id.deviceUUID, uuid.begin());
-      adapters.push_back({std::to_string(index), uuid});
+      adapters.push_back({std::to_string(index), uuid, device.properties.deviceName, driver.driverID,
+                          device.properties.deviceType, local_memory});
     }
     return adapters;
   }
@@ -1032,16 +1046,11 @@ namespace video {
       BOOST_LOG(error) << "Couldn't open the Vulkan Video device: "sv << av_make_error_string(message, sizeof(message), result);
       return result;
     }
-    // Verify the actual device, including explicit adapters and any change in
-    // enumeration order between instances. Only hand discrete GPUs to the encoder.
+    // Verify the actual device in case enumeration order changes between instances.
     const auto *hw_device = reinterpret_cast<const AVHWDeviceContext *>(device->data);
     VkPhysicalDeviceIDProperties id {};
     id.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
     const auto properties = vulkan_device_properties(*hw_device, &id);
-    if (properties.deviceType != VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) {
-      BOOST_LOG(error) << "Vulkan Video needs a discrete encoder GPU. Adapter ["sv << properties.deviceName << "] is integrated or virtual."sv;
-      return AVERROR(ENODEV);
-    }
     if (const auto &expected = selected_vulkan_adapter.uuid; expected && !std::ranges::equal(*expected, id.deviceUUID)) {
       BOOST_LOG(error) << "Vulkan device order changed while opening adapter ["sv << adapter << "]."sv;
       return AVERROR(ENODEV);
@@ -3428,23 +3437,36 @@ namespace video {
     return supports(encoder.hevc, active_hevc_mode) && supports(encoder.av1, active_av1_mode);
   }
 
+  static void rank_vulkan_adapters(std::vector<vulkan_adapter_t> &adapters, const std::string &preferred) {
+    // Prefer the driver with a qualified capture handoff. The probe can
+    // still consider other drivers and integrated GPUs.
+    std::ranges::stable_sort(adapters, std::ranges::greater {}, [](const vulkan_adapter_t &adapter) {
+      const int gpu_rank = adapter.type == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 2 :
+                           adapter.type == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ? 1 : 0;
+      return std::tuple {adapter.driver == VK_DRIVER_ID_MESA_RADV, gpu_rank, adapter.local_memory};
+    });
+    if (!preferred.empty()) {
+      const auto detected = std::ranges::find_if(adapters, [&](const vulkan_adapter_t &adapter) {
+        return adapter.selector == preferred || adapter.name == preferred;
+      });
+      if (detected != adapters.end()) {
+        std::rotate(adapters.begin(), detected, detected + 1);
+      } else {
+        // Let FFmpeg resolve a DRM node or partial device name.
+        adapters.insert(adapters.begin(), {preferred, std::nullopt, {}, {}, {}, {}});
+      }
+    }
+  }
+
   static bool validate_vulkan_encoder(bool expect_failure) {
     // Codec capability probing uses GPU-generated pictures, independently of
     // the compositor's current output. The launch probe checks the real output.
     const bool old_probe_without_display = std::exchange(probe_without_display, true);
     const auto restore_display_probe = util::fail_guard([&] { probe_without_display = old_probe_without_display; });
-    auto adapters = discrete_vulkan_adapters();
-    const auto &preferred = config::video.adapter_name;
-    if (!preferred.empty()) {
-      const auto detected = std::ranges::find(adapters, preferred, &vulkan_adapter_t::selector);
-      if (detected != adapters.end()) {
-        std::rotate(adapters.begin(), detected, detected + 1);
-      } else {
-        adapters.insert(adapters.begin(), {preferred, std::nullopt});
-      }
-    }
+    auto adapters = vulkan_adapters();
+    rank_vulkan_adapters(adapters, config::video.adapter_name);
     if (adapters.empty()) {
-      BOOST_LOG(warning) << "Vulkan Video found no discrete GPU with a video encode queue."sv;
+      BOOST_LOG(warning) << "Vulkan Video found no adapter with a video encode queue."sv;
     }
 
     struct adapter_capabilities_t {
@@ -3694,6 +3716,10 @@ namespace video {
     );
     if (!frame) {
       if (timed_out || status == platf::capture_e::timeout) {
+        if (&encoder == &vulkan) {
+          failure = "Vulkan Video could not verify a frame from " + label + " within 5 seconds";
+          return capture_readiness_status_e::failed;
+        }
         // A display that is up but has nothing new to show is not broken.
         BOOST_LOG(warning) << "Capture readiness: " << label << " produced no new frame within 5 seconds; continuing"sv;
         return capture_readiness_status_e::ready;

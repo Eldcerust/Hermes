@@ -14,7 +14,7 @@ env HERMES_MCPP_FFMPEG_PREFIX="$PWD/target/vulkan-ffmpeg-sdk/install/ffmpeg" mak
 
 The SDK build checks for H.264, HEVC and AV1 Vulkan encoder symbols, and for
 FFmpeg's DRM hardware context. Reuse the SDK for subsequent package builds.
-For a live test, set **Advanced → Encoder** to **Vulkan Video (alpha)** and
+For a live test, set **Advanced → Encoder** to **Vulkan (beta)** and
 use the **Hermes-KMS** virtual display. Start with a new 1920×1080 at 60 Hz
 Desktop session using HEVC SDR and an unscaled virtual output. Use a busy
 scene and check the stream report for Vulkan as the active encoder. In the
@@ -22,6 +22,25 @@ host log, look for `Hermes-KMS Vulkan DMA-BUF capture ready` and the live
 `hevc_vulkan` encoder. The live test needs a driver and compositor that
 support the DMA-BUF modifier and producer and consumer fence handoff.
 The software Vulkan tests only check the conversion shader and layout.
+
+### NVIDIA AV1 encode check
+
+The pinned SDK includes the upstream fixes for rotated AV1 reference slots,
+keyframe CDF initialization and AV1 rate-control quantizer parameters on
+NVIDIA. Use the RTX 5090's render node from `/dev/dri/by-path/`. Build the
+probe bundle with that SDK before running the test below.
+
+```bash
+target/vulkan-probes/check_encode_input --bitrate-kbps=10000 /dev/dri/renderD130 av1_vulkan sdr 1920 1080 60 600 target/vulkan-probes /tmp/hermes-rtx5090-av1.obu
+ffprobe -v error -f obu -show_streams /tmp/hermes-rtx5090-av1.obu
+ffmpeg -nostdin -v error -xerror -f obu -i /tmp/hermes-rtx5090-av1.obu -f null -
+```
+
+Substitute the actual render node on the test host. Capture the probe's GPU
+and driver lines as well as the decode result. This checks the NVIDIA encoder
+against a GPU-generated frame. Live Vulkan encoding from NVIDIA scanout or
+an isolated KWin desktop still requires a capture path that can hand off
+the compositor's buffer and protect it until the GPU finishes reading.
 
 ## Run the host qualification suite
 

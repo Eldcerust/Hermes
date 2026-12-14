@@ -267,9 +267,19 @@ static int collect_packets(AVCodecContext *context, AVPacket *packet, bool flush
         if (!stats->packets) {
             stats->first_packet_us = av_gettime_relative() - stats->started_us;
         }
-        if (stats->bitstream && fwrite(packet->data, 1, (size_t) packet->size, stats->bitstream) != (size_t) packet->size) {
-            av_packet_unref(packet);
-            return AVERROR(EIO);
+        if (stats->bitstream) {
+            // The low-overhead AV1 demuxer requires a temporal delimiter.
+            // The probe disables B pictures, so each packet is one temporal unit.
+            static const uint8_t temporal_delimiter[] = {0x12, 0x00};
+            const unsigned av1_temporal_delimiter_type = 2;
+            const bool needs_delimiter = context->codec_id == AV_CODEC_ID_AV1 &&
+                                         ((packet->data[0] >> 3) & 0x0f) != av1_temporal_delimiter_type;
+            if ((needs_delimiter && fwrite(temporal_delimiter, 1, sizeof(temporal_delimiter), stats->bitstream) !=
+                                    sizeof(temporal_delimiter)) ||
+                fwrite(packet->data, 1, (size_t) packet->size, stats->bitstream) != (size_t) packet->size) {
+                av_packet_unref(packet);
+                return AVERROR(EIO);
+            }
         }
         stats->packets++;
         stats->bytes += (uint64_t) packet->size;
@@ -307,15 +317,23 @@ static int add_hdr10_metadata(AVFrame *picture) {
 int main(int argc, char **argv) {
     const char *program = argv[0];
     const char *tune = "ull";
-    if (argc > 1 && strncmp(argv[1], "--tune=", 7) == 0) {
-        tune = argv[1] + 7;
+    int bitrate_kbps = 20000;
+    while (argc > 1) {
+        if (strncmp(argv[1], "--tune=", 7) == 0) {
+            tune = argv[1] + 7;
+        } else if (strncmp(argv[1], "--bitrate-kbps=", 15) == 0) {
+            bitrate_kbps = positive_int(argv[1] + 15);
+        } else {
+            break;
+        }
         --argc;
         ++argv;
     }
     const bool driver_defaults = strcmp(tune, "default") == 0;
     if (argc < 7 || argc > 10 || strncmp(argv[1], "/dev/dri/renderD", 16) != 0 ||
+        bitrate_kbps <= 0 || bitrate_kbps > INT_MAX / 1000 ||
         !(driver_defaults || strcmp(tune, "ll") == 0 || strcmp(tune, "ull") == 0)) {
-        fprintf(stderr, "Usage: %s [--tune=ull|ll|default] /dev/dri/renderDNNN av1_vulkan|hevc_vulkan|h264_vulkan pq|sdr width height fps [frames [shader-directory [HEVC-output]]]\n",
+        fprintf(stderr, "Usage: %s [--tune=ull|ll|default] [--bitrate-kbps=N] /dev/dri/renderDNNN av1_vulkan|hevc_vulkan|h264_vulkan pq|sdr width height fps [frames [shader-directory [elementary-output]]]\n",
                 program);
         return EXIT_FAILURE;
     }
@@ -334,11 +352,6 @@ int main(int argc, char **argv) {
         fprintf(stderr, "Select a supported codec and range, even dimensions, and positive fps and frame count\n");
         return EXIT_FAILURE;
     }
-    if (bitstream_path && strcmp(argv[2], "hevc_vulkan") != 0) {
-        fprintf(stderr, "Elementary stream output is supported for HEVC only\n");
-        return EXIT_FAILURE;
-    }
-
     AVBufferRef *drm = NULL;
     AVBufferRef *device = NULL;
     AVCodecContext *context = NULL;
@@ -390,7 +403,7 @@ int main(int argc, char **argv) {
     context->color_primaries = hdr ? AVCOL_PRI_BT2020 : AVCOL_PRI_BT709;
     context->color_trc = hdr ? AVCOL_TRC_SMPTE2084 : AVCOL_TRC_BT709;
     context->colorspace = hdr ? AVCOL_SPC_BT2020_NCL : AVCOL_SPC_BT709;
-    context->bit_rate = 20000000;
+    context->bit_rate = bitrate_kbps * INT64_C(1000);
     context->rc_max_rate = context->bit_rate;
     context->rc_buffer_size = (int) (context->bit_rate / fps);
     context->gop_size = INT16_MAX;
@@ -458,7 +471,7 @@ int main(int argc, char **argv) {
         goto done;
     }
     if (bitstream_path) {
-        stage = "Create HEVC probe bitstream";
+        stage = "Create probe bitstream";
         stats.bitstream = fopen(bitstream_path, "wbx");
         if (!stats.bitstream) {
             error = AVERROR(errno);
@@ -500,7 +513,7 @@ int main(int argc, char **argv) {
 
     const int64_t elapsed_us = av_gettime_relative() - stats.started_us;
     if (stats.bitstream) {
-        stage = "Close HEVC probe bitstream";
+        stage = "Close probe bitstream";
         const int result = fclose(stats.bitstream);
         stats.bitstream = NULL;
         if (result != 0) {
@@ -517,6 +530,7 @@ int main(int argc, char **argv) {
     printf("%s: %dx%d %s, configured at %d fps on %s\n",
            argv[2], width, height, argv[3], fps, properties.properties.deviceName);
     printf("Vulkan driver: %s (%s); FFmpeg: %s\n", driver.driverName, driver.driverInfo, av_version_info());
+    printf("Requested bitrate: %d kbit/s\n", bitrate_kbps);
     printf("Tuning: %s, first packet: %.3f ms from first submission\n", tune, stats.first_packet_us / 1000.0);
     printf("Synthetic GPU input (%s): %d submissions, %" PRIu64 " packets, %" PRIu64
            " bytes, %.1f submissions/s including drain\n",

@@ -59,7 +59,7 @@ def run(directory, label, command, *, env=None):
 def read_capabilities(log):
     fields = dict(re.findall(r"^capability\.(\w+)=(.*)$", log or "", re.MULTILINE))
     return {
-        name: value == "1" if name.startswith(("VK_", "queue_")) else
+        name: value == "1" if name.startswith(("VK_", "queue_", "sync_fd_")) else
         int(value) if name in ("driver_version", "vcn_firmware_version", "vcn_firmware_feature") else value
         for name, value in fields.items()
     }

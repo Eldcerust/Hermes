@@ -3016,7 +3016,7 @@ virtual displays in e.g. Hyprland using this method.
     </tr>
     <tr>
         <td>vulkan</td>
-        <td>Opt-in Linux Vulkan Video alpha for H.264, HEVC and AV1</td>
+        <td>Opt-in Linux Vulkan Video beta for H.264, HEVC and AV1</td>
     </tr>
     <tr>
         <td>software</td>
@@ -3025,9 +3025,9 @@ virtual displays in e.g. Hyprland using this method.
   </tbody>
 </table>
 
-#### Vulkan Video alpha
+#### Vulkan Video beta
 
-Select **Vulkan Video (alpha)** under **Advanced → Encoder**, or set
+Select **Vulkan (beta)** under **Advanced → Encoder**, or set
 `encoder = vulkan`. Use **Auto** with the client's Vulkan preference to
 allow fallback during encoder capability checks. Forcing Vulkan makes an
 unsupported encoder or live capture configuration fail visibly.
@@ -3039,10 +3039,10 @@ requires the AMD Mesa Vulkan driver (RADV) with encode support for the
 requested codec, compatible DRM format modifiers and external memory and
 semaphore support. The scanout needs an implicitly synchronized DMA-BUF so
 AMDGPU can wait on the compositor's writes and register the conversion
-fence with the buffer reservation during GPU submission. The alpha supports a separate SDR desktop or an active
-full-range 10-bit PQ scanout for HDR10. HDR10 also requires HEVC Main10 or
-AV1 10-bit encode support. Separate cursor planes, scaling, HDR10+ and
-Dolby Vision are outside the Vulkan alpha. A client can use its ordinary
+fence with the buffer reservation during GPU submission. Start with SDR.
+Experimental HDR10 requires an active full-range 10-bit PQ scanout and
+HEVC Main10 or AV1 10-bit encode support. Separate cursor planes, scaling, HDR10+ and
+Dolby Vision are outside the Vulkan beta. A client can use its ordinary
 hardware decoder, such as Android MediaCodec. Client frame pacing works
 independently of the host encoder.
 
@@ -3050,22 +3050,22 @@ Hermes requests ultra-low-latency tuning for rendered streaming content
 and retries with low-latency tuning and then the driver defaults if needed.
 FFmpeg chooses the rate-control mode supported by the GPU at the negotiated
 stream bitrate.
-Qualify the alpha on a local network first. The linked Vulkan encoder uses
+Qualify the beta on a local network first. The linked Vulkan encoder uses
 keyframes to recover from reference loss. WAN and cellular recovery are
 still unqualified.
 
-The bundled FFmpeg revision in standard packages has Vulkan disabled.
-Build with a compatible static Open-Pantheon build-deps SDK compiled with
-`BUILD_FFMPEG_VULKAN=ON`. Set `HERMES_MCPP_FFMPEG_PREFIX` to the absolute
-path containing the SDK's `include` and `lib` directories before running
+The Arch PR and main builds use the Vulkan-enabled SDK. To build locally,
+use `scripts/build-vulkan-ffmpeg-sdk.sh` and set `HERMES_MCPP_FFMPEG_PREFIX` to
+the resulting absolute path containing the SDK's `include` and `lib` directories before running
 the normal package build. The prefix must include matching FFmpeg and
 libcbs headers and archives, plus static x264, x265 and SVT-AV1 libraries.
-Hermes tries the preferred Vulkan adapter first. If it cannot encode or
-does not support a configured HEVC or AV1 mode, Hermes tries the other
-discrete GPUs in Vulkan device order. If none support every configured
-codec mode, Hermes uses the first working adapter and offers the codecs
-that passed on that adapter. With no preferred adapter, Hermes starts with
-the first discrete GPU.
+Hermes probes the preferred adapter first. Automatic probing considers
+every adapter with a Vulkan Video encode queue. It prioritizes the driver
+with a qualified capture handoff, then discrete and integrated GPUs, and
+uses device-local memory to break ties. If no adapter supports every
+configured codec mode, Hermes uses the first one that can encode and
+advertises the codecs it verified. Launch readiness checks the selected
+adapter with a real captured frame.
 Set the preferred adapter by Vulkan device index, name or DRM render node.
 DRM render nodes require an FFmpeg build with DRM device support.
 

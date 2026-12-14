@@ -485,7 +485,9 @@ namespace platf::vulkan {
       writable.srcQueueFamilyIndex = writable.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
       writable.image = target.img[0];
       writable.subresourceRange = color_range;
-      vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+      // The encoder image's timeline wait starts at TRANSFER. Order the
+      // layout transition after that wait without delaying source sampling.
+      vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                            0, 0, nullptr, 0, nullptr, 1, &writable);
       const VkBufferImageCopy regions[] {
         {0, row_width, 0, {VK_IMAGE_ASPECT_PLANE_0_BIT, 0, 0, 1}, {}, {width, height, 1}},

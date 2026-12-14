@@ -9,6 +9,7 @@ fi
 
 mkdir -p -- "$1"
 sdk=$(cd -- "$1" && pwd -P)
+script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 revision=b08c74a02bfb2e8bbe3eccaf224ff05a174aae87
 source_dir="$sdk/source"
 git init -q "$source_dir"
@@ -25,6 +26,14 @@ cmake -S "$source_dir" -B "$sdk/build" -G Ninja \
     -DBUILD_FFMPEG_CUDA_LLVM=OFF -DFFMPEG_EXTRA_CONFIGURE=--enable-libdrm \
     -DCMAKE_INSTALL_PREFIX="$sdk/install" \
     -DPARALLEL_BUILDS="${HERMES_VULKAN_SDK_JOBS:-$(nproc)}"
+
+# build-deps recreates this copy from its pinned checkout on configure. Apply
+# the upstream AV1 fixes there so the SDK source checkout stays reproducible.
+ffmpeg_build="$sdk/build/FFmpeg/FFmpeg"
+patches=("$script_dir"/ffmpeg-vulkan-patches/*.patch)
+git -C "$ffmpeg_build" apply --check "${patches[@]}"
+git -C "$ffmpeg_build" apply "${patches[@]}"
+
 cmake --build "$sdk/build"
 cmake --install "$sdk/build"
 

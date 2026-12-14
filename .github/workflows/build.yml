@@ -589,7 +589,14 @@ jobs:
       # hermes-streaming-*.pkg.tar.zst (same paths, service, deps). makepkg
       # refuses to run as root, hence the `builder` user created above.
       - name: Build the FFmpeg SDK with Vulkan Video
-        if: github.ref == 'refs/heads/test/vulkan-alpha' || github.ref == 'refs/heads/test/vulkan-ci' || github.ref == 'refs/heads/work/vulkan-gpu-pipeline'
+        if: >-
+          github.event_name == 'pull_request' ||
+          github.ref == 'refs/heads/main' ||
+          startsWith(github.ref, 'refs/tags/v') ||
+          github.ref == 'refs/heads/review/vulkan-owner-signed' ||
+          github.ref == 'refs/heads/test/vulkan-alpha' ||
+          github.ref == 'refs/heads/test/vulkan-ci' ||
+          github.ref == 'refs/heads/work/vulkan-gpu-pipeline'
         shell: bash
         run: |
           set -euo pipefail
