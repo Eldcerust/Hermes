@@ -32,6 +32,12 @@ os_release() {
 }
 
 failures=0
+# Whether the release tagged $1 has a SteamOS build.
+steamos_published() {
+  curl -fsSL ${GITHUB_TOKEN:+-H "Authorization: Bearer ${GITHUB_TOKEN}"} \
+    "https://api.github.com/repos/Open-Pantheon/Hermes/releases/tags/$1" |
+    grep -Eq '"name": *"hermes-steamos-[0-9][^"]*-x86_64[.]tar[.]zst"'
+}
 # check DISTRO "ARGS" PATTERN... : each pattern must appear in the output, a
 # pattern starting with ! must not.
 check() {
@@ -75,9 +81,15 @@ check ubuntu-24.04 "" 'apt-get install -y .*/hermes_[0-9][^ ]*_ubuntu24[.]04_amd
 check ubuntu-26.04 "--nightly" 'apt-get install -y .*/hermes_[0-9][^ ]*_ubuntu26[.]04_amd64[.]deb'
 check fedora-43 "" 'dnf install -y .*/hermes-[0-9][^ ]*[.]fc43[.]x86_64[.]rpm' "dnf install -y .*/${kms_core}-0[.]4[.]1-[^ ]*[.]noarch[.]rpm"
 check fedora-44 "" 'dnf install -y .*/hermes-[0-9][^ ]*[.]fc44[.]x86_64[.]rpm' "dnf install -y .*/${kms_core}-0[.]4[.]1-[^ ]*[.]fc44[.]noarch[.]rpm"
-# SteamOS unpacks the Arch package into /opt/hermes: no pacman, no driver.
-check steamos "" 'Would unpack hermes-streaming-[0-9][^ ]*-x86_64[.]pkg[.]tar[.]zst' \
-  'install -D -m 0644 .*/etc/udev/rules.d/60-hermes.rules' '!pacman -U' '!hermes-streaming-debug' '!hermes-kms-dkms'
+# SteamOS unpacks its own build into /opt/hermes: no pacman, no driver. The
+# nightly carries one from the first build of packaging/steamos on, a release
+# from the one after; until then there is nothing to resolve.
+if steamos_published nightly; then
+  check steamos "--nightly" 'Would unpack hermes-steamos-[0-9][^ ]*-x86_64[.]tar[.]zst' \
+    'install -D -m 0644 .*/etc/udev/rules.d/60-hermes.rules' '!pacman -U' '!hermes-streaming' '!hermes-kms-dkms'
+else
+  echo "skip: steamos (the nightly has no SteamOS build yet)"
+fi
 check fedora-45 "--nightly" 'dnf install -y .*/hermes-[0-9][^ ]*[.]fc45[.]x86_64[.]rpm' "dnf install -y .*/${kms_core}-0[.]4[.]1-[^ ]*[.]noarch[.]rpm"
 
 if [ "$failures" -ne 0 ]; then

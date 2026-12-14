@@ -13,7 +13,7 @@ run `scripts/bump-version.sh <major|minor|patch>` — it moves everything under
 
 ### Added
 
-- Install Hermes on SteamOS. The installer no longer takes SteamOS for Arch: it unpacks the Arch package into `/opt/hermes`, which SteamOS updates keep, with the libraries Hermes needs from Arch's packages, then adds the user service, the menu entries and the virtual input udev rule. Needs a build after 0.8.0.
+- Install Hermes on SteamOS 3.8 and later, tray and Game Mode tool included. Releases and nightlies carry a SteamOS build, `hermes-steamos-VERSION-x86_64.tar.zst`, made on SteamOS 3.8 against its own libraries and checked against the SteamOS 3.8, 3.9 and 3.10 images. The installer no longer takes SteamOS for Arch: it unpacks that build into `/opt/hermes`, which SteamOS updates keep, then adds the user service, the menu entries and the virtual input udev rule.
 - `hermes --assets-dir` prints where Hermes reads its web UI and other assets.
 - Always keep Hermes running (Linux, off by default): starts Hermes again about 10 seconds after it ends, unless it was stopped on purpose. A Hermes that keeps failing to start is left stopped after 10 tries in 5 minutes.
 

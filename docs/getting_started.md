@@ -262,41 +262,41 @@ machine, so a machine meant to stream from boot needs automatic login.
 #### SteamOS
 
 SteamOS reports itself as like Arch, but pacman cannot install into its image,
-and SteamOS lags Arch: the Arch package needs a newer glibc and OpenSSL than
-any SteamOS has. The installer recognizes SteamOS and installs Hermes from the
-Arch package as a portable tree instead. A SteamOS derivative gets the same
-install only when its `/usr` is read-only; any other Arch system keeps using
-pacman.
+and SteamOS lags Arch: the Arch package needs a newer glibc, OpenSSL and Qt
+than SteamOS has. So each Hermes release and nightly also carries a SteamOS
+build, `hermes-steamos-VERSION-x86_64.tar.zst`, and the installer recognizes
+SteamOS and installs that one. A SteamOS derivative gets the same install only
+when its `/usr` is read-only; any other Arch system keeps using pacman.
 
 ```bash
 passwd   # once: SteamOS' account has no password, and sudo needs one
 curl -fsSL https://raw.githubusercontent.com/Open-Pantheon/Hermes/main/scripts/install.sh | bash
 ```
 
+- **Which SteamOS.** SteamOS 3.8 and later. The build is made on SteamOS 3.8
+  with its own libraries, Qt included, and those keep working in later
+  releases. CI checks it against the package lists of the SteamOS 3.8, 3.9 and
+  3.10 images and runs it on each (`packaging/steamos`). The installer refuses
+  an older SteamOS.
 - **Where.** Everything goes to `/opt/hermes`. On SteamOS, `/opt` is a bind
   mount of `/home/.steamos/offload/opt`, so system updates keep it. The tree
   belongs to root: `hermes` runs with file capabilities for KMS capture, so
   nothing it loads may be writable by your account.
-- **Libraries.** The installer bundles the libraries Hermes needs in
-  `/opt/hermes/lib`, from Arch's own packages, each checked against the
-  SHA-256 in the Arch repository database. It points the executables at them
-  and at the bundled glibc. It takes a library whose soname Arch has since
-  moved on from the [Arch Linux Archive](https://archive.archlinux.org/) of the
-  day the Hermes package was built. The graphics drivers, the PipeWire and
-  PulseAudio client libraries and Qt stay SteamOS' own. If SteamOS' Qt is older
-  than the one `hermes-tray` or `hermes-gamemode` was built with, that tool is
-  left out, and the installer says so. `HERMES_ARCH_MIRROR` picks another Arch
-  mirror.
+- **Libraries.** Everything comes from SteamOS itself, except the few libraries
+  its image does not have (miniupnpc, and Hermes' own PyroWave), which are in
+  `/opt/hermes/lib`.
 - **Service and menu.** The service is `~/.config/systemd/user/hermes.service`,
-  and the menu entries are in `~/.local/share/applications`. The udev rule for
-  virtual input is `/etc/udev/rules.d/60-hermes.rules`. SteamOS drops changes
-  to `/etc` on update, so the installer adds that rule to the list SteamOS keeps
+  and the menu entries, the tray and Game Mode's included, are in
+  `~/.local/share/applications`. The udev rule for virtual input is
+  `/etc/udev/rules.d/60-hermes.rules`. SteamOS drops changes to `/etc` on
+  update, so the installer adds that rule to the list SteamOS keeps
   (`/etc/atomic-update.conf.d/hermes.conf`).
 - **Not installed.** Hermes-KMS, EVDI, Hermes' Gamescope and login screen
-  streaming need changes to the read-only image.
-- **Builds.** Hermes must find its web UI beside its executable, which builds
-  after 0.8.0 do (`hermes --assets-dir` prints where it looks). With 0.8.0 the
-  installer stops and says so: add `--nightly`.
+  streaming need changes to the read-only image. Detached desktops need a
+  newer KWin screencast protocol than SteamOS 3.8 has, so the SteamOS build
+  leaves `hermes-detached-session` out.
+- **Builds.** SteamOS builds start after Hermes 0.8.0. Until a release has one,
+  the installer offers the nightly; `--nightly` picks it outright.
 
 `--update` replaces the whole tree. A running Hermes keeps its old files until
 it restarts. To remove Hermes:

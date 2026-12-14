@@ -39,7 +39,7 @@ The installer supports:
 | Arch Linux / CachyOS | x86_64 |
 | Ubuntu 24.04 / 26.04 | x86_64 |
 | Fedora 43 / 44 / 45 | x86_64 |
-| SteamOS 3 | x86_64, as a portable install in `/opt/hermes` |
+| SteamOS 3.8+ | x86_64, a build made for SteamOS, in `/opt/hermes` |
 
 It can also install compatible virtual display drivers and optional session components, except on SteamOS.
 
