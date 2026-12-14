@@ -61,7 +61,6 @@
 #include <openssl/sha.h>
 
 // local includes
-#include "assets_dir.h"
 #include "config.h"
 #include "crypto.h"
 #include "display_device.h"
@@ -90,7 +89,7 @@
   #include <unistd.h>
 
 static std::string default_app_image_path() {
-  return hermes::assets_dir() + "/box.png";
+  return config::assets_dir() + "/box.png";
 }
 
 namespace proc {
@@ -545,7 +544,7 @@ namespace proc {
       const auto file = name + ".conf";
       return {
         std::filesystem::path {platf::appdata()} / "session-compositors" / file,
-        std::filesystem::path {hermes::assets_dir()} / "session-compositors" / file,
+        std::filesystem::path {config::assets_dir()} / "session-compositors" / file,
       };
     }
 
@@ -621,7 +620,7 @@ namespace proc {
 
       BOOST_LOG(error) << "[IsolatedSession] No session compositor profile named \"" << name
                        << "\" under " << (std::filesystem::path {platf::appdata()} / "session-compositors")
-                       << " or " << (std::filesystem::path {hermes::assets_dir()} / "session-compositors")
+                       << " or " << (std::filesystem::path {config::assets_dir()} / "session-compositors")
                        << '.';
       return std::nullopt;
     }
@@ -4828,12 +4827,12 @@ exec "$@"
     // check if image is in assets directory
     // An unreadable path falls through to the checks below instead of throwing.
     std::error_code code;
-    auto full_image_path = std::filesystem::path(hermes::assets_dir()) / app_image_path;
+    auto full_image_path = std::filesystem::path(config::assets_dir()) / app_image_path;
     if (std::filesystem::exists(full_image_path, code)) {
       return full_image_path.string();
     } else if (app_image_path == "./assets/steam.png") {
       // handle old default steam image definition
-      return hermes::assets_dir() + "/steam.png";
+      return config::assets_dir() + "/steam.png";
     }
 
     // check if specified image exists

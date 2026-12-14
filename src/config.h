@@ -340,5 +340,19 @@ namespace config {
   std::optional<bool> plasma_gpu_pairing_switch();
   /** Write or remove the hermes.service override that restarts Hermes whenever it ends. */
   void sync_keep_running(bool enabled);
+
+  /**
+   * @brief The assets that ship with this executable: the web UI, shaders and defaults.
+   *
+   * `share/hermes` beside the executable's `bin` directory when it exists, so
+   * an install outside /usr (SteamOS, whose /usr is read-only, installs to
+   * /opt/hermes) reads its own assets and not another install's. Otherwise
+   * HERMES_ASSETS_DIR, where the build put them. A package in /usr resolves
+   * to HERMES_ASSETS_DIR either way. `hermes --assets-dir` prints it;
+   * scripts/install.sh asks that before it installs a build on SteamOS.
+   */
+  const std::string &assets_dir();
+  /** The web UI's directory, with a trailing slash. */
+  const std::string &web_dir();
 }  // namespace config
 

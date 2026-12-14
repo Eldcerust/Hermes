@@ -45,7 +45,6 @@
 #include <Simple-Web-Server/server_https.hpp>
 
 // local includes
-#include "assets_dir.h"
 #include "audio.h"
 #include "config.h"
 #include "confighttp.h"
@@ -970,11 +969,11 @@ namespace confighttp {
     const std::string &page,
     const SimpleWeb::CaseInsensitiveMultimap &extra_headers = {}
   ) {
-    const std::string path = hermes::web_dir() + page;
+    const std::string path = config::web_dir() + page;
     const std::string content = file_handler::read_file(path.c_str());
     if (content.empty()) {
       BOOST_LOG(error) << "Web UI asset missing or empty: ["sv << path << ']';
-      BOOST_LOG(error) << "Hermes looks for its assets in ["sv << hermes::assets_dir()
+      BOOST_LOG(error) << "Hermes looks for its assets in ["sv << config::assets_dir()
                        << "]; reinstall the package or rebuild with a matching HERMES_ASSETS_DIR."sv;
       response->write(
         SimpleWeb::StatusCode::server_error_internal_server_error,
@@ -1188,7 +1187,7 @@ namespace confighttp {
   void getFaviconImage(resp_https_t response, req_https_t request) {
     print_req(request);
 
-    send_web_asset(response, request, hermes::web_dir() + "images/hermes.ico", "image/x-icon");
+    send_web_asset(response, request, config::web_dir() + "images/hermes.ico", "image/x-icon");
   }
 
   /**
@@ -1201,7 +1200,7 @@ namespace confighttp {
   void getHermesLogoImage(resp_https_t response, req_https_t request) {
     print_req(request);
 
-    send_web_asset(response, request, hermes::web_dir() + "images/logo-hermes-45.png", "image/png");
+    send_web_asset(response, request, config::web_dir() + "images/logo-hermes-45.png", "image/png");
   }
 
   /**
@@ -1223,7 +1222,7 @@ namespace confighttp {
   void getNodeModules(resp_https_t response, req_https_t request) try {
     print_req(request);
 
-    fs::path webDirPath(hermes::web_dir());
+    fs::path webDirPath(config::web_dir());
     fs::path nodeModulesPath(webDirPath / "assets");
 
     // .relative_path is needed to shed any leading slash that might exist in the request path
@@ -4766,8 +4765,8 @@ fi')CLIP";
     // broken UI. A packaging or build mismatch puts the assets somewhere other
     // than where this binary was told to look, and the symptom — a blank page —
     // gives no hint of that.
-    if (!fs::exists(hermes::web_dir() + "index.html")) {
-      BOOST_LOG(error) << "Web UI assets not found in ["sv << hermes::web_dir() << ']';
+    if (!fs::exists(config::web_dir() + "index.html")) {
+      BOOST_LOG(error) << "Web UI assets not found in ["sv << config::web_dir() << ']';
       BOOST_LOG(error) << "The configuration UI will not render. This binary was built with "sv
                           "HERMES_ASSETS_DIR=["sv << HERMES_ASSETS_DIR << "], and found no share/hermes beside its bin directory."sv;
     }

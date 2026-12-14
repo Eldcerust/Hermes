@@ -8,7 +8,7 @@
 // local includes
 #include "graphics.h"
 #include "game_hdr_glsl.h"
-#include "src/assets_dir.h"
+#include "src/config.h"
 #include "src/file_handler.h"
 #include "src/logging.h"
 #include "src/video.h"
@@ -34,7 +34,7 @@ namespace {
 #if defined(HERMES_SHADERS_DIR)
     return HERMES_SHADERS_DIR;
 #else
-    return hermes::assets_dir() + "/shaders/opengl";
+    return config::assets_dir() + "/shaders/opengl";
 #endif
   }
 }  // namespace

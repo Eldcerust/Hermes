@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <iterator>
+#include <system_error>
 #include <functional>
 #include <iostream>
 #include <thread>
@@ -21,7 +22,6 @@
 #include <boost/property_tree/ptree.hpp>
 
 // local includes
-#include "assets_dir.h"
 #include "config.h"
 #include "entry_handler.h"
 #include "file_handler.h"
@@ -877,7 +877,7 @@ namespace config {
   void apply_config(std::unordered_map<std::string, std::string> &&vars) {
     normalize_input_config_alias(vars);
     if (!fs::exists(stream.file_apps.c_str())) {
-      fs::copy_file(hermes::assets_dir() + "/apps.json", stream.file_apps);
+      fs::copy_file(assets_dir() + "/apps.json", stream.file_apps);
     }
 
     for (auto &[name, val] : vars) {
@@ -1420,6 +1420,26 @@ namespace config {
 #else
     (void) enabled;
 #endif
+  }
+
+  const std::string &assets_dir() {
+    static const std::string dir = [] {
+      std::error_code ec;
+      const auto self = fs::canonical("/proc/self/exe", ec);
+      if (!ec) {
+        auto beside = (self.parent_path() / "../share/hermes").lexically_normal();
+        if (fs::is_directory(beside, ec)) {
+          return beside.string();
+        }
+      }
+      return std::string {HERMES_ASSETS_DIR};
+    }();
+    return dir;
+  }
+
+  const std::string &web_dir() {
+    static const std::string dir = assets_dir() + "/web/";
+    return dir;
   }
 }  // namespace config
 

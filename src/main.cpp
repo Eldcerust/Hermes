@@ -13,7 +13,7 @@
 #include <sys/auxv.h>
 
 // local includes
-#include "assets_dir.h"
+#include "config.h"
 #include "confighttp.h"
 #include "display_device.h"
 #include "entry_handler.h"
@@ -119,7 +119,7 @@ int main(int argc, char *argv[]) {
   // and does nothing else: no configuration, no log. scripts/install.sh asks
   // it to tell a build that can run from /opt/hermes on SteamOS.
   if (argc == 2 && argv[1] == "--assets-dir"sv) {
-    std::cout << hermes::assets_dir() << '\n';
+    std::cout << config::assets_dir() << '\n';
     return 0;
   }
 
