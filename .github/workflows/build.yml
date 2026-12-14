@@ -642,6 +642,148 @@ jobs:
           if-no-files-found: error
 
   # ===========================================
+  # SteamOS build (a tree for /opt/hermes)
+  # ===========================================
+  # SteamOS keeps /usr read-only and lags Arch, whose package needs a newer
+  # glibc, OpenSSL and Qt than it has. So scripts/install.sh installs this
+  # build on SteamOS instead: made in a root of the oldest supported SteamOS,
+  # from Valve's own repositories, against that SteamOS' libraries, checked
+  # against the package list of every supported SteamOS image and run in a
+  # root of each. See packaging/steamos.
+  build-steamos:
+    needs: [detect-changes, version]
+    if: needs.detect-changes.outputs.full == 'true' || needs.detect-changes.outputs.web == 'true'
+    runs-on: ubuntu-latest
+    env:
+      BRANCH: ${{ github.ref_name }}
+      BUILD_VERSION: ${{ needs.version.outputs.build_version }}
+      STEAMOS_PACKAGE_CACHE: ${{ github.workspace }}/.ci-cache/steamos-pkg
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+        with:
+          submodules: recursive
+          fetch-depth: 0
+          persist-credentials: false
+
+      # The official build only needs glibc, so it runs in the SteamOS root.
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@v2.2.0
+        with:
+          bun-version-file: src_assets/common/assets/web/package.json
+
+      - name: Read the supported SteamOS releases
+        id: steamos
+        shell: bash
+        run: |
+          set -euo pipefail
+          build_branch=$(awk '!/^#/ && NF == 3 { print $3; exit }' packaging/steamos/images)
+          test -n "$build_branch"
+          echo "build_branch=${build_branch}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache SteamOS packages
+        uses: actions/cache@v6.1.0
+        with:
+          path: .ci-cache/steamos-pkg
+          key: steamos-pkg-${{ hashFiles('packaging/steamos/build-depends', 'packaging/steamos/images') }}
+          restore-keys: |
+            steamos-pkg-
+
+      - name: Restore pinned mcpp archive
+        id: mcpp-cache
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: |
+            .ci-cache/mcpp
+          key: hermes-mcpp-archive-v1-${{ runner.arch }}-${{ hashFiles('scripts/prepare-mcpp-ci.sh') }}
+      - name: Restore Boost SDK
+        id: boost-cache
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: |
+            .toolchain/boost_1_92_0.tar.bz2
+            .toolchain/boost/stage/lib
+          key: hermes-boost-v1-steamos-${{ steps.steamos.outputs.build_branch }}-${{ runner.arch }}-${{ hashFiles('packaging/steamos/build-depends', 'scripts/prepare-mcpp-linux-sdk.sh', 'scripts/prepare-mcpp-ci.sh') }}
+
+      - name: Make the SteamOS build root
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$STEAMOS_PACKAGE_CACHE"
+          mapfile -t packages < <(grep -Ev '^[[:space:]]*(#|$)' packaging/steamos/build-depends)
+          docker run --rm -i -v "$STEAMOS_PACKAGE_CACHE:/var/cache/pacman/pkg" archlinux:latest \
+            bash -s "${{ steps.steamos.outputs.build_branch }}" "${packages[@]}" < packaging/steamos/rootfs.sh |
+            docker import - hermes-steamos-build
+
+      - name: Build Hermes for SteamOS
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm -v "$PWD:/src" -w /src -v "$(command -v bun):/usr/local/bin/bun:ro" \
+            -e BUILD_VERSION -e BRANCH -e COMMIT -e HERMES_CI_CACHE_DIR=/src/.ci-cache \
+            -e HERMES_CI_BOOST_CACHE_HIT='${{ steps.boost-cache.outputs.cache-hit }}' \
+            hermes-steamos-build bash packaging/steamos/build.sh target/steamos/out
+          # The container ran as root; the cache and upload steps run as the runner.
+          sudo chown -R "$(id -u):$(id -g)" .
+
+      - name: Save pinned mcpp archive (main only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.mcpp-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6.1.0
+        with:
+          path: |
+            .ci-cache/mcpp
+          key: ${{ steps.mcpp-cache.outputs.cache-primary-key }}
+      - name: Save Boost SDK (main only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.boost-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6.1.0
+        with:
+          path: |
+            .toolchain/boost_1_92_0.tar.bz2
+            .toolchain/boost/stage/lib
+          key: ${{ steps.boost-cache.outputs.cache-primary-key }}
+
+      - name: Check the libraries against each SteamOS image
+        shell: bash
+        run: |
+          set -euo pipefail
+          tarball=$(ls target/steamos/out/hermes-steamos-[0-9]*-x86_64.tar.zst)
+          rm -rf target/steamos/check
+          mkdir -p target/steamos/check
+          tar -C target/steamos/check --zstd -xf "$tarball"
+          python3 -I packaging/steamos/check-libraries.py target/steamos/check \
+            --cache target/steamos/image-cache --packages target/steamos/packages
+
+      # In a root of each release, with the packages of its image that hold
+      # those libraries, as SteamOS itself would load them.
+      - name: Run the build on each SteamOS
+        shell: bash
+        run: |
+          set -euo pipefail
+          tarball=$(ls target/steamos/out/hermes-steamos-[0-9]*-x86_64.tar.zst)
+          while read -r build version branch; do
+            echo "::group::SteamOS ${version}"
+            mapfile -t packages < "target/steamos/packages/${version}"
+            docker run --rm -i -v "$STEAMOS_PACKAGE_CACHE:/var/cache/pacman/pkg" archlinux:latest \
+              bash -s "$branch" zstd "${packages[@]}" < packaging/steamos/rootfs.sh |
+              docker import - "hermes-steamos-test:${branch}"
+            docker run --rm -v "$PWD/packaging/steamos/smoke-test.sh:/smoke-test.sh:ro" \
+              -v "$PWD/${tarball}:/hermes.tar.zst:ro" "hermes-steamos-test:${branch}" \
+              bash /smoke-test.sh /hermes.tar.zst
+            docker image rm "hermes-steamos-test:${branch}" > /dev/null
+            echo "::endgroup::"
+          done < <(grep -Ev '^[[:space:]]*(#|$)' packaging/steamos/images)
+
+      - name: Upload SteamOS build
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: hermes-steamos
+          path: |
+            target/steamos/out/hermes-steamos-*.tar.zst
+          retention-days: 30
+          if-no-files-found: error
+
+  # ===========================================
   # Debian/Ubuntu Package (.deb)
   # ===========================================
   # One package per supported Ubuntu LTS, for the same reason the RPM job
@@ -1292,7 +1434,7 @@ jobs:
   # build job needs [test], this release cannot publish unless the suite passed.
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [test, build-deb, build-arch-pkg, build-rpm, package-loader]
+    needs: [test, build-deb, build-arch-pkg, build-rpm, build-steamos, package-loader]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -1325,7 +1467,7 @@ jobs:
   # commit so the release always points at the newest build.
   nightly:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: [version, test, build-deb, build-arch-pkg, build-rpm, package-loader]
+    needs: [version, test, build-deb, build-arch-pkg, build-rpm, build-steamos, package-loader]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -1356,6 +1498,7 @@ jobs:
             printf '%s\n' "${packages[@]}" | grep -E "^hermes-.*[.]fc${distro}[.]x86_64[.]rpm$"
           done
           printf '%s\n' "${packages[@]}" | grep -E '^hermes-streaming-[0-9].*[.]pkg[.]tar[.]zst$'
+          printf '%s\n' "${packages[@]}" | grep -E '^hermes-steamos-[0-9].*-x86_64[.]tar[.]zst$'
           printf '%s\n' "${packages[@]}" > "$RUNNER_TEMP/hermes-nightly-assets.txt"
 
       # Moved through the API rather than with `git push`. The push is
@@ -1425,7 +1568,7 @@ jobs:
   # after the host suite, all native packages and the secure loader matrix pass.
   release-candidate:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/heads/release/') && contains(github.ref_name, '-rc')
-    needs: [version, test, build-deb, build-arch-pkg, build-rpm, package-loader]
+    needs: [version, test, build-deb, build-arch-pkg, build-rpm, build-steamos, package-loader]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -1453,11 +1596,12 @@ jobs:
           current_sha="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/${GITHUB_REF_NAME}" --jq .object.sha)"
           test "$current_sha" = "$GITHUB_SHA"
           mkdir -p target/release-payload
-          find target/release-artifacts/ -type f \( -name '*.deb' -o -name '*.rpm' -o -name '*.pkg.tar.zst' \) -exec cp -t target/release-payload -- {} +
+          find target/release-artifacts/ -type f \( -name '*.deb' -o -name '*.rpm' -o -name '*.pkg.tar.zst' -o -name 'hermes-steamos-*.tar.zst' \) -exec cp -t target/release-payload -- {} +
           test "$(find target/release-payload -name '*.deb' | wc -l)" -eq 2
           # One per build-rpm matrix row.
           test "$(find target/release-payload -name '*.rpm' | wc -l)" -eq 3
           test "$(find target/release-payload -name 'hermes-streaming-*.pkg.tar.zst' | wc -l)" -ge 1
+          test "$(find target/release-payload -name 'hermes-steamos-*-x86_64.tar.zst' | wc -l)" -eq 1
           notes="docs/${tag}-notes.md"
           test -s "$notes"
           printf 'RC_NOTES=%s\n' "$notes" >> "$GITHUB_ENV"
@@ -1471,9 +1615,9 @@ jobs:
             --arg workflow_run "https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
             --argjson payload_sha256 "$payload_digests" \
             '{tag: $tag, source_commit: $source_commit, build_version: $build_version, workflow_run: $workflow_run,
-              validation: ["host-tests", "fedora-43-44-45-secure-loader", "ubuntu-24.04-26.04-secure-loader", "installed-rpm-deb-non-root-startup"],
+              validation: ["host-tests", "fedora-43-44-45-secure-loader", "ubuntu-24.04-26.04-secure-loader", "installed-rpm-deb-non-root-startup", "steamos-image-libraries-and-load"],
               payload_sha256: $payload_sha256}' > target/release-payload/RC_MANIFEST.json
-          (cd target/release-payload && sha256sum *.deb *.rpm *.pkg.tar.zst RC_MANIFEST.json > SHA256SUMS)
+          (cd target/release-payload && sha256sum *.deb *.rpm *.pkg.tar.zst hermes-steamos-*.tar.zst RC_MANIFEST.json > SHA256SUMS)
           printf 'RC_TAG=%s\n' "$tag" >> "$GITHUB_ENV"
       - name: Publish tested release candidate
         uses: softprops/action-gh-release@v3.0.4
@@ -1490,7 +1634,7 @@ jobs:
   ci-result:
     name: CI result
     if: always()
-    needs: [detect-changes, version, web-test, test, build-arch-pkg, build-deb, build-rpm, package-loader]
+    needs: [detect-changes, version, web-test, test, build-arch-pkg, build-steamos, build-deb, build-rpm, package-loader]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -1502,6 +1646,7 @@ jobs:
       WEB_RESULT: ${{ needs.web-test.result }}
       TEST_RESULT: ${{ needs.test.result }}
       ARCH_RESULT: ${{ needs.build-arch-pkg.result }}
+      STEAMOS_RESULT: ${{ needs.build-steamos.result }}
       DEB_RESULT: ${{ needs.build-deb.result }}
       RPM_RESULT: ${{ needs.build-rpm.result }}
       LOADER_RESULT: ${{ needs.package-loader.result }}
@@ -1512,19 +1657,19 @@ jobs:
           set -euo pipefail
           test "$PLAN" = success
           if [[ "$FULL" == true && "$WEB" == false ]]; then
-            for result in "$VERSION_RESULT" "$TEST_RESULT" "$ARCH_RESULT" "$DEB_RESULT" "$RPM_RESULT" "$LOADER_RESULT"; do
+            for result in "$VERSION_RESULT" "$TEST_RESULT" "$ARCH_RESULT" "$STEAMOS_RESULT" "$DEB_RESULT" "$RPM_RESULT" "$LOADER_RESULT"; do
               test "$result" = success
             done
             test "$WEB_RESULT" = skipped
           elif [[ "$FULL" == false && "$WEB" == true ]]; then
-            for result in "$VERSION_RESULT" "$WEB_RESULT" "$ARCH_RESULT"; do
+            for result in "$VERSION_RESULT" "$WEB_RESULT" "$ARCH_RESULT" "$STEAMOS_RESULT"; do
               test "$result" = success
             done
             for result in "$TEST_RESULT" "$DEB_RESULT" "$RPM_RESULT" "$LOADER_RESULT"; do
               test "$result" = skipped
             done
           elif [[ "$FULL" == false && "$WEB" == false ]]; then
-            for result in "$VERSION_RESULT" "$WEB_RESULT" "$TEST_RESULT" "$ARCH_RESULT" "$DEB_RESULT" "$RPM_RESULT" "$LOADER_RESULT"; do
+            for result in "$VERSION_RESULT" "$WEB_RESULT" "$TEST_RESULT" "$ARCH_RESULT" "$STEAMOS_RESULT" "$DEB_RESULT" "$RPM_RESULT" "$LOADER_RESULT"; do
               test "$result" = skipped
             done
           else

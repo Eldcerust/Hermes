@@ -1,0 +1,10 @@
+# The SteamOS releases the SteamOS build is checked against, oldest first:
+# Valve's build ID, the SteamOS version and the repository branch it comes
+# from. The build itself uses the first one's branch. Each build ID is a
+# directory of https://steamdeck-images.steamos.cloud/steamdeck/ holding
+# steamdeck-<build ID>-<version>.manifest.pacman, the packages in that image.
+#
+# build-id     version  branch
+20260922.1     3.8.28   3.8
+20261208.1     3.9.8    3.9
+20261211.100   3.10.2   3.10

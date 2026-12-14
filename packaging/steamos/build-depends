@@ -1,0 +1,41 @@
+# Packages for the SteamOS build root (packaging/steamos/rootfs.sh), from
+# the oldest SteamOS the build supports. The PKGBUILD's makedepends and the
+# libraries Hermes links; CUDA is left out, as SteamOS devices have AMD GPUs.
+base-devel
+git
+ninja
+jq
+nlohmann-json
+patchelf
+pkgconf
+python
+unzip
+zstd
+acl
+curl
+ffmpeg
+libcap
+libdrm
+libevdev
+libpipewire
+libpulse
+libva
+libvdpau
+libx11
+libxcb
+libxext
+libxfixes
+libxrandr
+libxtst
+mesa
+miniupnpc
+numactl
+openssl
+opus
+plasma-wayland-protocols
+qt6-base
+qt6-svg
+systemd
+vulkan-headers
+vulkan-icd-loader
+wayland

@@ -10,6 +10,13 @@ result manifests in `target/` and stages the files as they will appear under
   [`src_assets/common/branding/`](../src_assets/common/branding/).
 - [`container/`](container/) contains a runtime image definition and its
   filesystem overlay. It installs a released Hermes package.
+- [`steamos/`](steamos/) builds the tree the installer unpacks into
+  `/opt/hermes` on SteamOS. `rootfs.sh` makes a SteamOS root from Valve's
+  repositories; `build.sh` builds Hermes in one of the oldest supported
+  SteamOS (the first line of `images`) with the packages in `build-depends`;
+  `check-libraries.py` checks every library the build links against the
+  package list of each image in `images`, and `smoke-test.sh` runs it in a root
+  of each. To support a newer SteamOS, add its image to `images`.
 - [`linux/flatpak/`](linux/flatpak/) retains assets and upstream helper
   submodules from the former Flatpak packaging. The active release workflow
   does not build a Flatpak.
