@@ -61,6 +61,7 @@
 #include <openssl/sha.h>
 
 // local includes
+#include "assets_dir.h"
 #include "config.h"
 #include "crypto.h"
 #include "display_device.h"
@@ -88,7 +89,9 @@
   #include <sys/stat.h>
   #include <unistd.h>
 
-#define DEFAULT_APP_IMAGE_PATH HERMES_ASSETS_DIR "/box.png"
+static std::string default_app_image_path() {
+  return hermes::assets_dir() + "/box.png";
+}
 
 namespace proc {
   using namespace std::literals;
@@ -542,7 +545,7 @@ namespace proc {
       const auto file = name + ".conf";
       return {
         std::filesystem::path {platf::appdata()} / "session-compositors" / file,
-        std::filesystem::path {HERMES_ASSETS_DIR} / "session-compositors" / file,
+        std::filesystem::path {hermes::assets_dir()} / "session-compositors" / file,
       };
     }
 
@@ -618,7 +621,7 @@ namespace proc {
 
       BOOST_LOG(error) << "[IsolatedSession] No session compositor profile named \"" << name
                        << "\" under " << (std::filesystem::path {platf::appdata()} / "session-compositors")
-                       << " or " << (std::filesystem::path {HERMES_ASSETS_DIR} / "session-compositors")
+                       << " or " << (std::filesystem::path {hermes::assets_dir()} / "session-compositors")
                        << '.';
       return std::nullopt;
     }
@@ -4810,7 +4813,7 @@ exec "$@"
 
   std::string validate_app_image_path(std::string app_image_path) {
     if (app_image_path.empty()) {
-      return DEFAULT_APP_IMAGE_PATH;
+      return default_app_image_path();
     }
 
     // get the image extension and convert it to lowercase
@@ -4819,25 +4822,25 @@ exec "$@"
 
     // return the default box image if extension is not "png"
     if (image_extension != ".png") {
-      return DEFAULT_APP_IMAGE_PATH;
+      return default_app_image_path();
     }
 
     // check if image is in assets directory
     // An unreadable path falls through to the checks below instead of throwing.
     std::error_code code;
-    auto full_image_path = std::filesystem::path(HERMES_ASSETS_DIR) / app_image_path;
+    auto full_image_path = std::filesystem::path(hermes::assets_dir()) / app_image_path;
     if (std::filesystem::exists(full_image_path, code)) {
       return full_image_path.string();
     } else if (app_image_path == "./assets/steam.png") {
       // handle old default steam image definition
-      return HERMES_ASSETS_DIR "/steam.png";
+      return hermes::assets_dir() + "/steam.png";
     }
 
     // check if specified image exists
     if (!std::filesystem::exists(app_image_path, code)) {
       // return default box image if image does not exist
       BOOST_LOG(warning) << "Couldn't find app image at path ["sv << app_image_path << ']';
-      return DEFAULT_APP_IMAGE_PATH;
+      return default_app_image_path();
     }
 
     // image is a png, and not in assets directory
@@ -4891,7 +4894,7 @@ exec "$@"
     std::vector<std::string> to_hash;
     to_hash.push_back(app_name);
     auto file_path = validate_app_image_path(app_image_path);
-    if (file_path != DEFAULT_APP_IMAGE_PATH) {
+    if (file_path != default_app_image_path()) {
       auto file_hash = calculate_sha256(file_path);
       if (file_hash) {
         to_hash.push_back(file_hash.value());

@@ -8,6 +8,7 @@
 // local includes
 #include "graphics.h"
 #include "game_hdr_glsl.h"
+#include "src/assets_dir.h"
 #include "src/file_handler.h"
 #include "src/logging.h"
 #include "src/video.h"
@@ -24,11 +25,19 @@ extern "C" {
 #define fourcc_mod_code(vendor, val) ((((uint64_t) vendor) << 56) | ((val) & 0x00ffffffffffffffULL))
 #define DRM_FORMAT_MOD_INVALID fourcc_mod_code(0, ((1ULL << 56) - 1))
 
-#if !defined(HERMES_SHADERS_DIR)  // for testing this needs to be defined in cmake as we don't do an install
-  #define HERMES_SHADERS_DIR HERMES_ASSETS_DIR "/shaders/opengl"
-#endif
-
 using namespace std::literals;
+
+namespace {
+  /// The OpenGL shaders. Tests run uninstalled and define HERMES_SHADERS_DIR
+  /// as the source tree's.
+  std::string shaders_dir() {
+#if defined(HERMES_SHADERS_DIR)
+    return HERMES_SHADERS_DIR;
+#else
+    return hermes::assets_dir() + "/shaders/opengl";
+#endif
+  }
+}  // namespace
 
 namespace gl {
   GladGLContext ctx;
@@ -821,12 +830,13 @@ namespace egl {
     auto width_i = 1.0f / sws.out_width;
 
     {
-      const char *sources[] {
-        HERMES_SHADERS_DIR "/ConvertUV.frag",
-        HERMES_SHADERS_DIR "/ConvertUV.vert",
-        HERMES_SHADERS_DIR "/ConvertY.frag",
-        HERMES_SHADERS_DIR "/Scene.vert",
-        HERMES_SHADERS_DIR "/Scene.frag",
+      const std::string shaders = shaders_dir();
+      const std::string sources[] {
+        shaders + "/ConvertUV.frag",
+        shaders + "/ConvertUV.vert",
+        shaders + "/ConvertY.frag",
+        shaders + "/Scene.vert",
+        shaders + "/Scene.frag",
       };
 
       GLenum shader_type[2] {
@@ -834,7 +844,7 @@ namespace egl {
         GL_VERTEX_SHADER,
       };
 
-      constexpr auto count = sizeof(sources) / sizeof(const char *);
+      constexpr auto count = std::size(sources);
 
       util::Either<gl::shader_t, std::string> compiled_sources[count];
 
@@ -842,7 +852,7 @@ namespace egl {
       for (int x = 0; x < count; ++x) {
         auto &compiled_source = compiled_sources[x];
 
-        auto source = file_handler::read_file(sources[x]);
+        auto source = file_handler::read_file(sources[x].c_str());
         if ((x == 0 || x == 2) && source.starts_with("#version")) {
           const auto newline = source.find('\n');
           if (newline != std::string::npos) {

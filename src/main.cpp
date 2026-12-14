@@ -13,6 +13,7 @@
 #include <sys/auxv.h>
 
 // local includes
+#include "assets_dir.h"
 #include "confighttp.h"
 #include "display_device.h"
 #include "entry_handler.h"
@@ -112,6 +113,14 @@ int main(int argc, char *argv[]) {
   if (getauxval(AT_SECURE) != 0 && !platf::privileged_environment::sanitize()) {
     std::cerr << "Failed to clean the environment for running with capabilities: " << std::strerror(errno) << '\n';
     return 1;
+  }
+
+  // `--assets-dir` prints where this build reads its web UI and other assets,
+  // and does nothing else: no configuration, no log. scripts/install.sh asks
+  // it to tell a build that can run from /opt/hermes on SteamOS.
+  if (argc == 2 && argv[1] == "--assets-dir"sv) {
+    std::cout << hermes::assets_dir() << '\n';
+    return 0;
   }
 
   lifetime::argv = argv;

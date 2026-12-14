@@ -13,6 +13,7 @@ run `scripts/bump-version.sh <major|minor|patch>` — it moves everything under
 
 ### Added
 
+- `hermes --assets-dir` prints where Hermes reads its web UI and other assets.
 - Always keep Hermes running (Linux, off by default): starts Hermes again about 10 seconds after it ends, unless it was stopped on purpose. A Hermes that keeps failing to start is left stopped after 10 tries in 5 minutes.
 
 ### Documentation
@@ -27,6 +28,7 @@ run `scripts/bump-version.sh <major|minor|patch>` — it moves everything under
 
 ### Changed
 
+- Hermes and its tray read their web UI, shaders and icons from `share/` beside their `bin` directory when it is there, so Hermes runs from outside `/usr`. A package in `/usr` reads the same files as before.
 - Call the Hermes-KMS virtual display backend beta instead of experimental. EVDI stays the default.
 - Leave the 10-bit HDR desktop on Hermes-KMS (Plasma) setting off by default and mark it beta. Turn it on in Audio/Video to use it. Turning it on now says that it takes effect after logging out and back in.
 

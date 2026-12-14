@@ -22,11 +22,13 @@
 #include <cstdint>
 #include <cstdlib>
 #include <deque>
+#include <filesystem>
 #include <iostream>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <thread>
 
 // platform includes
@@ -44,12 +46,6 @@
 
 // local includes
 #include "hermes-local-api.h"
-
-#define HERMES_TRAY_ICON_DIR "/usr/share/icons/hicolor/scalable/status/"
-#define HERMES_TRAY_ICON HERMES_TRAY_ICON_DIR "hermes-tray.svg"
-#define HERMES_TRAY_ICON_PLAYING HERMES_TRAY_ICON_DIR "hermes-playing.svg"
-#define HERMES_TRAY_ICON_PAUSING HERMES_TRAY_ICON_DIR "hermes-pausing.svg"
-#define HERMES_TRAY_ICON_LOCKED HERMES_TRAY_ICON_DIR "hermes-locked.svg"
 
 using namespace std::literals;
 
@@ -279,25 +275,47 @@ namespace {
     {.text = nullptr},
   };
 
+  /// The status icons that ship with this executable: under its own prefix
+  /// when they are there (SteamOS installs to /opt/hermes), else the system's.
+  std::string icon_directory() {
+    std::error_code ec;
+    const auto self = std::filesystem::canonical("/proc/self/exe", ec);
+    if (!ec) {
+      auto beside = self.parent_path().parent_path() / "share/icons/hicolor/scalable/status";
+      if (std::filesystem::is_directory(beside, ec)) {
+        return beside.string() + '/';
+      }
+    }
+    return "/usr/share/icons/hicolor/scalable/status/";
+  }
+
+  const std::string icon_dir = icon_directory();
+  const std::string icon_idle = icon_dir + "hermes-tray.svg";
+  const std::string icon_playing = icon_dir + "hermes-playing.svg";
+  const std::string icon_pausing = icon_dir + "hermes-pausing.svg";
+  const std::string icon_locked = icon_dir + "hermes-locked.svg";
+
+  // The icon paths are set in main(): the array is a flexible member, which
+  // only constant initializers may fill.
   struct tray tray_state = {
-    .icon = HERMES_TRAY_ICON,
+    .icon = nullptr,
     .tooltip = "Hermes",
     .menu = menu,
     .iconPathCount = 4,
-    .allIconPaths = {HERMES_TRAY_ICON, HERMES_TRAY_ICON_LOCKED, HERMES_TRAY_ICON_PLAYING, HERMES_TRAY_ICON_PAUSING},
+    .allIconPaths = {nullptr, nullptr, nullptr, nullptr},
   };
 
   const char *icon_path(std::string_view name) {
     if (name == "playing") {
-      return HERMES_TRAY_ICON_PLAYING;
+      return icon_playing.c_str();
     }
     if (name == "pausing") {
-      return HERMES_TRAY_ICON_PAUSING;
+      return icon_pausing.c_str();
     }
     if (name == "locked") {
-      return HERMES_TRAY_ICON_LOCKED;
+      return icon_locked.c_str();
     }
-    return HERMES_TRAY_ICON;
+    return icon_idle.c_str();
   }
 
   void clear_notification() {
@@ -393,6 +411,12 @@ int main(int argc, char *argv[]) {
     // The menu ends at the first item without text.
     menu[1].text = nullptr;
   }
+
+  tray_state.icon = icon_idle.c_str();
+  tray_state.allIconPaths[0] = icon_idle.c_str();
+  tray_state.allIconPaths[1] = icon_locked.c_str();
+  tray_state.allIconPaths[2] = icon_playing.c_str();
+  tray_state.allIconPaths[3] = icon_pausing.c_str();
 
   curl_global_init(CURL_GLOBAL_DEFAULT);
   // The only way it fails here is a desktop with no system tray (yet).

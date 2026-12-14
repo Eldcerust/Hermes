@@ -21,6 +21,7 @@
 #include <boost/property_tree/ptree.hpp>
 
 // local includes
+#include "assets_dir.h"
 #include "config.h"
 #include "entry_handler.h"
 #include "file_handler.h"
@@ -876,7 +877,7 @@ namespace config {
   void apply_config(std::unordered_map<std::string, std::string> &&vars) {
     normalize_input_config_alias(vars);
     if (!fs::exists(stream.file_apps.c_str())) {
-      fs::copy_file(HERMES_ASSETS_DIR "/apps.json", stream.file_apps);
+      fs::copy_file(hermes::assets_dir() + "/apps.json", stream.file_apps);
     }
 
     for (auto &[name, val] : vars) {

@@ -218,6 +218,7 @@ namespace logging {
       << "    --help                    | print help"sv << std::endl
       << "    --creds username password | set user credentials for the Web manager"sv << std::endl
       << "    --version                 | print the version of Hermes"sv << std::endl
+      << "    --assets-dir              | print where Hermes reads its web UI and other assets"sv << std::endl
       << "    --prelogin status|enable|disable"sv << std::endl
       << "                              | check or set up being reachable before anyone logs in"sv << std::endl
       << std::endl
