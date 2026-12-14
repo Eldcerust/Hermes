@@ -21,8 +21,15 @@
 #include "hermes_vulkan_nv12.h"
 #include "hermes_vulkan_p010.h"
 
+extern "C" {
+#include <libavutil/version.h>
+}
+
 namespace platf::vulkan {
   namespace {
+    // The legacy ownership acquire requires a wait covering all commands.
+    constexpr VkPipelineStageFlags scanout_acquire_stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+
     VkFormat rgb_format(std::uint32_t fourcc, bool ten_bit) {
       switch (fourcc) {
         case DRM_FORMAT_XRGB8888:
@@ -223,7 +230,7 @@ namespace platf::vulkan {
     VkResult init() {
       if (!width || !height || ((width | height) & 1u) ||
           (!ten_bit && frames.sw_format != AV_PIX_FMT_NV12) ||
-          !format.lock_frame || !format.unlock_frame || !vk.lock_queue || !vk.unlock_queue) {
+          !format.lock_frame || !format.unlock_frame) {
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
       }
 
@@ -243,7 +250,8 @@ namespace platf::vulkan {
         }
       }
       if (queue_family == VK_QUEUE_FAMILY_IGNORED) return VK_ERROR_FEATURE_NOT_PRESENT;
-      vkGetDeviceQueue(vk.act_dev, queue_family, 0, &queue);
+      const auto queue_result = init_queue();
+      if (queue_result != VK_SUCCESS) return queue_result;
 
       VkPhysicalDeviceProperties properties {};
       vkGetPhysicalDeviceProperties(vk.phys_dev, &properties);
@@ -268,6 +276,33 @@ namespace platf::vulkan {
       if (result != VK_SUCCESS) return result;
 
       return init_pipeline();
+    }
+
+    VkResult init_queue() {
+      VkDeviceQueueInfo2 info {VK_STRUCTURE_TYPE_DEVICE_QUEUE_INFO_2};
+      info.queueFamilyIndex = queue_family;
+#if LIBAVUTIL_VERSION_INT >= AV_VERSION_INT(60, 32, 100)
+      info.flags = vk.queue_flags;
+#endif
+#ifdef VK_KHR_internally_synchronized_queues
+      if (info.flags & VK_DEVICE_QUEUE_CREATE_INTERNALLY_SYNCHRONIZED_BIT_KHR) {
+        vkGetDeviceQueue2(vk.act_dev, &info, &queue);
+        return queue ? VK_SUCCESS : VK_ERROR_INITIALIZATION_FAILED;
+      }
+#endif
+
+#if LIBAVUTIL_VERSION_INT < AV_VERSION_INT(60, 29, 100) || (defined(FF_API_VULKAN_SYNC_QUEUES) && FF_API_VULKAN_SYNC_QUEUES)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+      lock_queue = vk.lock_queue;
+      unlock_queue = vk.unlock_queue;
+#pragma GCC diagnostic pop
+      if (!lock_queue || !unlock_queue) return VK_ERROR_FEATURE_NOT_PRESENT;
+      vkGetDeviceQueue2(vk.act_dev, &info, &queue);
+      return queue ? VK_SUCCESS : VK_ERROR_INITIALIZATION_FAILED;
+#else
+      return VK_ERROR_FEATURE_NOT_PRESENT;
+#endif
     }
 
     bool open_implicit_sync_device() {
@@ -452,7 +487,7 @@ namespace platf::vulkan {
       acquire.dstQueueFamilyIndex = queue_family;
       acquire.image = input.image;
       acquire.subresourceRange = color_range;
-      vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+      vkCmdPipelineBarrier(commands, scanout_acquire_stage, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                            0, 0, nullptr, 0, nullptr, 1, &acquire);
       vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
       vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_layout, 0, 1, &descriptors, 0, nullptr);
@@ -538,7 +573,7 @@ namespace platf::vulkan {
         const std::uint64_t signal_values[] {target.sem_value[0] + 1, 0};
         const VkSemaphore waits[] {target.sem[0], input.producer};
         const VkSemaphore signals[] {target.sem[0], input.completion};
-        const VkPipelineStageFlags stages[] {VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT};
+        const VkPipelineStageFlags stages[] {VK_PIPELINE_STAGE_TRANSFER_BIT, scanout_acquire_stage};
         VkTimelineSemaphoreSubmitInfo values {VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
         values.waitSemaphoreValueCount = source ? 2 : 1;
         values.signalSemaphoreValueCount = source ? 2 : 1;
@@ -553,9 +588,9 @@ namespace platf::vulkan {
         submit.commandBufferCount = 1;
         submit.pCommandBuffers = &commands;
         submit.pSignalSemaphores = signals;
-        vk.lock_queue(frames.device_ctx, queue_family, 0);
+        if (lock_queue) lock_queue(frames.device_ctx, queue_family, 0);
         result = vkQueueSubmit(queue, 1, &submit, fence);
-        vk.unlock_queue(frames.device_ctx, queue_family, 0);
+        if (unlock_queue) unlock_queue(frames.device_ctx, queue_family, 0);
         if (result != VK_SUCCESS) return result;
         target.sem_value[0] = signal_values[0];
         target.layout[0] = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
@@ -587,6 +622,8 @@ namespace platf::vulkan {
     const VkDeviceSize luma_bytes;
     std::uint32_t queue_family {VK_QUEUE_FAMILY_IGNORED};
     VkQueue queue {};
+    void (*lock_queue)(AVHWDeviceContext *, std::uint32_t, std::uint32_t) {};
+    void (*unlock_queue)(AVHWDeviceContext *, std::uint32_t, std::uint32_t) {};
     VkCommandPool command_pool {};
     VkCommandBuffer commands {};
     VkFence fence {};

@@ -24,8 +24,12 @@ static inline bool hermes_vulkan_has_encode_queue(const AVVulkanDeviceContext *d
       operation = VK_VIDEO_CODEC_OPERATION_ENCODE_H265_BIT_KHR;
       break;
     case AV_CODEC_ID_AV1:
+#ifdef VK_KHR_video_encode_av1
       operation = VK_VIDEO_CODEC_OPERATION_ENCODE_AV1_BIT_KHR;
       break;
+#else
+      return false;
+#endif
     default:
       return false;
   }
