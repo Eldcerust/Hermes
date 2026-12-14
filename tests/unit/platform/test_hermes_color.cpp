@@ -4,6 +4,13 @@
  */
 #include "../../tests_common.h"
 
+#include <array>
+
+extern "C" {
+#include <libavutil/frame.h>
+#include <libavutil/intreadwrite.h>
+}
+
 #include <src/platform/common.h>
 #include <src/platform/linux/hermes_kms_color.h>
 
@@ -105,5 +112,37 @@ TEST(HermesColor, RejectsMalformedOrUnsupportedInterpretation) {
     }
     EXPECT_FALSE(color.supported()) << field;
     EXPECT_FALSE(color == valid);
+  }
+}
+
+TEST(HermesColor, PackedPqUsesExactP010RangeAndAveragesChroma) {
+  constexpr int input_stride = 12;
+  constexpr int output_stride = 8;
+  for (const bool bgr : {false, true}) {
+    std::array<std::uint8_t, input_stride * 2> rgb {};
+    AV_WL32(rgb.data(), bgr ? 0xc00003ffu : 0xfff00000u);
+    AV_WL32(rgb.data() + input_stride + 4, 0x3fffffffu);
+
+    std::array<std::uint8_t, output_stride * 2> y;
+    std::array<std::uint8_t, output_stride> uv;
+    y.fill(0xff);
+    uv.fill(0xff);
+    AVFrame frame {};
+    frame.format = AV_PIX_FMT_P010;
+    frame.width = frame.height = 2;
+    frame.data[0] = y.data();
+    frame.data[1] = uv.data();
+    frame.linesize[0] = frame.linesize[1] = output_stride;
+
+    video::rgb10_to_p010(rgb.data(), input_stride, bgr, frame, {video::colorspace_e::bt2020, false, 10});
+
+    EXPECT_EQ(AV_RL16(y.data()), 294 << 6);
+    EXPECT_EQ(AV_RL16(y.data() + 2), 64 << 6);
+    EXPECT_EQ(AV_RL16(y.data() + output_stride), 64 << 6);
+    EXPECT_EQ(AV_RL16(y.data() + output_stride + 2), 940 << 6);
+    EXPECT_EQ(AV_RL16(uv.data()), 481 << 6);
+    EXPECT_EQ(AV_RL16(uv.data() + 2), 624 << 6);
+    EXPECT_EQ(y[4], 0xff);
+    EXPECT_EQ(uv[4], 0xff);
   }
 }

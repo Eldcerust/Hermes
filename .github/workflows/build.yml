@@ -3,7 +3,7 @@ name: Build Hermes
 on:
   push:
     # Build test packages for #71; release/nightly jobs remain gated below.
-    branches: [master, main, fix/pairing-reliability, fix/issue-71-stream-reconnect, feature/pyrowave-codec, release/october-integration, 'release/*-rc*', refactor/modularization-modernization]
+    branches: [master, main, fix/pairing-reliability, fix/issue-71-stream-reconnect, feature/pyrowave-codec, release/october-integration, 'release/*-rc*', refactor/modularization-modernization, 'test/vulkan-alpha', 'test/vulkan-ci', 'work/vulkan-gpu-pipeline']
     tags:
       - 'v*'
   pull_request:
@@ -184,6 +184,7 @@ jobs:
             numactl \
             xorg-server-xvfb \
             sway \
+            glslang \
             vulkan-headers \
             vulkan-icd-loader \
             jq
@@ -587,6 +588,17 @@ jobs:
       # local `makepkg -si` produce the exact same
       # hermes-streaming-*.pkg.tar.zst (same paths, service, deps). makepkg
       # refuses to run as root, hence the `builder` user created above.
+      - name: Build the FFmpeg SDK with Vulkan Video
+        if: github.ref == 'refs/heads/test/vulkan-alpha' || github.ref == 'refs/heads/test/vulkan-ci' || github.ref == 'refs/heads/work/vulkan-gpu-pipeline'
+        shell: bash
+        run: |
+          set -euo pipefail
+          pacman -S --noconfirm --needed cmake nasm meson vulkan-headers
+          sdk="$GITHUB_WORKSPACE/target/vulkan-ffmpeg-sdk"
+          runuser -u builder -- bash scripts/build-vulkan-ffmpeg-sdk.sh "$sdk"
+          prefix="$sdk/install/ffmpeg"
+          printf 'HERMES_MCPP_FFMPEG_PREFIX=%s\n' "$prefix" >> "$GITHUB_ENV"
+
       - name: Build package with makepkg
         run: |
           # The pinned nvcc and compatible host compiler are both needed
@@ -598,6 +610,7 @@ jobs:
             BRANCH='${BRANCH}' \
             BUILD_VERSION='${BUILD_VERSION}' \
             COMMIT='${COMMIT}' \
+            HERMES_MCPP_FFMPEG_PREFIX='${HERMES_MCPP_FFMPEG_PREFIX:-}' \
             HERMES_CI_BOOST_CACHE_HIT='${HERMES_CI_BOOST_CACHE_HIT:-false}' \
             HERMES_CI_CACHE_DIR='${HERMES_CI_CACHE_DIR}'; \
             env -u GITHUB_ENV makepkg -sf --noconfirm"
@@ -701,6 +714,7 @@ jobs:
             libdrm-dev \
             libgbm-dev \
             libvulkan-dev \
+            glslang-tools \
             libwayland-dev \
             libpipewire-0.3-dev \
             plasma-wayland-protocols \
@@ -1068,6 +1082,7 @@ jobs:
             ffmpeg-free-devel \
             libdrm-devel \
             mesa-libgbm-devel \
+            glslang \
             vulkan-headers \
             vulkan-loader-devel \
             wayland-devel \

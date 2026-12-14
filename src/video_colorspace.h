@@ -4,9 +4,13 @@
  */
 #pragma once
 
+#include <cstdint>
+
 extern "C" {
 #include <libavutil/pixfmt.h>
 }
+
+struct AVFrame;
 
 namespace video {
 
@@ -64,4 +68,7 @@ namespace video {
    *         and can be ignored in the computation.
    */
   const color_t *new_color_vectors_from_colorspace(const sunshine_colorspace_t &colorspace);
+  /// Convert full-range, packed 10-bit RGB to an even-sized P010 frame with
+  /// matching dimensions. The PQ transfer function is preserved.
+  void rgb10_to_p010(const std::uint8_t *rgb, int stride, bool bgr, AVFrame &output, const sunshine_colorspace_t &colorspace);
 }  // namespace video

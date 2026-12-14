@@ -5,11 +5,20 @@
 // this include
 #include "video_colorspace.h"
 
+#include <cstring>
+
+#if defined(__x86_64__) || defined(__i386__)
+  #include <immintrin.h>
+#endif
+
 // local includes
 #include "logging.h"
+#include "platform/linux/cuda_pixel.h"
 #include "video.h"
 
 extern "C" {
+#include <libavutil/frame.h>
+#include <libavutil/intreadwrite.h>
 #include <libswscale/swscale.h>
 }
 
@@ -286,5 +295,109 @@ namespace video {
     }
 
     return result;
+  }
+#if defined(__x86_64__) || defined(__i386__)
+  struct rgb10x8_t {
+    __m256 r, g, b;
+  };
+
+  [[gnu::target("avx2")]] static rgb10x8_t unpack_rgb10x8(const std::uint8_t *source, bool bgr) {
+    const auto packed = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(source));
+    const auto mask = _mm256_set1_epi32(1023);
+    const auto max_rgb = _mm256_set1_ps(1023.0f);
+    const auto low = _mm256_div_ps(_mm256_cvtepi32_ps(_mm256_and_si256(packed, mask)), max_rgb);
+    const auto green = _mm256_div_ps(_mm256_cvtepi32_ps(_mm256_and_si256(_mm256_srli_epi32(packed, 10), mask)), max_rgb);
+    const auto high = _mm256_div_ps(_mm256_cvtepi32_ps(_mm256_and_si256(_mm256_srli_epi32(packed, 20), mask)), max_rgb);
+    return bgr ? rgb10x8_t {low, green, high} : rgb10x8_t {high, green, low};
+  }
+
+  [[gnu::target("avx2")]] static __m256 chroma_average_x8(__m256 top, __m256 bottom) {
+    // Duplicate each 2×2 average into the two corresponding luma lanes.
+    // Keep the scalar path's addition order before rounding the code.
+    const auto left_top = _mm256_permute_ps(top, _MM_SHUFFLE(2, 2, 0, 0));
+    const auto right_top = _mm256_permute_ps(top, _MM_SHUFFLE(3, 3, 1, 1));
+    const auto left_bottom = _mm256_permute_ps(bottom, _MM_SHUFFLE(2, 2, 0, 0));
+    const auto right_bottom = _mm256_permute_ps(bottom, _MM_SHUFFLE(3, 3, 1, 1));
+    const auto sum = _mm256_add_ps(_mm256_add_ps(_mm256_add_ps(left_top, right_top), left_bottom), right_bottom);
+    return _mm256_mul_ps(sum, _mm256_set1_ps(0.25f));
+  }
+
+  [[gnu::target("avx2")]] static __m256i rgb10x8_to_p010(const cuda::pixel::vec4_t &row, const rgb10x8_t &rgb) {
+    const auto r = _mm256_mul_ps(rgb.r, _mm256_set1_ps(row.x));
+    const auto g = _mm256_mul_ps(rgb.g, _mm256_set1_ps(row.y));
+    const auto b = _mm256_mul_ps(rgb.b, _mm256_set1_ps(row.z));
+    const auto code = _mm256_add_ps(_mm256_add_ps(_mm256_add_ps(r, g), b), _mm256_set1_ps(row.w));
+    const auto clamped = _mm256_min_ps(_mm256_max_ps(code, _mm256_setzero_ps()), _mm256_set1_ps(1023.0f));
+    return _mm256_slli_epi32(_mm256_cvttps_epi32(clamped), 6);
+  }
+
+  [[gnu::target("avx2")]] static void store_p010x8(std::uint8_t *out, __m256i codes) {
+    const auto packed = _mm_packus_epi32(_mm256_castsi256_si128(codes), _mm256_extracti128_si256(codes, 1));
+    _mm_storeu_si128(reinterpret_cast<__m128i *>(out), packed);
+  }
+
+  [[gnu::target("avx2")]] static void convert_rgb10_rows_avx2(
+    const std::uint8_t *top, const std::uint8_t *bottom, std::uint8_t *y_top,
+    std::uint8_t *y_bottom, std::uint8_t *uv, int width, bool bgr, const cuda::pixel::matrix_t &matrix
+  ) {
+    for (int x = 0; x < width; x += 8) {
+      const auto upper = unpack_rgb10x8(top + x * 4, bgr);
+      const auto lower = unpack_rgb10x8(bottom + x * 4, bgr);
+      store_p010x8(y_top + x * 2, rgb10x8_to_p010(matrix.y, upper));
+      store_p010x8(y_bottom + x * 2, rgb10x8_to_p010(matrix.y, lower));
+      const rgb10x8_t chroma {
+        chroma_average_x8(upper.r, lower.r),
+        chroma_average_x8(upper.g, lower.g),
+        chroma_average_x8(upper.b, lower.b)
+      };
+      const auto u = rgb10x8_to_p010(matrix.u, chroma);
+      const auto v = rgb10x8_to_p010(matrix.v, chroma);
+      store_p010x8(uv + x * 2, _mm256_blend_epi32(u, v, 0xaa));
+    }
+  }
+#endif
+
+  void rgb10_to_p010(const std::uint8_t *rgb, int stride, bool bgr, AVFrame &output, const sunshine_colorspace_t &colorspace) {
+    using namespace cuda::pixel;
+    matrix_t matrix;
+    static_assert(sizeof(matrix) == sizeof(color_t));
+    std::memcpy(&matrix, new_color_vectors_from_colorspace(colorspace), sizeof(matrix));
+
+    int vector_width = 0;
+#if defined(__x86_64__) || defined(__i386__)
+    if (__builtin_cpu_supports("avx2")) {
+      vector_width = output.width & ~7;
+    }
+#endif
+    const auto layout = bgr ? layout_e::bgr10 : layout_e::rgb10;
+    const auto p010 = [](const vec4_t &row, rgb_t sample) {
+      return store<std::uint16_t>(quantize(encode(row, sample), 1023));
+    };
+    for (int y = 0; y < output.height; y += 2) {
+      const auto *top = rgb + y * stride;
+      const auto *bottom = top + stride;
+      auto *y_top = output.data[0] + y * output.linesize[0];
+      auto *y_bottom = y_top + output.linesize[0];
+      auto *uv = output.data[1] + (y / 2) * output.linesize[1];
+
+#if defined(__x86_64__) || defined(__i386__)
+      if (vector_width != 0) {
+        convert_rgb10_rows_avx2(top, bottom, y_top, y_bottom, uv, vector_width, bgr, matrix);
+      }
+#endif
+      for (int x = vector_width; x < output.width; x += 2) {
+        const auto tl = unpack(layout, AV_RL32(top + x * 4));
+        const auto tr = unpack(layout, AV_RL32(top + x * 4 + 4));
+        const auto bl = unpack(layout, AV_RL32(bottom + x * 4));
+        const auto br = unpack(layout, AV_RL32(bottom + x * 4 + 4));
+        const auto chroma = average(tl, tr, bl, br);
+        AV_WL16(y_top + x * 2, p010(matrix.y, tl));
+        AV_WL16(y_top + x * 2 + 2, p010(matrix.y, tr));
+        AV_WL16(y_bottom + x * 2, p010(matrix.y, bl));
+        AV_WL16(y_bottom + x * 2 + 2, p010(matrix.y, br));
+        AV_WL16(uv + x * 2, p010(matrix.u, chroma));
+        AV_WL16(uv + x * 2 + 2, p010(matrix.v, chroma));
+      }
+    }
   }
 }  // namespace video

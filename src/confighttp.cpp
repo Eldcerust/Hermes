@@ -1187,6 +1187,10 @@ namespace confighttp {
   void getFaviconImage(resp_https_t response, req_https_t request) {
     print_req(request);
 
+    if (!checkIPOrigin(response, request)) {
+      return;
+    }
+
     send_web_asset(response, request, WEB_DIR "images/hermes.ico", "image/x-icon");
   }
 
@@ -1199,6 +1203,10 @@ namespace confighttp {
    */
   void getHermesLogoImage(resp_https_t response, req_https_t request) {
     print_req(request);
+
+    if (!checkIPOrigin(response, request)) {
+      return;
+    }
 
     send_web_asset(response, request, WEB_DIR "images/logo-hermes-45.png", "image/png");
   }
@@ -1221,6 +1229,10 @@ namespace confighttp {
    */
   void getNodeModules(resp_https_t response, req_https_t request) try {
     print_req(request);
+
+    if (!checkIPOrigin(response, request)) {
+      return;
+    }
 
     fs::path webDirPath(WEB_DIR);
     fs::path nodeModulesPath(webDirPath / "assets");
@@ -2173,6 +2185,22 @@ namespace confighttp {
                         << (monitor_lit ? "lit, so the stream is that monitor."sv : "not lit, so the launch makes a virtual display."sv);
         desktop_virtual_display = !monitor_lit;
       }
+      auto notices = plasma_hdr_notices(
+        desktop_virtual_display, stream["hdr_mode"] == "hdr", app["launch_mode"].get<std::string>()
+      );
+      if (config::video.encoder == "vulkan") {
+        const auto status = video::get_encoder_status();
+        if (status.probed && status.encoder != "vulkan") {
+          const auto notice = "Vulkan Video has not passed the encoder probe. Launch requires a working Vulkan encoder."s;
+          BOOST_LOG(warning) << "[HestiaAPI] Notice for the client: "sv << notice;
+          notices.push_back(std::move(notice));
+        } else if (status.encoder == "vulkan" && stream["hdr_mode"] == "hdr" &&
+                   (config::video.hevc_hdr10plus || config::video.hevc_dolby_vision)) {
+          const auto notice = "Vulkan Video alpha supports HDR10. HDR10+ and Dolby Vision use the VA-API encoder."s;
+          BOOST_LOG(info) << "[HestiaAPI] Notice for the client: "sv << notice;
+          notices.push_back(notice);
+        }
+      }
       const nlohmann::json output {
         {"ok", true},
         {"session_id", "hestia-" + crypto::rand_alphabet(12)},
@@ -2188,11 +2216,7 @@ namespace confighttp {
         }},
         {"settings", applied},
         {"warnings", {"Prepared settings will be applied when the normal stream launches."}},
-        {"notices", plasma_hdr_notices(
-          desktop_virtual_display,
-          stream["hdr_mode"] == "hdr",
-          app["launch_mode"].get<std::string>()
-        )},
+        {"notices", std::move(notices)},
       };
       send_response(response, output);
     } catch (const nlohmann::json::exception &) {
@@ -2843,7 +2867,9 @@ namespace confighttp {
       if (gpu && encode_card.empty()) {
         const auto encoder = video::get_encoder_status().encoder;
         auto description = encoder == "vaapi"sv ? platf::last_vaapi_encode_gpu() : std::string {};
-        if (description.empty()) {
+        if (encoder == "vulkan"sv) {
+          description = config::video.adapter_name.empty() ? "Vulkan device selected by FFmpeg" : config::video.adapter_name;
+        } else if (description.empty()) {
           description = platf::encode_gpu_description(encoder == "nvenc"sv);
         }
         if (const auto space = description.find(' '); description.starts_with("/dev/dri/")) {
@@ -3610,6 +3636,10 @@ namespace confighttp {
    */
   void getLocale(resp_https_t response, req_https_t request) {
     print_req(request);
+
+    if (!checkIPOrigin(response, request)) {
+      return;
+    }
 
     nlohmann::json output_tree;
     output_tree["status"] = true;

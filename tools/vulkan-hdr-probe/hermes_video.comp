@@ -1,0 +1,201 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Offline shader experiment. See the existing HDR pipeline documentation in
+// docs/hermes_kms_hdr.md for input color and fence requirements.
+//
+// glslangValidator -V hermes_video.comp -o nv12.spv
+// glslangValidator -V -DHERMES_NV12_BUFFER=1 hermes_video.comp -o nv12_buffer.spv
+// glslangValidator -V -DHERMES_P010=1 hermes_video.comp -o p010.spv
+// glslangValidator -V -DHERMES_P010=1 -DHERMES_YUV_BUFFER=1 hermes_video.comp -o p010_buffer.spv
+// glslangValidator -V -DHERMES_PQ_STATS=1 hermes_video.comp -o pq_statistics.spv
+#version 450
+
+#if defined(HERMES_P010) && defined(HERMES_PQ_STATS)
+#error Select either P010 conversion or PQ statistics
+#endif
+#if defined(HERMES_NV12_BUFFER)
+#define HERMES_YUV_BUFFER
+#endif
+#if defined(HERMES_YUV_BUFFER) && defined(HERMES_PQ_STATS)
+#error Select either YUV buffer output or PQ statistics
+#endif
+
+#if defined(HERMES_PQ_STATS)
+
+// Vulkan form of src/platform/linux/hdr10plus_glsl.h. The caller clears the
+// 4,108-byte storage buffer and makes its writes visible before reading it.
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(set = 0, binding = 0) uniform sampler2D picture;
+layout(std430, set = 0, binding = 1) buffer Statistics {
+    uint counts[1024];
+    uint peaks[3];
+};
+
+// Separate shared bins reduce contention on solid-colour desktop regions.
+shared uint bins[4][1024];
+shared uint groupPeaks[3];
+
+void main() {
+    uint lane = gl_LocalInvocationIndex;
+    for (uint bin = lane; bin < 1024u; bin += 256u) {
+        for (uint shard = 0u; shard < 4u; ++shard) {
+            bins[shard][bin] = 0u;
+        }
+    }
+    if (lane < 3u) {
+        groupPeaks[lane] = 0u;
+    }
+    barrier();
+
+    ivec2 size = textureSize(picture, 0);
+    ivec2 stepSize = ivec2(gl_NumWorkGroups * gl_WorkGroupSize);
+    uvec3 localPeaks = uvec3(0u);
+    for (int y = int(gl_GlobalInvocationID.y); y < size.y; y += stepSize.y) {
+        for (int x = int(gl_GlobalInvocationID.x); x < size.x; x += stepSize.x) {
+            vec3 pq = texelFetch(picture, ivec2(x, y), 0).rgb;
+            uvec3 code = uvec3(round(clamp(pq, 0.0, 1.0) * 1023.0));
+            localPeaks = max(localPeaks, code);
+            atomicAdd(bins[lane % 4u][max(max(code.r, code.g), code.b)], 1u);
+        }
+    }
+    atomicMax(groupPeaks[0], localPeaks.r);
+    atomicMax(groupPeaks[1], localPeaks.g);
+    atomicMax(groupPeaks[2], localPeaks.b);
+    barrier();
+
+    for (uint bin = lane; bin < 1024u; bin += 256u) {
+        uint count = bins[0][bin] + bins[1][bin] + bins[2][bin] + bins[3][bin];
+        if (count != 0u) {
+            atomicAdd(counts[bin], count);
+        }
+    }
+    if (lane < 3u) {
+        atomicMax(peaks[lane], groupPeaks[lane]);
+    }
+}
+
+#else
+
+// An even-sized, matching set of input and output planes is required.
+// One invocation converts a 2×2 block into luma and interleaved chroma.
+// The separate integer images are intermediate planes for numerical tests.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D picture;
+
+#if defined(HERMES_YUV_BUFFER)
+layout(std430, set = 0, binding = 1) writeonly buffer EncodeInput {
+    uint words[];
+} input_planes;
+#ifdef HERMES_P010
+const float maximum_code = 1023.0;
+const uint packing_shift = 6u;
+const uint sample_bits = 16u;
+#else
+const float maximum_code = 255.0;
+const uint packing_shift = 0u;
+const uint sample_bits = 8u;
+#endif
+#elif defined(HERMES_P010)
+layout(set = 0, binding = 1, r16ui) uniform writeonly uimage2D luma;
+layout(set = 0, binding = 2, rg16ui) uniform writeonly uimage2D chroma;
+const float maximum_code = 1023.0;
+const uint packing_shift = 6u;
+#else
+layout(set = 0, binding = 1, r8ui) uniform writeonly uimage2D luma;
+layout(set = 0, binding = 2, rg8ui) uniform writeonly uimage2D chroma;
+const float maximum_code = 255.0;
+const uint packing_shift = 0u;
+#endif
+
+// Rows come from video::new_color_vectors_from_colorspace(). Their offsets
+// include +0.5, so converting the clamped result to uint performs rounding.
+layout(push_constant) uniform ColorMatrix {
+    vec4 y;
+    vec4 u;
+    vec4 v;
+} matrix;
+
+uint packed_code(vec4 row, vec3 rgb) {
+    return uint(clamp(dot(row.xyz, rgb) + row.w, 0.0, maximum_code)) << packing_shift;
+}
+
+#ifdef HERMES_YUV_BUFFER
+
+// Each invocation owns complete 32-bit words, so no byte atomics or storage
+// image plane views are needed. The encoder can copy both planes from this
+// buffer into a Vulkan Video input image with vkCmdCopyBufferToImage.
+void main() {
+    uvec2 block = gl_GlobalInvocationID.xy;
+    const uint pixels_per_word = 32u / sample_bits;
+    ivec2 origin = ivec2(block * uvec2(pixels_per_word, 2));
+    ivec2 extent = textureSize(picture, 0);
+    if (origin.x >= extent.x || origin.y + 1 >= extent.y) {
+        return;
+    }
+
+    uint top_y = 0u;
+    uint bottom_y = 0u;
+    uint uv = 0u;
+    for (uint pair = 0u; pair < pixels_per_word / 2u; ++pair) {
+        ivec2 pos = origin + ivec2(int(pair) * 2, 0);
+        if (pos.x + 1 >= extent.x) {
+            break;
+        }
+        vec3 lt = texelFetch(picture, pos, 0).rgb;
+        vec3 rt = texelFetch(picture, pos + ivec2(1, 0), 0).rgb;
+        vec3 lb = texelFetch(picture, pos + ivec2(0, 1), 0).rgb;
+        vec3 rb = texelFetch(picture, pos + ivec2(1, 1), 0).rgb;
+        vec3 average = (lt + rt + lb + rb) * 0.25;
+        uint shift = pair * sample_bits * 2u;
+        top_y |= (packed_code(matrix.y, lt) | (packed_code(matrix.y, rt) << sample_bits)) << shift;
+        bottom_y |= (packed_code(matrix.y, lb) | (packed_code(matrix.y, rb) << sample_bits)) << shift;
+        uv |= (packed_code(matrix.u, average) | (packed_code(matrix.v, average) << sample_bits)) << shift;
+    }
+
+    uint row_words = (uint(extent.x) + pixels_per_word - 1u) / pixels_per_word;
+    uint y_word = uint(origin.y) * row_words + block.x;
+    uint uv_word = (uint(extent.y) + block.y) * row_words + block.x;
+    input_planes.words[y_word] = top_y;
+    input_planes.words[y_word + row_words] = bottom_y;
+    input_planes.words[uv_word] = uv;
+}
+
+#else
+
+void write_luma(ivec2 pos, vec3 rgb) {
+    imageStore(luma, pos, uvec4(packed_code(matrix.y, rgb), 0u, 0u, 0u));
+}
+
+void main() {
+    ivec2 uv_pos = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 top_left = uv_pos * 2;
+    ivec2 bottom_right = top_left + ivec2(1);
+    ivec2 extent = min(textureSize(picture, 0), imageSize(luma));
+    if (any(greaterThanEqual(bottom_right, extent)) ||
+        any(greaterThanEqual(uv_pos, imageSize(chroma)))) {
+        return;
+    }
+
+    // Sample an ordinary UNORM view. The encoded RGB values pass through the
+    // color matrix without linearizing PQ or applying a second transfer curve.
+    ivec2 top_right = top_left + ivec2(1, 0);
+    ivec2 bottom_left = top_left + ivec2(0, 1);
+    vec3 lt = texelFetch(picture, top_left, 0).rgb;
+    vec3 rt = texelFetch(picture, top_right, 0).rgb;
+    vec3 lb = texelFetch(picture, bottom_left, 0).rgb;
+    vec3 rb = texelFetch(picture, bottom_right, 0).rgb;
+
+    write_luma(top_left, lt);
+    write_luma(top_right, rt);
+    write_luma(bottom_left, lb);
+    write_luma(bottom_right, rb);
+
+    vec3 average = (lt + rt + lb + rb) * 0.25;
+    imageStore(chroma, uv_pos, uvec4(
+        packed_code(matrix.u, average),
+        packed_code(matrix.v, average),
+        0u, 0u
+    ));
+}
+
+#endif
+#endif
