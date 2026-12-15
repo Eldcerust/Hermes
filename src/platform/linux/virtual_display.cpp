@@ -2843,13 +2843,15 @@ namespace VDISPLAY {
         for (const auto &entry : data["outputs"]) {
           if (!entry.is_object() || !entry.contains("name") || !entry["name"].is_string() ||
               !entry.contains("connected") || !entry["connected"].is_boolean() ||
-              !entry.contains("enabled") || !entry["enabled"].is_boolean()) {
+              (entry.contains("enabled") && !entry["enabled"].is_boolean())) {
             return std::nullopt;
           }
           output_t output {
             .name = entry.value("name", std::string {}),
             .connected = entry.value("connected", false),
-            .enabled = entry.value("enabled", false),
+            // Since Plasma 6.8, libkscreen leaves "enabled" out for an output
+            // KWin cannot disable, and reads such an output as enabled itself.
+            .enabled = entry.value("enabled", true),
             .priority = entry.value("priority", 0),
             .x = entry.value("pos", nlohmann::json::object()).value("x", 0),
             .y = entry.value("pos", nlohmann::json::object()).value("y", 0),
