@@ -602,7 +602,6 @@
     "unpair_all_success": "Todos os dispositivos foram despareados.",
     "unpair_all_error": "Erro ao desparear",
     "unpair_single_no_devices": "Não há dispositivos pareados.",
-    "unpair_single_success": "Despareamento bem-sucedido. Entretanto, o(s) dispositivo(s) ainda pode(m) estar em uma sessão ativa. Use o botão \"Forçar fechamento\" acima para encerrar todas as sessões abertas.",
     "unpair_single_unknown": "Cliente desconhecido"
   },
   "resource_card": {

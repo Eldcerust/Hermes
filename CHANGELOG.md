@@ -11,25 +11,55 @@ run `scripts/bump-version.sh <major|minor|patch>` — it moves everything under
 
 ## [Unreleased]
 
+### Added
+
+- Always keep Hermes running (Linux, off by default): starts Hermes again about 10 seconds after it ends, unless it was stopped on purpose. A Hermes that keeps failing to start is left stopped after 10 tries in 5 minutes.
+
 ### Documentation
 
 - Explain how the systemd administrator override applies to the streaming shutdown inhibitor.
 
+### Added
+
+- Show under the 10-bit HDR desktop on Hermes-KMS (Plasma) setting whether the running desktop uses it, needs a new login, or paused it after KWin crashed.
+- Tell Hestia when an HDR stream from the Plasma desktop on Hermes-KMS will be 8-bit and why, so it can show a short notice. The host logs the same notice.
+- Log a warning when a Hermes-KMS output is HDR but scanned out in 8 bits, so an HDR stream with 8-bit precision is never silent.
+
+### Changed
+
+- Call the Hermes-KMS virtual display backend beta instead of experimental. EVDI stays the default.
+- Leave the 10-bit HDR desktop on Hermes-KMS (Plasma) setting off by default and mark it beta. Turn it on in Audio/Video to use it. Turning it on now says that it takes effect after logging out and back in.
+
 ### Fixed
 
+- Free each framebuffer handle that KMS capture opens, once it is done with it. Capture opened new handles on every frame and every cursor change and never closed them, so for as long as the stream ran it kept old screen and cursor buffers in video memory.
+- Retry UPnP port mapping after 5 seconds, doubling up to 2 minutes, when a pass could not map every port, instead of always waiting 2 minutes. After boot the router or network is often not ready on the first pass, which left the host unreachable from outside for about 2 minutes.
+- Quit on the Troubleshooting page also stops the user service, as the tray's Quit does, so a service that restarts Hermes does not bring it back.
+- Restart a Hermes started at boot for the login screen whenever it ends, not only after a crash, and update an existing `hermes --prelogin enable` unit at startup. A Hermes that exited cleanly stayed down until it was started by hand. Changes made by hand to the generated unit are replaced; use a drop-in.
+- Stop Plasma's KWin when it is left running after its desktop session ended without a normal logout, so the login screen can take the virtual display instead of the stream failing with "Nobody is logged in".
+- Warn when a Plasma logout script stops Hermes on a host set to start it at boot (`hermes --prelogin enable`). Such a script, left from an older pre-login setup, stopped Hermes at every logout, so the login screen was never streamed and Hermes stayed down. The pre-login check in the log, `hermes --prelogin status` and the web UI now name the file and how to turn it off.
+- Keep HDR10+ on AV1 when the display reports HDR primaries but no mastering peak, as KWin does on a Hermes-KMS display with default settings, by assuming a 1000-nit mastering display.
 - Save an app's Exit Timeout of 0 as 0, which closes the app immediately, instead of replacing it with the 5 second default.
+- Send Right Alt + key as Win + key when Right Alt is mapped to the Win key, instead of Win + Alt + key. The client still reports Alt while Right Alt is held, and Hermes added it back as an extra Alt press.
 - Keep device names that contain parentheses, such as "Steam Deck (OLED)", when Hermes restarts. Devices with the same name are still told apart with " (2)", " (3)" and so on.
+- Keep pairing and the web UI reachable over IPv4 when Linux makes IPv6 sockets IPv6-only (`net.ipv6.bindv6only=1`). The HTTP and HTTPS listeners now turn IPv6-only off before they bind, as the streaming sockets already do.
 - Offer "Save order" after Alphabetize changes the app order, instead of sometimes reporting that the apps were already alphabetized.
 - Withdraw a device's access as soon as it is unpaired: HTTPS connections it already had open are refused on their next request, and its pending launch and streams end. Permission changes also apply to connections that are already open.
 - Turning off a device's direct Internet permission ends its streams over the Internet, and leaves its streams on the local network running.
+- Say on the Pairing page that unpairing a device ends any stream it had open, which Hermes already does, instead of telling the user to end it with Force Close. Show an error when the unpair request fails instead of reporting success.
+- Show the translated message when closing an app from the Apps page fails, instead of the raw `apps.close_failed` key.
+- NVENC on GPUs that cannot choose reference frames (Pascal, such as a GTX 1060) now honours the client's reference frame limit by limiting its decoded picture buffer. Before, Hermes logged "Client requested reference frame limit, but encoder doesn't support it!" and the stream used the driver's automatic buffer, which a TV decoder that expects one reference frame must then hold.
 - Answer a client's app artwork request with a 404 or 500 when the image is missing or can't be read, instead of a 200 reply with an invalid length and no image.
+- Look for the picture again when the plane KMS capture reads has been empty for a quarter of a second, as when Gamescope moves its output to another plane or the compositor restarts, instead of streaming a frozen picture until the client reconnects.
 - Allow touch and keyboard reordering of apps and make it possible to drop an app at either end of the list.
 - Keep a requested SDR stream in SDR when the login screen hands a Hermes-KMS display to KDE Plasma.
 - A Hermes started before login now probes its encoders at startup, without touching any output, so the first client to connect at the login screen sees HEVC, AV1 and HDR instead of H.264 only and can start in HDR.
 - Let the installer replace same-base Fedora Hermes-KMS packages with local RPMs built from the selected development commit, including the optional broker when installed.
+- Stop the Arch package from warning that EVDI could not be loaded on hosts that use Hermes-KMS, and from printing a modprobe FATAL line where EVDI isn't installed. It says which backend to choose when Hermes-KMS is installed, and with no virtual display driver at all it points to EVDI, the default, and to Hermes-KMS (beta) for 10-bit HDR.
 
 ### Added
 
+- Add "10-bit HDR desktop on Hermes-KMS (Plasma)" to Audio/Video, on by default. It turns Hermes-KMS's KWin GPU pairing on or off for the next login.
 - Let shared Linux app launchers read pending and attached controller slots from `HERMES_INPUT_STATE_FILE` (#179).
 - The Home dashboard can show the last minute of outgoing video bandwidth for each active stream. The graph is off by default and remembers the browser's preference.
 - Show active streams, cached host hardware readings, Hermes uptime, and recent stream history for paired devices on Home. Active clients can show codec and reported transport metrics.

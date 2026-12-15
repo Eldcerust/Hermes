@@ -3,6 +3,7 @@
  * @brief Definitions for KMS screen capture.
  */
 // standard includes
+#include <algorithm>
 #include <array>
 #include <cstdio>
 #include <cstdlib>
@@ -14,6 +15,7 @@
 #include <string>
 #include <thread>
 #include <unistd.h>
+#include <utility>
 
 // platform includes
 #include <drm_fourcc.h>
@@ -31,6 +33,7 @@
 #include "cuda.h"
 #include "dmabuf_mapping.h"
 #include "graphics.h"
+#include "kms_plane.h"
 #include "misc.h"
 #include "pyrowave.h"
 #include "src/config.h"
@@ -41,7 +44,12 @@
 #include "src/video.h"
 #include "vaapi.h"
 #include "virtual_display.h"
+#include "vulkan_rgb_input.h"
 #include "wayland.h"
+
+extern "C" {
+#include <libavutil/frame.h>
+}
 
 using namespace std::literals;
 namespace fs = std::filesystem;
@@ -200,7 +208,8 @@ namespace platf {
 
     class wrapper_fb {
     public:
-      wrapper_fb(drmModeFB *fb):
+      wrapper_fb(int card_fd, drmModeFB *fb):
+          card_fd {card_fd},
           fb {fb},
           fb_id {fb->fb_id},
           width {fb->width},
@@ -214,7 +223,8 @@ namespace platf {
         pitches[0] = fb->pitch;
       }
 
-      wrapper_fb(drmModeFB2 *fb2):
+      wrapper_fb(int card_fd, drmModeFB2 *fb2):
+          card_fd {card_fd},
           fb2 {fb2},
           fb_id {fb2->fb_id},
           width {fb2->width},
@@ -227,7 +237,24 @@ namespace platf {
         memcpy(offsets, fb2->offsets, sizeof(offsets));
       }
 
+      // GETFB/GETFB2 create a new GEM handle in our file for every plane on
+      // every call, and each handle keeps the buffer alive until it is closed
+      // or the card fd goes away. Close them here so a long capture doesn't
+      // pin every buffer the compositor ever scanned out. Anything that needs
+      // the buffer past this point holds its own reference: a dma-buf fd from
+      // handleFD() or a mapping of it.
       ~wrapper_fb() {
+        for (int i = 0; i < 4; ++i) {
+          if (!handles[i] || std::find(handles, handles + i, handles[i]) != handles + i) {
+            // Planes of the same buffer share one handle; close it only once.
+            continue;
+          }
+
+          drm_gem_close close_args {};
+          close_args.handle = handles[i];
+          drmIoctl(card_fd, DRM_IOCTL_GEM_CLOSE, &close_args);
+        }
+
         if (fb) {
           drmModeFreeFB(fb);
         } else if (fb2) {
@@ -235,6 +262,7 @@ namespace platf {
         }
       }
 
+      int card_fd;
       drmModeFB *fb = nullptr;
       drmModeFB2 *fb2 = nullptr;
       uint32_t fb_id;
@@ -637,6 +665,21 @@ namespace platf {
              fourcc == DRM_FORMAT_XBGR2101010 || fourcc == DRM_FORMAT_ABGR2101010;
     }
 
+    /**
+     * An HDR (PQ) output scanned out in 8 bits per channel still streams as
+     * HDR, but with 8-bit precision. Say so once per capture, with the fix:
+     * stock KWin draws a Hermes-KMS display through an 8-bit CPU copy unless
+     * Plasma runs with the Hermes-KMS GPU pairing.
+     */
+    void warn_if_eight_bit_hdr(bool pq, uint32_t fourcc, bool encoder_probe) {
+      if (!pq || encoder_probe || hermes_ten_bit_format(fourcc)) {
+        return;
+      }
+      BOOST_LOG(warning) << "Hermes-KMS output is HDR but the compositor scans it out as "sv << hermes_fourcc_name(fourcc)
+                         << ", so this HDR stream has 8-bit precision. On Plasma, turn on \"10-bit HDR desktop on "
+                            "Hermes-KMS\" in Hermes and log in again."sv;
+    }
+
     /// Formats the CPU-copy capture can hand to an encoder: 32-bit words of
     /// 8-bit BGRA, or of packed 10-bit RGB.
     constexpr bool hermes_cpu_copy_format(uint32_t fourcc) {
@@ -838,12 +881,12 @@ namespace platf {
 
         auto fb2 = drmModeGetFB2(fd.el, plane->fb_id);
         if (fb2) {
-          return std::make_unique<wrapper_fb>(fb2);
+          return std::make_unique<wrapper_fb>(fd.el, fb2);
         }
 
         auto fb = drmModeGetFB(fd.el, plane->fb_id);
         if (fb) {
-          return std::make_unique<wrapper_fb>(fb);
+          return std::make_unique<wrapper_fb>(fd.el, fb);
         }
 
         return nullptr;
@@ -1629,10 +1672,20 @@ namespace platf {
         }
 
         auto fb = card.fb(plane.get());
+        const auto now = *frame_timestamp;
+        if (empty_plane_timer.update(fb != nullptr, now)) {
+          // A plane that stays empty won't get the picture back by itself:
+          // the compositor has moved it to another plane (Gamescope does when
+          // composition toggles), or restarted. Pick a plane again.
+          BOOST_LOG(info) << "Reinitializing capture: plane ["sv << plane_id << "] has had no framebuffer for "sv
+                          << std::chrono::duration_cast<std::chrono::milliseconds>(empty_plane_timer.empty_for(now)).count() << "ms"sv;
+          return capture_e::reinit;
+        }
         if (!fb) {
           // The plane shows nothing while its output is off (framebuffer 0)
           // or being reconfigured. Capture retries every frame until it
-          // returns, so say so once rather than on every frame.
+          // returns or the timer above gives up on this plane, so say so
+          // once rather than on every frame.
           if (!plane_lost) {
             BOOST_LOG(warning) << "Couldn't get drm fb for plane ["sv << plane->fb_id << "]: "sv << strerror(errno)
                                << "; waiting for the display to show a picture again"sv;
@@ -1700,6 +1753,7 @@ namespace platf {
       int crtc_id;
       int crtc_index;
       bool plane_lost = false;  ///< The plane had no framebuffer at the last refresh().
+      kms::empty_plane_timer_t empty_plane_timer {250ms};  ///< Reinitializes capture once the captured plane stays empty.
 
       std::optional<uint32_t> connector_id;
       std::optional<uint64_t> hdr_metadata_blob_id;
@@ -2305,6 +2359,93 @@ namespace platf {
       return false;
     }
 
+    class hermes_vulkan_encode_device_t final: public avcodec_encode_device_t {
+    public:
+      hermes_vulkan_encode_device_t(int width, int height, bool ten_bit): width {width}, height {height} {
+        data = this;
+        vulkan_dma_buf_input = true;
+        if (ten_bit) {
+          host_input_format = AV_PIX_FMT_X2RGB10LE;
+        }
+      }
+
+      ~hermes_vulkan_encode_device_t() override {
+        input.reset();
+        av_frame_free(&frame);
+      }
+
+      int set_frame(AVFrame *next_frame, AVBufferRef *hw_frames_ctx) override {
+        frame = next_frame;
+        if (!hw_frames_ctx || frame->width != width || frame->height != height) {
+          BOOST_LOG(error) << "Vulkan Video requires an unscaled, matching Hermes-KMS mode."sv;
+          return -1;
+        }
+        if (av_hwframe_get_buffer(hw_frames_ctx, frame, 0) < 0) {
+          return -1;
+        }
+        input = std::make_unique<vulkan::rgb_input_t>(*frame);
+        if (const auto result = input->init(); result != VK_SUCCESS) {
+          BOOST_LOG(error) << "Could not initialize Vulkan DMA-BUF conversion: "sv << static_cast<int>(result);
+          return -1;
+        }
+        return 0;
+      }
+
+      void apply_colorspace() override {
+        const auto *vectors = video::new_color_vectors_from_colorspace(colorspace);
+        std::copy_n(vectors->color_vec_y, 4, matrix.begin());
+        std::copy_n(vectors->color_vec_u, 4, matrix.begin() + 4);
+        std::copy_n(vectors->color_vec_v, 4, matrix.begin() + 8);
+      }
+
+      int convert(platf::img_t &img) override {
+        if (!av_frame_is_writable(frame)) {
+          auto *next = av_frame_alloc();
+          if (!next || av_hwframe_get_buffer(frame->hw_frames_ctx, next, 0) < 0 || av_frame_copy_props(next, frame) < 0) {
+            av_frame_free(&next);
+            return -1;
+          }
+          av_frame_unref(frame);
+          av_frame_move_ref(frame, next);
+          av_frame_free(&next);
+        }
+
+        const auto &descriptor = static_cast<const egl::img_descriptor_t &>(img);
+        vulkan::scanout_t source {};
+        if (descriptor.sequence) {
+          const auto &sd = descriptor.sd;
+          if (sd.width != width || sd.height != height) {
+            return -1;
+          }
+          std::copy_n(sd.fds, source.fds.size(), source.fds.begin());
+          std::copy_n(sd.pitches, source.pitches.size(), source.pitches.begin());
+          std::copy_n(sd.offsets, source.offsets.size(), source.offsets.begin());
+          source.modifier = sd.modifier;
+          source.fourcc = sd.fourcc;
+          source.producer_fence = descriptor.producer_fence;
+        }
+        const auto result = input->write(*frame, descriptor.sequence ? &source : nullptr, matrix, colorspace.full_range);
+        if (result == VK_ERROR_INCOMPATIBLE_DRIVER) {
+          BOOST_LOG(error) << "Vulkan Hermes-KMS capture requires the AMD Mesa Vulkan driver and an implicitly synchronized DMA-BUF."sv;
+          return -1;
+        }
+        if (result == VK_TIMEOUT) {
+          BOOST_LOG(error) << "Vulkan Hermes-KMS image conversion did not finish within 2 seconds; the GPU may be hung"sv;
+          return -1;
+        }
+        if (result != VK_SUCCESS) {
+          BOOST_LOG(error) << "Vulkan Hermes-KMS image conversion failed: "sv << static_cast<int>(result);
+          return -1;
+        }
+        return 0;
+      }
+
+    private:
+      int width, height;
+      std::array<float, 12> matrix {};
+      std::unique_ptr<vulkan::rgb_input_t> input;
+    };
+
     // Zero-copy capture of a Hermes-KMS virtual display.
     //
     // Unlike the KMS path, this never reads the scanout through drmModeGetFB +
@@ -2364,6 +2505,7 @@ namespace platf {
           BOOST_LOG(error) << "Hermes-KMS: BT.2020 SDR capture requires a matching SDR colour conversion path.";
           return -1;
         }
+        warn_if_eight_bit_hdr(source_color.pq(), source_fourcc, config.encoder_probe);
 
         width = img_width = w;
         height = img_height = h;
@@ -2371,6 +2513,16 @@ namespace platf {
         img_offset_y = 0;
         resolve_hermes_input_geometry(display_name, w, h, offset_x, offset_y, env_width, env_height);
         layout_generation = VDISPLAY::displayLayoutGeneration();
+
+        if (mem_type == mem_type_e::vulkan) {
+          if (!source_color.known() || !vulkan::rgb_input_t::supports_format(source_fourcc, source_color.pq()) ||
+              (source_color.pq() && !hermes_ten_bit_format(source_fourcc))) {
+            BOOST_LOG(error) << "Vulkan Video needs a supported packed RGB Hermes-KMS scanout with atomic color state."sv;
+            return -1;
+          }
+          BOOST_LOG(info) << "Hermes-KMS Vulkan DMA-BUF capture ready: "sv << w << 'x' << h;
+          return 0;
+        }
 
         // The Hermes render node only exports DMA-BUFs; it is not a render GPU,
         // so VAAPI must run on a real GPU (e.g. amdgpu/renderD128). Honour an
@@ -2408,6 +2560,9 @@ namespace platf {
 #endif
 
       std::unique_ptr<avcodec_encode_device_t> make_avcodec_encode_device(pix_fmt_e pix_fmt) override {
+        if (mem_type == mem_type_e::vulkan) {
+          return std::make_unique<hermes_vulkan_encode_device_t>(width, height, hermes_ten_bit_format(source_fourcc));
+        }
 #ifdef HERMES_BUILD_VAAPI
         if (mem_type == mem_type_e::vaapi) {
           // Encode on the real GPU, importing the Hermes DMA-BUFs (vram=true).
@@ -2434,6 +2589,8 @@ namespace platf {
       }
 
       capture_e snapshot(const pull_free_image_cb_t &pull_free_image_cb, std::shared_ptr<platf::img_t> &img_out, std::chrono::milliseconds timeout, bool cursor_requested) {
+        const bool vulkan_capture = mem_type == mem_type_e::vulkan;
+        cursor_requested = cursor_requested && !vulkan_capture;
         if (!pull_free_image_cb(img_out)) {
           return platf::capture_e::interrupted;
         }
@@ -2497,6 +2654,11 @@ namespace platf {
           return platf::capture_e::reinit;
         }
 
+        if (vulkan_capture && frame.sync_file_fd < 0) {
+          BOOST_LOG(error) << "Vulkan Hermes-KMS capture did not supply a producer fence."sv;
+          frame.close();
+          return platf::capture_e::error;
+        }
         if (frame.sync_file_fd >= 0) {
           const auto fence_status = wait_hermes_frame_fence(frame.sync_file_fd, deadline);
           if (fence_status == hermes_fence_wait_e::timeout) {
@@ -2542,6 +2704,9 @@ namespace platf {
         // timeout callbacks reuse it. Only replace it once the new frame is
         // known to be complete and all metadata has been validated.
         img->reset();
+        if (vulkan_capture) {
+          img->producer_fence = std::exchange(frame.sync_file_fd, -1);
+        }
         img->sd.width = frame.width;
         img->sd.height = frame.height;
         img->sd.fourcc = frame.fourcc;
@@ -2679,6 +2844,7 @@ namespace platf {
           BOOST_LOG(error) << "Hermes-KMS: BT.2020 SDR capture requires a matching SDR colour conversion path.";
           return -1;
         }
+        warn_if_eight_bit_hdr(source_color.pq(), source_fourcc, config.encoder_probe);
 
         constexpr auto bytes_per_pixel = std::size_t {4};
         if (static_cast<std::size_t>(w) >
@@ -3022,6 +3188,19 @@ namespace platf {
 
   }  // namespace kms
 
+  std::unique_ptr<avcodec_encode_device_t> vulkan::make_encode_device(int width, int height, bool ten_bit) {
+    return std::make_unique<kms::hermes_vulkan_encode_device_t>(width, height, ten_bit);
+  }
+
+  std::shared_ptr<img_t> vulkan::make_dummy_image(int width, int height) {
+    auto img = std::make_shared<egl::img_descriptor_t>();
+    img->width = width;
+    img->height = height;
+    img->sequence = 0;
+    std::fill_n(img->sd.fds, 4, -1);
+    return img;
+  }
+
   std::shared_ptr<display_t> kms_display(mem_type_e hwdevice_type, const std::string &display_name, const ::video::config_t &config) {
     const bool hermes_kms_display = VDISPLAY::isHermesKmsDisplay(display_name);
     if (VDISPLAY::isEvdiDisplay(display_name)) {
@@ -3034,8 +3213,8 @@ namespace platf {
     // desktop. Use the dedicated capture path and never fall back to a KMS
     // card, which would stream a physical monitor.
     if (hermes_kms_display) {
-      if (hwdevice_type != mem_type_e::vaapi && hwdevice_type != mem_type_e::cuda) {
-        BOOST_LOG(error) << "Hermes-KMS capture requires VAAPI or NVENC(CUDA); "sv
+      if (hwdevice_type != mem_type_e::vulkan && hwdevice_type != mem_type_e::vaapi && hwdevice_type != mem_type_e::cuda) {
+        BOOST_LOG(error) << "Hermes-KMS capture requires Vulkan Video, VA-API or NVENC; "sv
                          << "the selected encoder is not supported."sv;
         return nullptr;
       }
@@ -3050,10 +3229,10 @@ namespace platf {
       // measured on hardware that does not need it.
       const char *force_cpu_copy = std::getenv("HERMES_KMS_FORCE_CPU_COPY");
       const bool forced_cpu_copy = force_cpu_copy && !std::strcmp(force_cpu_copy, "1");
-      if (forced_cpu_copy && hwdevice_type != mem_type_e::cuda) {
+      if (forced_cpu_copy && hwdevice_type == mem_type_e::vaapi) {
         BOOST_LOG(warning) << "HERMES_KMS_FORCE_CPU_COPY=1: using the CPU-copy capture path instead of zero-copy."sv;
       }
-      if (hwdevice_type == mem_type_e::cuda || forced_cpu_copy) {
+      if (hwdevice_type == mem_type_e::cuda || (hwdevice_type == mem_type_e::vaapi && forced_cpu_copy)) {
         auto disp = std::make_shared<kms::display_hermes_ram_t>(hwdevice_type);
         if (!disp->init(display_name, config)) {
           return disp;

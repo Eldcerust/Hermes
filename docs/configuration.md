@@ -381,6 +381,34 @@ button.
   </tbody>
 </table>
 
+### keep_running
+
+<table>
+  <tbody>
+    <tr>
+        <td>Description</td>
+        <td colSpan={2}>Linux only. Start Hermes again about 10 seconds after it ends: a crash, a kill
+          or an exit (5 seconds of `RestartSec` plus the unit's own 5 second start delay). Hermes writes
+          `~/.config/systemd/user/hermes.service.d/50-hermes-keep-running.conf` (or `sunshine.service.d`
+          where the service has that name) with `Restart=always`, and reloads systemd, so it applies at
+          once; turning it off removes the file. A Hermes that keeps failing to start, 10 times in 5
+          minutes, or whose executable is gone, is left stopped. A deliberate stop (`systemctl --user stop
+          hermes`, or Quit from the tray or the Troubleshooting page) still stops Hermes. The unit written
+          by `hermes --prelogin enable` always restarts Hermes, with or without this; Hermes rewrites that
+          generated unit at startup when it is out of date, so put your own changes in a drop-in
+          (`systemctl --user edit hermes`), not in the generated file.</td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colSpan={2}>`disabled`</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colSpan={2}>`keep_running = enabled`</td>
+    </tr>
+  </tbody>
+</table>
+
 ### hide_tray_controls
 
 <table>
@@ -1791,6 +1819,24 @@ on the desktop's card with the GPU pairing library. It defaults to
 `/usr/lib/hermes-kms/hermes-kms-kwin`, from the same package. If the library or
 the launcher is missing, Hermes starts a Detached SDR desktop instead.
 
+### hermes_kms_plasma_gpu_pairing
+
+**10-bit HDR desktop on Hermes-KMS (Plasma, beta)**. Starts your Plasma desktop's KWin
+through Hermes-KMS's `hermes-kms-kwin --session`, so the Hermes-KMS display gets
+10-bit frames rendered on the GPU instead of KWin's 8-bit CPU copy. HDR10+ and
+true 10-bit HDR on that display need it.
+
+It needs the `hermes-kms-compositor` package, which installs the Plasma hook.
+Hermes writes your choice to `~/.config/hermes-kms/kwin-session` and the hook
+reads it at login, so the change applies after you log out and back in. Without
+a Hermes-KMS card, or with the package missing, Plasma starts KWin unchanged.
+KWin then runs without real-time scheduling. The login screen is not covered.
+
+The default is `disabled`. Use `hermes_kms_plasma_gpu_pairing = enabled` to turn
+it on. If KWin crashes twice in a row with the pairing, the hook starts stock KWin
+until the computer restarts or `$XDG_RUNTIME_DIR/hermes-kms-kwin/crashed` is
+deleted, so the desktop stays usable.
+
 ### isolation_method
 
 <table>
@@ -2957,7 +3003,7 @@ virtual displays in e.g. Hyprland using this method.
         <td colSpan={2}>`encoder = nvenc`</td>
     </tr>
     <tr>
-        <td rowSpan={3}>Choices</td>
+        <td rowSpan={4}>Choices</td>
         <td>nvenc</td>
         <td>For NVIDIA graphics cards</td>
     </tr>
@@ -2966,11 +3012,59 @@ virtual displays in e.g. Hyprland using this method.
         <td>Use Linux VA-API (AMD, Intel)</td>
     </tr>
     <tr>
+        <td>vulkan</td>
+        <td>Opt-in Linux Vulkan Video beta for H.264, HEVC and AV1</td>
+    </tr>
+    <tr>
         <td>software</td>
         <td>Encoding occurs on the CPU</td>
     </tr>
   </tbody>
 </table>
+
+#### Vulkan Video beta
+
+Select **Vulkan (beta)** under **Advanced → Encoder**, or set
+`encoder = vulkan`. Use **Auto** with the client's Vulkan preference to
+allow fallback during encoder capability checks. Forcing Vulkan makes an
+unsupported encoder or live capture configuration fail visibly.
+
+Live Vulkan Video uses the dedicated Hermes-KMS virtual display. Select a
+virtual output mode that matches the stream size. Capture, RGB-to-YUV
+conversion and encoding use DMA-BUF and Vulkan on the GPU. The test path
+requires the AMD Mesa Vulkan driver (RADV) with encode support for the
+requested codec, compatible DRM format modifiers and external memory and
+semaphore support. The scanout needs an implicitly synchronized DMA-BUF so
+AMDGPU can wait on the compositor's writes and register the conversion
+fence with the buffer reservation during GPU submission. Start with SDR.
+Experimental HDR10 requires an active full-range 10-bit PQ scanout and
+HEVC Main10 or AV1 10-bit encode support. Separate cursor planes, scaling, HDR10+ and
+Dolby Vision are outside the Vulkan beta. A client can use its ordinary
+hardware decoder, such as Android MediaCodec. Client frame pacing works
+independently of the host encoder.
+
+Hermes requests ultra-low-latency tuning for rendered streaming content
+and retries with low-latency tuning and then the driver defaults if needed.
+FFmpeg chooses the rate-control mode supported by the GPU at the negotiated
+stream bitrate.
+Qualify the beta on a local network first. The linked Vulkan encoder uses
+keyframes to recover from reference loss. WAN and cellular recovery are
+still unqualified.
+
+The Arch PR and main builds use the Vulkan-enabled SDK. To build locally,
+use `scripts/build-vulkan-ffmpeg-sdk.sh` and set `HERMES_MCPP_FFMPEG_PREFIX` to
+the resulting absolute path containing the SDK's `include` and `lib` directories before running
+the normal package build. The prefix must include matching FFmpeg and
+libcbs headers and archives, plus static x264, x265 and SVT-AV1 libraries.
+Hermes probes the preferred adapter first. Automatic probing considers
+every adapter with a Vulkan Video encode queue. It prioritizes the driver
+with a qualified capture handoff, then discrete and integrated GPUs, and
+uses device-local memory to break ties. If no adapter supports every
+configured codec mode, Hermes uses the first one that can encode and
+advertises the codecs it verified. Launch readiness checks the selected
+adapter with a real captured frame.
+Set the preferred adapter by Vulkan device index, name or DRM render node.
+DRM render nodes require an FFmpeg build with DRM device support.
 
 ## NVIDIA NVENC Encoder
 

@@ -606,10 +606,21 @@ export default defineComponent({
         },
         method: 'POST',
         body: JSON.stringify({ uuid })
-      }).then(() => {
-        this.showApplyMessage = true;
-        this.refreshClients();
-      });
+      })
+        .then((r) => r.json())
+        .then((r) => {
+          if (r.status === true) {
+            this.showApplyMessage = true;
+          } else {
+            alert(this.$t('pin.unpair_single_error') + (r.error || ''));
+          }
+        })
+        .catch((e) => {
+          alert(this.$t('pin.unpair_single_error') + e);
+        })
+        .finally(() => {
+          this.refreshClients();
+        });
     },
     formatUptime(seconds: number) {
       const total = Math.max(0, Math.floor(seconds || 0));

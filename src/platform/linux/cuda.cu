@@ -191,15 +191,13 @@ namespace cuda {
     float3 rgb_lb = bgra_to_rgb(tex2D<float4>(srcImage, x, y + scale));
     float3 rgb_rb = bgra_to_rgb(tex2D<float4>(srcImage, x + scale, y + scale));
 
-    float2 uv_lt = calcUV(rgb_lt, color_matrix) * 256.0f;
-    float2 uv_rt = calcUV(rgb_rt, color_matrix) * 256.0f;
-    float2 uv_lb = calcUV(rgb_lb, color_matrix) * 256.0f;
-    float2 uv_rb = calcUV(rgb_rb, color_matrix) * 256.0f;
+    float2 uv_lt = calcUV(rgb_lt, color_matrix);
+    float2 uv_rt = calcUV(rgb_rt, color_matrix);
+    float2 uv_lb = calcUV(rgb_lb, color_matrix);
+    float2 uv_rb = calcUV(rgb_rb, color_matrix);
 
-    float2 uv = (uv_lt + uv_lb + uv_rt + uv_rb) * 0.25f;
-
-    dstUV[0] = uv.x;
-    dstUV[1] = uv.y;
+    dstUV[0] = pixel::nv12_chroma_sample(uv_lt.x, uv_rt.x, uv_lb.x, uv_rb.x);
+    dstUV[1] = pixel::nv12_chroma_sample(uv_lt.y, uv_rt.y, uv_lb.y, uv_rb.y);
     dstY0[0] = calcY(rgb_lt, color_matrix) * 245.0f;  // 245.0f is a magic number to ensure slight changes in luminosity are more visible
     dstY0[1] = calcY(rgb_rt, color_matrix) * 245.0f;  // 245.0f is a magic number to ensure slight changes in luminosity are more visible
     dstY1[0] = calcY(rgb_lb, color_matrix) * 245.0f;  // 245.0f is a magic number to ensure slight changes in luminosity are more visible
@@ -381,22 +379,16 @@ namespace cuda {
   sws_t::sws_t(int in_width, int in_height, int out_width, int out_height, int pitch, int threadsPerBlock, ptr_t &&color_matrix):
       threadsPerBlock {threadsPerBlock},
       color_matrix {std::move(color_matrix)} {
-    // Ensure aspect ratio is maintained
-    auto scalar = std::fminf(out_width / (float) in_width, out_height / (float) in_height);
-    auto out_width_f = in_width * scalar;
-    auto out_height_f = in_height * scalar;
+    // Keep the aspect ratio, with even offsets so U and V stay in place.
+    const auto fit = pixel::letterbox(in_width, in_height, out_width, out_height);
 
-    // result is always positive
-    auto offsetX_f = (out_width - out_width_f) / 2;
-    auto offsetY_f = (out_height - out_height_f) / 2;
+    viewport.width = fit.width;
+    viewport.height = fit.height;
 
-    viewport.width = out_width_f;
-    viewport.height = out_height_f;
+    viewport.offsetX = fit.offset_x;
+    viewport.offsetY = fit.offset_y;
 
-    viewport.offsetX = offsetX_f;
-    viewport.offsetY = offsetY_f;
-
-    scale = 1.0f / scalar;
+    scale = fit.scale;
   }
 
   std::optional<sws_t> sws_t::make(int in_width, int in_height, int out_width, int out_height, int pitch) {

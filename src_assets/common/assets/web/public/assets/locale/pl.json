@@ -436,7 +436,6 @@
     "unpair_all_success": "Wszystkie urządzenia rozłączone.",
     "unpair_desc": "Usuń sparowane urządzenia. Indywidualnie niesparowane urządzenia z aktywną sesją pozostaną połączone, ale nie będą mogły rozpocząć ani wznowić sesji.",
     "unpair_single_no_devices": "Nie ma sparowanych urządzeń.",
-    "unpair_single_success": "Urządzenia mogą być jednak nadal w aktywnej sesji. Użyj przycisku \"Wymuś zamknięcie\" powyżej, aby zakończyć wszystkie otwarte sesje.",
     "unpair_single_unknown": "Nieznany klient",
     "unpair_title": "Odparuj urządzenia"
   },

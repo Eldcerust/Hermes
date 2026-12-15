@@ -439,7 +439,6 @@
     "unpair_all_success": "Tüm cihazlar eşleştirilmemiş.",
     "unpair_desc": "Eşleştirilmiş cihazlarınızı kaldırın. Etkin bir oturumu olan eşleştirilmemiş cihazlar bağlı kalmaya devam eder ancak bir oturumu başlatamaz veya devam ettiremez.",
     "unpair_single_no_devices": "Eşleştirilmiş cihaz yok.",
-    "unpair_single_success": "Ancak, cihaz(lar) hala aktif bir oturumda olabilir. Açık oturumları sonlandırmak için yukarıdaki 'Kapatmaya Zorla' düğmesini kullanın.",
     "unpair_single_unknown": "Bilinmeyen Müşteri",
     "unpair_title": "Cihazların Eşleşmesini Kaldırma"
   },

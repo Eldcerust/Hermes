@@ -89,17 +89,42 @@ namespace cuda {
     tex_t tex;
   };
 
-  int init() {
-    auto status = cuda_load_functions(&cdf, nullptr);
-    if (status) {
-      BOOST_LOG(error) << "Couldn't load cuda: "sv << status;
+  int init(CudaFunctions **table, const function_table_loader_t &load) {
+    // Load the table only once. Running streams call through it on every
+    // frame, and loading it again frees it and starts from an empty one, so a
+    // new stream (or an NvFBC display listing) would pull it out from under
+    // them. The mutex keeps streams that start together from loading it at
+    // the same time.
+    static std::mutex load_mutex;
+    std::scoped_lock lock {load_mutex};
 
+    if (!*table) {
+      if (auto status = load(table)) {
+        BOOST_LOG(error) << "Couldn't load cuda: "sv << status;
+
+        return -1;
+      }
+    }
+
+    // cuInit() is cheap once it has succeeded; keep calling it so a failed
+    // first attempt can be retried with the same table.
+    if (auto result = (*table)->cuInit(0); result != CUDA_SUCCESS) {
+      const char *name = "unknown";
+      const char *description = "unknown";
+      (*table)->cuGetErrorName(result, &name);
+      (*table)->cuGetErrorString(result, &description);
+
+      BOOST_LOG(error) << "Couldn't initialize cuda: "sv << name << ':' << description;
       return -1;
     }
 
-    CU_CHECK(cdf->cuInit(0), "Couldn't initialize cuda");
-
     return 0;
+  }
+
+  int init() {
+    return init(&cdf, [](CudaFunctions **table) {
+      return cuda_load_functions(table, nullptr);
+    });
   }
 
   // Not in the ffnvcodec headers.
@@ -130,12 +155,8 @@ namespace cuda {
   constexpr unsigned int ffmpegPrimaryContextFlags = CU_CTX_SCHED_BLOCKING_SYNC;
 
   void *alloc_host(std::size_t size) {
-    {
-      static std::mutex init_mutex;
-      std::lock_guard lock {init_mutex};
-      if (!cdf && init()) {
-        return nullptr;
-      }
+    if (init()) {
+      return nullptr;
     }
     const auto *host_memory = host_memory_functions();
     if (!host_memory) {

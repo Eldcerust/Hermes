@@ -30,6 +30,7 @@
 #include "display_device.h"
 #include "file_handler.h"
 #include "globals.h"
+#include "http_listener.h"
 #include "httpcommon.h"
 #include "log_redaction.h"
 #include "logging.h"
@@ -217,8 +218,8 @@ namespace nvhttp {
     }
   };
 
-  using https_server_t = SunshineHTTPSServer;
-  using http_server_t = SimpleWeb::Server<SimpleWeb::HTTP>;
+  using https_server_t = http::listener_t<SunshineHTTPSServer>;
+  using http_server_t = http::listener_t<SimpleWeb::Server<SimpleWeb::HTTP>>;
 
   struct conf_intern_t {
     std::string servercert;
@@ -839,6 +840,7 @@ namespace nvhttp {
     launch_session->surround_params = (get_arg(args, "surroundParams", ""));
     launch_session->gcmap = util::from_view(get_arg(args, "gcmap", "0"));
     launch_session->enable_hdr = util::from_view(get_arg(args, "hdrMode", "0"));
+    launch_session->prefer_vulkan_video = config::video.encoder.empty() && get_arg(args, "preferVulkanVideo", "0") == "1";
     launch_session->virtual_display = util::from_view(get_arg(args, "virtualDisplay", "0")) || named_cert_p->always_use_virtual_display;
     launch_session->scale_factor = util::from_view(get_arg(args, "scaleFactor", "100"));
     if (args.find("scaleFactor") != args.end()) {
@@ -1449,6 +1451,41 @@ namespace nvhttp {
     return true;
   }
 
+  static uint32_t server_codec_mode_flags() {
+    uint32_t codec_mode_flags = SCM_H264;
+    if (video::last_encoder_probe_supported_yuv444_for_codec[0]) {
+      codec_mode_flags |= SCM_H264_HIGH8_444;
+    }
+    if (video::active_hevc_mode >= 2) {
+      codec_mode_flags |= SCM_HEVC;
+      if (video::last_encoder_probe_supported_yuv444_for_codec[1]) {
+        codec_mode_flags |= SCM_HEVC_REXT8_444;
+      }
+    }
+    if (video::active_hevc_mode >= 3) {
+      codec_mode_flags |= SCM_HEVC_MAIN10;
+      if (video::last_encoder_probe_supported_yuv444_for_codec[1]) {
+        codec_mode_flags |= SCM_HEVC_REXT10_444;
+      }
+    }
+    if (video::active_av1_mode >= 2) {
+      codec_mode_flags |= SCM_AV1_MAIN8;
+      if (video::last_encoder_probe_supported_yuv444_for_codec[2]) {
+        codec_mode_flags |= SCM_AV1_HIGH8_444;
+      }
+    }
+    if (video::active_av1_mode >= 3) {
+      codec_mode_flags |= SCM_AV1_MAIN10;
+      if (video::last_encoder_probe_supported_yuv444_for_codec[2]) {
+        codec_mode_flags |= SCM_AV1_HIGH10_444;
+      }
+    }
+    if (config::video.pyrowave && video::pyrowave_available()) {
+      codec_mode_flags |= video::PYROWAVE_SERVER_CODEC_MODE;
+    }
+    return codec_mode_flags;
+  }
+
   template<class T>
   void serverinfo(std::shared_ptr<typename SimpleWeb::ServerBase<T>::Response> response, std::shared_ptr<typename SimpleWeb::ServerBase<T>::Request> request) {
     print_req<T>(request);
@@ -1530,38 +1567,7 @@ namespace nvhttp {
       tree.put("root.LocalIP", net::addr_to_normalized_string(local_endpoint.address()));
     }
 
-    uint32_t codec_mode_flags = SCM_H264;
-    if (video::last_encoder_probe_supported_yuv444_for_codec[0]) {
-      codec_mode_flags |= SCM_H264_HIGH8_444;
-    }
-    if (video::active_hevc_mode >= 2) {
-      codec_mode_flags |= SCM_HEVC;
-      if (video::last_encoder_probe_supported_yuv444_for_codec[1]) {
-        codec_mode_flags |= SCM_HEVC_REXT8_444;
-      }
-    }
-    if (video::active_hevc_mode >= 3) {
-      codec_mode_flags |= SCM_HEVC_MAIN10;
-      if (video::last_encoder_probe_supported_yuv444_for_codec[1]) {
-        codec_mode_flags |= SCM_HEVC_REXT10_444;
-      }
-    }
-    if (video::active_av1_mode >= 2) {
-      codec_mode_flags |= SCM_AV1_MAIN8;
-      if (video::last_encoder_probe_supported_yuv444_for_codec[2]) {
-        codec_mode_flags |= SCM_AV1_HIGH8_444;
-      }
-    }
-    if (video::active_av1_mode >= 3) {
-      codec_mode_flags |= SCM_AV1_MAIN10;
-      if (video::last_encoder_probe_supported_yuv444_for_codec[2]) {
-        codec_mode_flags |= SCM_AV1_HIGH10_444;
-      }
-    }
-    if (config::video.pyrowave && video::pyrowave_available()) {
-      codec_mode_flags |= video::PYROWAVE_SERVER_CODEC_MODE;
-    }
-    tree.put("root.ServerCodecModeSupport", codec_mode_flags);
+    tree.put("root.ServerCodecModeSupport", server_codec_mode_flags());
 
     tree.put("root.PairStatus", pair_status);
 
@@ -1742,7 +1748,36 @@ namespace nvhttp {
 
   }
 
+  // The encoder is shared until RTSP has created the capture session. Keep
+  // launch and resume from switching it out from under another handshake.
+  static std::mutex encoder_launch_mutex;
+
+  static video::capture_readiness_status_e check_preferred_capture(
+    const video::config_t &stream, const std::string &client, bool prefer_vulkan, std::string &failure
+  ) {
+    if (video::ensure_encoder_for_launch(prefer_vulkan)) {
+      failure = "No working video encoder was found";
+      return video::capture_readiness_status_e::failed;
+    }
+
+    auto readiness = video::check_capture_path(stream, failure, client);
+    if (readiness == video::capture_readiness_status_e::ready || !prefer_vulkan) {
+      return readiness;
+    }
+    if (video::get_encoder_status().encoder == "vulkan") {
+      BOOST_LOG(info) << "Vulkan Video capture could not start; trying the regular Auto encoders: "sv << failure;
+      if (video::probe_encoders() == 0) {
+        readiness = video::check_capture_path(stream, failure, client);
+      }
+    }
+    if (readiness == video::capture_readiness_status_e::failed && stream.dynamicRange) {
+      return video::capture_readiness_status_e::retry_sdr;
+    }
+    return readiness;
+  }
+
   void launch(bool &host_audio, resp_https_t response, req_https_t request) {
+    std::lock_guard encoder_launch_lock {encoder_launch_mutex};
     print_req<SunshineHTTPS>(request);
 
     pt::ptree tree;
@@ -1881,27 +1916,32 @@ namespace nvhttp {
 
     }
 
+    if (rtsp_stream::launch_session_pending()) {
+      tree.put("root.<xmlattr>.status_code", 503);
+      tree.put("root.<xmlattr>.status_message", "Another client is still completing its RTSP handshake. Please retry.");
+      tree.put("root.gamesession", 0);
+      return;
+    }
     host_audio = util::from_view(get_arg(args, "localAudioPlayMode"));
     auto launch_session = make_launch_session(host_audio, is_input_only, args, named_cert_p);
     launch_session->paired_client = request_client(request->userp);
     launch_session->dolby_vision_game = requested_app && requested_app->dolby_vision_game;
     launch_session->game_hdr_mapping = requested_app && requested_app->game_hdr_mapping;
-    if (!is_input_only) {
-      if (const auto hestia_prepare = take_hestia_session_prepare(named_cert_p->uuid)) {
-        launch_session->width = hestia_prepare->width;
-        launch_session->height = hestia_prepare->height;
-        launch_session->fps = hestia_prepare->fps * 1000;
-        launch_session->enable_hdr = hestia_prepare->hdr;
-        launch_session->virtual_display = hestia_prepare->virtual_display;
-        launch_session->client_virtual_display = hestia_prepare->virtual_display;
-        launch_session->scale_factor = hestia_prepare->scale_factor;
-        launch_session->client_scale_factor = static_cast<int>(hestia_prepare->scale_factor);
-        launch_session->launch_mode = hestia_prepare->launch_mode;
-        BOOST_LOG(info) << "[HestiaAPI] applying prepared session for client " << named_cert_p->uuid
-                        << ": " << launch_session->width << 'x' << launch_session->height
-                        << '@' << hestia_prepare->fps << "Hz virtual_display=" << launch_session->virtual_display
-                        << " launch_mode=" << launch_session->launch_mode;
-      }
+    const auto hestia_prepare = !is_input_only ? take_hestia_session_prepare(named_cert_p->uuid) : std::nullopt;
+    if (hestia_prepare) {
+      launch_session->width = hestia_prepare->width;
+      launch_session->height = hestia_prepare->height;
+      launch_session->fps = hestia_prepare->fps * 1000;
+      launch_session->enable_hdr = hestia_prepare->hdr;
+      launch_session->virtual_display = hestia_prepare->virtual_display;
+      launch_session->client_virtual_display = hestia_prepare->virtual_display;
+      launch_session->scale_factor = hestia_prepare->scale_factor;
+      launch_session->client_scale_factor = static_cast<int>(hestia_prepare->scale_factor);
+      launch_session->launch_mode = hestia_prepare->launch_mode;
+      BOOST_LOG(info) << "[HestiaAPI] applying prepared session for client " << named_cert_p->uuid
+                      << ": " << launch_session->width << 'x' << launch_session->height
+                      << '@' << hestia_prepare->fps << "Hz virtual_display=" << launch_session->virtual_display
+                      << " launch_mode=" << launch_session->launch_mode;
     }
 
     auto session_route = proc::session_route_e::shared;
@@ -1988,7 +2028,7 @@ namespace nvhttp {
 
       // Still probe encoders once, if input only session is launched first
       // But we're ignoring if it's successful or not
-      if (no_active_sessions && !proc::proc.virtual_display) {
+      if (rtsp_stream::session_count() == 0 && !proc::proc.virtual_display) {
         video::probe_encoders();
         if (current_appid == 0) {
           proc::proc.launch_input_only();
@@ -2052,7 +2092,7 @@ namespace nvhttp {
 
         if (no_active_sessions && !proc::proc.virtual_display) {
           display_device::configure_display(config::video, *launch_session);
-          if (video::probe_encoders()) {
+          if (rtsp_stream::session_count() == 0 && video::probe_encoders(launch_session->prefer_vulkan_video)) {
             tree.put("root.resume", 0);
             tree.put("root.<xmlattr>.status_code", 503);
             tree.put("root.<xmlattr>.status_message", "Failed to initialize video capture/encoding. Is a display connected and turned on?");
@@ -2128,8 +2168,13 @@ namespace nvhttp {
       // cannot be validated by trying to capture it as an SDR-only stream.
       stream.dynamicRange = launch_session->enable_hdr ? 1 : 0;
       stream.framerate = launch_session->fps / 1000;
+      if (hestia_prepare) {
+        stream.width = hestia_prepare->width;
+        stream.height = hestia_prepare->height;
+      }
       std::string failure;
-      if (video::check_capture_path(stream, failure, named_cert_p->uuid)) {
+      const auto readiness = check_preferred_capture(stream, named_cert_p->uuid, launch_session->prefer_vulkan_video, failure);
+      if (readiness != video::capture_readiness_status_e::ready) {
         if (config::video.ignore_encoder_probe_failure) {
           // The same escape hatch the encoder probe honours.
           BOOST_LOG(warning) << "Capture readiness: " << failure << "; continuing due to user configuration."sv;
@@ -2156,6 +2201,9 @@ namespace nvhttp {
           }
           tree.put("root.<xmlattr>.status_code", 503);
           tree.put("root.<xmlattr>.status_message", failure + ".");
+          if (readiness == video::capture_readiness_status_e::retry_sdr) {
+            tree.put("root.<xmlattr>.hdr_fallback", "sdr");
+          }
           tree.put("root.gamesession", 0);
           return;
         }
@@ -2174,6 +2222,7 @@ namespace nvhttp {
     }
 
     tree.put("root.<xmlattr>.status_code", 200);
+    tree.put("root.ServerCodecModeSupport", server_codec_mode_flags());
     tree.put(
       "root.sessionUrl0",
       std::format(
@@ -2187,6 +2236,7 @@ namespace nvhttp {
   }
 
   void resume(bool &host_audio, resp_https_t response, req_https_t request) {
+    std::lock_guard encoder_launch_lock {encoder_launch_mutex};
     print_req<SunshineHTTPS>(request);
 
     pt::ptree tree;
@@ -2207,6 +2257,13 @@ namespace nvhttp {
       tree.put("root.<xmlattr>.status_code", 403);
       tree.put("root.<xmlattr>.status_message", "Permission denied");
 
+      return;
+    }
+
+    if (rtsp_stream::launch_session_pending()) {
+      tree.put("root.resume", 0);
+      tree.put("root.<xmlattr>.status_code", 503);
+      tree.put("root.<xmlattr>.status_message", "Another client is still completing its RTSP handshake. Please retry.");
       return;
     }
 
@@ -2286,7 +2343,7 @@ namespace nvhttp {
       // encoder matches the active GPU (which could have changed
       // due to hotplugging, driver crash, primary monitor change,
       // or any number of other factors).
-      if (video::probe_encoders()) {
+      if (rtsp_stream::session_count() == 0 && video::probe_encoders(launch_session->prefer_vulkan_video)) {
         tree.put("root.resume", 0);
         tree.put("root.<xmlattr>.status_code", 503);
         tree.put("root.<xmlattr>.status_message", "Failed to initialize video capture/encoding. Is a display connected and turned on?");
@@ -2334,7 +2391,7 @@ namespace nvhttp {
         return;
       }
 
-      if (video::probe_encoders()) {
+      if (rtsp_stream::session_count() == 0 && video::probe_encoders(launch_session->prefer_vulkan_video)) {
         tree.put("root.resume", 0);
         tree.put("root.<xmlattr>.status_code", 503);
         tree.put("root.<xmlattr>.status_message", "Failed to initialize video capture/encoding. Is a display connected and turned on?");
@@ -2366,6 +2423,46 @@ namespace nvhttp {
       }
     }
 
+    // A former Vulkan preference can still be cached when an isolated app
+    // resumes without going through the shared display configuration above.
+    if (!launch_session->prefer_vulkan_video && !launch_session->input_only &&
+        config::video.encoder.empty() && video::get_encoder_status().encoder == "vulkan" &&
+        rtsp_stream::session_count() == 0 && video::probe_encoders() && !config::video.ignore_encoder_probe_failure) {
+      if (launch_session->session_virtual_display_cleanup_pending) {
+        VDISPLAY::removeVirtualDisplay(launch_session->display_guid);
+      }
+      tree.put("root.resume", 0);
+      tree.put("root.<xmlattr>.status_code", 503);
+      tree.put("root.<xmlattr>.status_message", "No working video encoder was found.");
+      return;
+    }
+
+    if ((launch_session->prefer_vulkan_video || config::video.encoder == "vulkan") &&
+        !launch_session->input_only && rtsp_stream::session_count() == 0) {
+      video::config_t stream {};
+      stream.width = launch_session->width;
+      stream.height = launch_session->height;
+      stream.display_name = launch_session->display_name;
+      stream.kwin_wayland_socket = launch_session->kwin_wayland_socket;
+      stream.kwin_pipewire_socket = launch_session->kwin_pipewire_socket;
+      stream.dynamicRange = launch_session->enable_hdr ? 1 : 0;
+      stream.framerate = launch_session->fps / 1000;
+      std::string failure;
+      const auto readiness = check_preferred_capture(stream, named_cert_p->uuid, launch_session->prefer_vulkan_video, failure);
+      if (readiness != video::capture_readiness_status_e::ready && !config::video.ignore_encoder_probe_failure) {
+        if (launch_session->session_virtual_display_cleanup_pending) {
+          VDISPLAY::removeVirtualDisplay(launch_session->display_guid);
+        }
+        tree.put("root.resume", 0);
+        tree.put("root.<xmlattr>.status_code", 503);
+        tree.put("root.<xmlattr>.status_message", failure + ".");
+        if (readiness == video::capture_readiness_status_e::retry_sdr) {
+          tree.put("root.<xmlattr>.hdr_fallback", "sdr");
+        }
+        return;
+      }
+    }
+
     if (!rtsp_stream::launch_session_raise(launch_session)) {
       tree.put("root.resume", 0);
       tree.put("root.<xmlattr>.status_code", 503);
@@ -2374,6 +2471,7 @@ namespace nvhttp {
     }
 
     tree.put("root.<xmlattr>.status_code", 200);
+    tree.put("root.ServerCodecModeSupport", server_codec_mode_flags());
     tree.put(
       "root.sessionUrl0",
       std::format(
@@ -2738,7 +2836,6 @@ namespace nvhttp {
     https_server.resource["^/actions/clipboard$"]["POST"] = require_paired_client_origin(setClipboard);
 
     https_server.config.reuse_address = true;
-    https_server.config.address = net::af_to_any_address_string(address_family);
     https_server.config.port = port_https;
 
     http_server.default_resource["GET"] = not_found<SimpleWeb::HTTP>;
@@ -2747,12 +2844,11 @@ namespace nvhttp {
     http_server.resource["^/unpair$"]["GET"] = cancel_pairing_request;
 
     http_server.config.reuse_address = true;
-    http_server.config.address = net::af_to_any_address_string(address_family);
     http_server.config.port = port_http;
 
     auto accept_and_run = [&](auto *http_server) {
       try {
-        http_server->start();
+        http_server->start(address_family);
       } catch (boost::system::system_error &err) {
         // It's possible the exception gets thrown after calling http_server->stop() from a different thread
         if (shutdown_event->peek()) {

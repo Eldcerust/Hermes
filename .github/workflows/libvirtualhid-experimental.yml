@@ -199,6 +199,7 @@ jobs:
               libxi libxtst libxss libxcursor libxkbcommon wayland-protocols \
               libva libvdpau libcap curl libevdev libinput sdl2 sdl3 systemd \
               miniupnpc libpulse qt6-base qt6-svg \
+              glslang vulkan-headers vulkan-icd-loader \
               icu numactl acl util-linux pipewire pipewire-pulse wireplumber; then
               break
             fi
@@ -374,7 +375,7 @@ jobs:
                 wayland libx11 libxrandr libxfixes libxcb libxi libxtst libxss \
                 libxcursor libxkbcommon libva libvdpau libcap \
                 curl libevdev libinput sdl2 systemd miniupnpc libpulse qt6-base \
-                qt6-svg icu numactl acl util-linux kmod libpipewire
+                qt6-svg icu numactl acl util-linux kmod libpipewire vulkan-icd-loader
               chmod +x target/libvirtualhid-input-tests/test_hermes target/libvirtualhid-input-tests/hermes-hid-consumer \
                 target/libvirtualhid-input-tests/test_libvirtualhid
               for binary in target/libvirtualhid-input-tests/test_hermes target/libvirtualhid-input-tests/hermes-hid-consumer \

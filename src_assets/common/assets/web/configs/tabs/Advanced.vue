@@ -156,11 +156,13 @@ const config = ref(props.config)
           <template #linux>
             <option value="nvenc">NVIDIA NVENC</option>
             <option value="vaapi">VA-API</option>
+            <option value="vulkan">{{ $t('config.encoder_vulkan') }}</option>
           </template>
         </PlatformLayout>
         <option value="software">{{ $t('config.encoder_software') }}</option>
       </select>
       <div class="form-text">{{ $t('config.encoder_desc') }}</div>
+      <div v-if="config.encoder === 'vulkan'" class="form-text">{{ $t('config.encoder_vulkan_desc') }}</div>
     </div>
 
   </div>

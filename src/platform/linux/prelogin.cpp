@@ -417,7 +417,10 @@ namespace platf::prelogin {
     // What a section owes the unit once all of its own lines are through.
     const auto close_section = [&]() {
       if (section == "[Service]" && !restart_seen) {
-        out << "Restart=on-failure\nRestartSec=5s\n";
+        // A Hermes that streams the login screen must come back whenever it
+        // ends, not only after a crash: nothing else starts it before login.
+        // `systemctl --user stop` still stops it for good.
+        out << "Restart=always\nRestartSec=5s\n";
       }
       if (section == "[Install]") {
         out << "WantedBy=default.target\n";
@@ -460,6 +463,8 @@ namespace platf::prelogin {
       }
       if (section == "[Service]" && key == "Restart") {
         restart_seen = true;
+        out << "Restart=always\n";
+        continue;
       }
       out << line << '\n';
     }
@@ -497,6 +502,86 @@ namespace platf::prelogin {
       }
     }
     return settings;
+  }
+
+  bool script_stops_hermes(std::string_view script) {
+    // Only a stop keeps Hermes down: the unit `hermes --prelogin enable`
+    // writes restarts Hermes after a kill or a crash, and a restart brings it
+    // back by itself. `disable --now` and `mask --now` stop it too.
+    const auto is_hermes_unit = [](std::string_view word) {
+      return word == "hermes" || word == "hermes.service" || word == "sunshine" || word == "sunshine.service";
+    };
+    std::size_t start = 0;
+    while (start <= script.size()) {
+      auto end = script.find('\n', start);
+      if (end == std::string_view::npos) {
+        end = script.size();
+      }
+      auto line = script.substr(start, end - start);
+      start = end + 1;
+      if (const auto hash = line.find('#'); hash != std::string_view::npos) {
+        line = line.substr(0, hash);
+      }
+      // Each shell command on the line on its own (a; b && c | d).
+      std::vector<std::vector<std::string_view>> commands(1);
+      std::size_t word_start = std::string_view::npos;
+      for (std::size_t i = 0; i <= line.size(); ++i) {
+        const char ch = i < line.size() ? line[i] : ' ';
+        const bool separator = ch == ';' || ch == '&' || ch == '|';
+        if (separator || ch == ' ' || ch == '\t' || ch == '"' || ch == '\'') {
+          if (word_start != std::string_view::npos) {
+            commands.back().push_back(line.substr(word_start, i - word_start));
+            word_start = std::string_view::npos;
+          }
+          if (separator && !commands.back().empty()) {
+            commands.emplace_back();
+          }
+        } else if (word_start == std::string_view::npos) {
+          word_start = i;
+        }
+      }
+      for (const auto &words : commands) {
+        const auto has = [&words](std::string_view word) {
+          return std::find(words.begin(), words.end(), word) != words.end();
+        };
+        const bool systemctl = std::any_of(words.begin(), words.end(), [](std::string_view word) {
+          return word == "systemctl" || word.ends_with("/systemctl");
+        });
+        const bool stops = has("stop") || ((has("disable") || has("mask")) && has("--now"));
+        if (systemctl && stops && std::any_of(words.begin(), words.end(), is_hermes_unit)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  std::vector<std::string> logout_scripts_stopping_hermes(const std::vector<fs::path> &dirs) {
+    std::vector<std::string> found;
+    for (const auto &dir : dirs) {
+      std::error_code ec;
+      for (const auto &entry : fs::directory_iterator {dir, ec}) {
+        std::error_code type_ec;
+        if (!entry.is_regular_file(type_ec)) {
+          continue;
+        }
+        // What Plasma itself skips.
+        const auto name = entry.path().filename().string();
+        if (name.empty() || name.ends_with('~') || name.ends_with(".bak") ||
+            (name.front() == '%' && name.back() == '%') || (name.front() == '#' && name.back() == '#')) {
+          continue;
+        }
+        // Plasma runs each file as a program, so one that isn't executable never runs.
+        if (::access(entry.path().c_str(), X_OK) != 0) {
+          continue;
+        }
+        if (const auto text = read_file(entry.path()); text && script_stops_hermes(*text)) {
+          found.push_back(entry.path().string());
+        }
+      }
+    }
+    std::sort(found.begin(), found.end());
+    return found;
   }
 
   report_t assess(const facts_t &facts) {
@@ -568,6 +653,15 @@ namespace platf::prelogin {
       ready &= add("virtual_display", state_e::missing, "Virtual display", "This account needs persistent read access to the Hermes-KMS host render node.", "As the Hermes account, run `bash scripts/install.sh --prelogin-access` from a Hermes checkout, then reboot. " + std::string {docs_pointer});
     }
 
+    // Only matters when this Hermes is meant to outlive the session.
+    if (report.enabled && !facts.logout_scripts.empty()) {
+      std::string files;
+      for (const auto &path : facts.logout_scripts) {
+        files += (files.empty() ? "" : ", ") + path;
+      }
+      ready &= add("logout_script", state_e::missing, "Logging out", files + (facts.logout_scripts.size() == 1 ? " stops" : " stop") + " Hermes when you log out of Plasma, so nothing streams the login screen afterwards and Hermes stays down until it is started by hand.", "Delete it, or rename it to end in .bak so Plasma skips it.");
+    }
+
     report.ready = ready;
     return report;
   }
@@ -613,11 +707,66 @@ namespace platf::prelogin {
     facts.input_without_session = opens_without_seat_grant("/dev/uinput");
     facts.virtual_display_backend = config::video.virtual_display_backend;
     facts.hermes_kms_host_without_session = hermes_kms_host_access("/sys/class/drm", "/dev/dri");
+
+    // Where Plasma looks for logout scripts: the user's config, then XDG_CONFIG_DIRS.
+    std::vector<fs::path> shutdown_dirs {fs::path {env_or("XDG_CONFIG_HOME", home() + "/.config")} / "plasma-workspace" / "shutdown"};
+    std::string config_dirs = env_or("XDG_CONFIG_DIRS", "/etc/xdg");
+    for (std::size_t start = 0; start <= config_dirs.size();) {
+      auto end = config_dirs.find(':', start);
+      if (end == std::string::npos) {
+        end = config_dirs.size();
+      }
+      if (end > start && config_dirs[start] == '/') {
+        shutdown_dirs.push_back(fs::path {config_dirs.substr(start, end - start)} / "plasma-workspace" / "shutdown");
+      }
+      start = end + 1;
+    }
+    facts.logout_scripts = logout_scripts_stopping_hermes(shutdown_dirs);
     return facts;
   }
 
   report_t report() {
     return assess(collect_facts());
+  }
+
+  void refresh_generated_unit() {
+    const auto packaged = find_packaged_unit();
+    if (!packaged) {
+      return;
+    }
+    const auto target = user_unit_dir() / packaged->name;
+    const auto existing = read_file(target);
+    const auto source = read_file(packaged->path);
+    if (!existing || !source || !is_generated_unit(*existing)) {
+      return;
+    }
+    const auto wanted = from_boot_unit(*source, packaged->path.string());
+    if (*existing == wanted) {
+      return;
+    }
+    const auto temporary = target.string() + ".new";
+    {
+      std::ofstream out {temporary, std::ios::binary | std::ios::trunc};
+      out << wanted;
+      if (!out) {
+        BOOST_LOG(warning) << "[Prelogin] Could not update "sv << target.string() << '.';
+        return;
+      }
+    }
+    std::error_code ec;
+    fs::rename(temporary, target, ec);
+    if (ec) {
+      BOOST_LOG(warning) << "[Prelogin] Could not update "sv << target.string() << ": "sv << ec.message();
+      return;
+    }
+    bool timed_out = false;
+    if (!VDISPLAY::boundedCommandOutput("systemctl --user daemon-reload >/dev/null 2>&1", 30s, &timed_out)) {
+      BOOST_LOG(warning) << "[Prelogin] Updated "sv << target.string()
+                         << ", but `systemctl --user daemon-reload` failed; run it to use the update."sv;
+      return;
+    }
+    BOOST_LOG(info) << "[Prelogin] Updated "sv << target.string() << " from "sv << packaged->path.string()
+                    << " so that Hermes restarts whenever it ends before login."sv;
   }
 
   void log_report() {

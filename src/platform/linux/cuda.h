@@ -8,6 +8,7 @@
   // standard includes
   #include <cstddef>
   #include <cstdint>
+  #include <functional>
   #include <memory>
   #include <optional>
   #include <string>
@@ -16,6 +17,8 @@
   // local includes
   #include "cuda_pixel.h"
   #include "src/video_colorspace.h"
+
+struct CudaFunctions;
 
 namespace platf {
   struct avcodec_encode_device_t;
@@ -48,7 +51,26 @@ namespace cuda {
    */
   std::unique_ptr<platf::avcodec_encode_device_t> make_avcodec_gl_encode_device(int width, int height, int offset_x, int offset_y);
 
+  /**
+   * @brief Load the CUDA driver library the first time, and initialize CUDA.
+   * @return 0 on success, -1 on failure.
+   */
   int init();
+
+  /**
+   * @brief Fill a CUDA function table the way `cuda_load_functions` does.
+   */
+  using function_table_loader_t = std::function<int(CudaFunctions **table)>;
+
+  /**
+   * @brief Load a CUDA function table unless it is already loaded, and initialize CUDA through it.
+   *
+   * `init()` passes the table every encode device shares and the real loader.
+   * @param table Table to load.
+   * @param load Function that fills the table, returning 0 on success.
+   * @return 0 on success, -1 on failure.
+   */
+  int init(CudaFunctions **table, const function_table_loader_t &load);
 
   /**
    * @brief Allocate page-locked host memory for frames the encoder uploads.

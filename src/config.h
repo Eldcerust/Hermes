@@ -69,6 +69,7 @@ namespace config {
     bool hermes_kms_detached_drm;
     std::string hermes_kms_detached_drm_preload;
     std::string hermes_kms_detached_drm_launcher;
+    bool hermes_kms_plasma_gpu_pairing;  // Plasma's own KWin through hermes-kms-kwin --session
     std::string isolation_method;
 
     struct dd_t {
@@ -286,6 +287,9 @@ namespace config {
     bool announcements;
     bool legacy_ordering;
     bool system_tray;
+    /// Restart Hermes whenever it ends, unless it was stopped on purpose
+    /// (`systemctl --user stop`, or Quit from the tray or the web UI).
+    bool keep_running;
     std::vector<prep_cmd_t> prep_cmds;
     std::vector<prep_cmd_t> state_cmds;
     std::vector<server_cmd_t> server_cmds;
@@ -322,5 +326,19 @@ namespace config {
    * "[]". One list, so the two cannot drift apart again.
    */
   const std::set<std::string> &server_computed_keys();
+  /**
+   * @brief Write the user's choice for starting Plasma's KWin through the
+   * Hermes-KMS GPU pairing to the file hermes-kms-kwin --session reads
+   * (~/.config/hermes-kms/kwin-session). Linux only; does nothing when the
+   * Hermes-KMS launcher is not installed and the file does not exist yet.
+   */
+  void sync_plasma_gpu_pairing(bool enabled);
+  /**
+   * The value in the switch file hermes-kms-kwin --session reads at the next
+   * Plasma login: true only for "enabled". Empty when there is no such file.
+   */
+  std::optional<bool> plasma_gpu_pairing_switch();
+  /** Write or remove the hermes.service override that restarts Hermes whenever it ends. */
+  void sync_keep_running(bool enabled);
 }  // namespace config
 

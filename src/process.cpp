@@ -1285,6 +1285,36 @@ namespace proc {
               run_program({systemctl, "--user", "--quiet", "is-active", unit}, 5s) == 4);
     }
 
+    /**
+     * Stop Plasma's desktop services left running after their session ended.
+     *
+     * Plasma runs KWin as the user service plasma-kwin_wayland.service. When a
+     * session ends without a normal logout (`loginctl terminate-session`, for
+     * one), that service and the rest of plasma-workspace.target can keep
+     * running with no session. That KWin still holds the GPU and Hermes-KMS
+     * cards and answers on the user's Wayland socket, so a display created for
+     * the login screen is configured through it and the login screen never
+     * takes it. Call this only when logind has no graphical session for this
+     * user and a greeter is in front on seat0: the KWin is then nobody's
+     * desktop. Detached desktops run in units of their own and are not touched.
+     */
+    void stop_leftover_plasma_desktop() {
+      const auto systemctl = find_program("systemctl");
+      if (systemctl.empty() ||
+          run_program({systemctl, "--user", "--quiet", "is-active", "plasma-kwin_wayland.service"}, 5s) != 0) {
+        return;
+      }
+      BOOST_LOG(warning) << "[Session] Plasma's KWin is still running from a desktop session that has ended and "
+                            "holds the displays the login screen needs; stopping plasma-workspace.target and "
+                            "plasma-kwin_wayland.service.";
+      if (run_program({systemctl, "--user", "--quiet", "stop", "plasma-workspace.target", "plasma-kwin_wayland.service"}, 30s) == 0) {
+        BOOST_LOG(info) << "[Session] Stopped the leftover Plasma desktop; the login screen can take the display.";
+      } else {
+        BOOST_LOG(warning) << "[Session] Could not stop the leftover Plasma desktop. Run `systemctl --user stop "
+                              "plasma-workspace.target plasma-kwin_wayland.service`, then start the stream again.";
+      }
+    }
+
     bool stop_detached_unit(isolated_runtime_t &runtime) {
       // Mode changes finish before this generation's compositor is stopped.
       std::lock_guard<std::mutex> lock(runtime.process_mutex);
@@ -2322,7 +2352,7 @@ exec "$@"
       // encode with.
       {
         std::lock_guard<std::mutex> probe_lock(encoder_probe_mutex);
-        if (rtsp_stream::session_count() == 0 && video::probe_encoders_without_display()) {
+        if (rtsp_stream::session_count() == 0 && video::probe_encoders_without_display(launch_session->prefer_vulkan_video)) {
           launch_session->launch_error_message = "No working video encoder was found for the KWin virtual desktop.";
           BOOST_LOG(error) << "[IsolatedSession] " << launch_session->launch_error_message;
           return 503;
@@ -3315,7 +3345,7 @@ exec "$@"
       auto restore_output = util::fail_guard([&]() {
         config::video.output_name = previous_output;
       });
-      if (rtsp_stream::session_count() == 0 && video::probe_encoders() &&
+      if (rtsp_stream::session_count() == 0 && video::probe_encoders(launch_session->prefer_vulkan_video) &&
           !config::video.ignore_encoder_probe_failure) {
         return 503;
       }
@@ -3934,6 +3964,14 @@ exec "$@"
                              "Select Auto or Exclusive in this application's Virtual Display Layout to disable them.";
         }
 
+        // A desktop session that ended without a normal logout can leave
+        // Plasma's KWin running with the displays (see
+        // stop_leftover_plasma_desktop). Clear it before the display is made, so
+        // the login screen is the compositor that takes it.
+        if (VDISPLAY::graphicalSessionPresent() == false && VDISPLAY::greeterHoldsSeat() == true) {
+          stop_leftover_plasma_desktop();
+        }
+
         std::string vdisplayName = VDISPLAY::createVirtualDisplay(
           device_uuid_str.c_str(),
           device_name.c_str(),
@@ -4052,7 +4090,7 @@ exec "$@"
     // encoder matches the active GPU (which could have changed
     // due to hotplugging, driver crash, primary monitor change,
     // or any number of other factors).
-    if (rtsp_stream::session_count() == 0 && video::probe_encoders()) {
+    if (rtsp_stream::session_count() == 0 && video::probe_encoders(launch_session->prefer_vulkan_video)) {
       if (config::video.ignore_encoder_probe_failure) {
         BOOST_LOG(warning) << "Encoder probe failed, but continuing due to user configuration.";
       } else {
