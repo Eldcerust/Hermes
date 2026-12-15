@@ -1918,6 +1918,9 @@ namespace video {
     hdr_info->enabled = true;
     const auto target = config.game_hdr_peak_nits;
     const auto source = std::max(hdr_info->metadata.maxDisplayLuminance, hdr_info->metadata.maxContentLightLevel);
+    // Match the HDR metadata sent in the bitstream. Tone mapping still uses
+    // the display's reported values to decide whether a source peak is known.
+    apply_mastering_peak_fallback(hdr_info->metadata);
     if (!target) {
       return hdr_info;
     }
@@ -2301,11 +2304,7 @@ namespace video {
     SS_HDR_METADATA hdr_metadata {};
     if (colorspace_is_hdr(colorspace)) {
       if (disp->get_hdr_metadata(hdr_metadata)) {
-        if (hdr_metadata.maxDisplayLuminance == 0 && hdr_metadata.displayPrimaries[0].x != 0) {
-          // KWin takes the mastering peak from the EDID's desired peak
-          // luminance and sends 0 when the EDID has none. AV1 and HDR10+ need
-          // a peak, so assume the common 1000-nit HDR10 mastering display.
-          hdr_metadata.maxDisplayLuminance = 1000;
+        if (apply_mastering_peak_fallback(hdr_metadata)) {
           BOOST_LOG(info) << "The display reports no mastering peak luminance; assuming 1000 nits.";
         }
         if (hdr_metadata.maxDisplayLuminance > 0 && hdr_metadata.maxDisplayLuminance <= 10000) {
