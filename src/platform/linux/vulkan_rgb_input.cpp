@@ -86,6 +86,9 @@ namespace platf::vulkan {
       // frame's timeline semaphore without a timeout when its pool is freed, so the
       // frame must not return to the pool while the conversion may still run.
       AVFrame *target {};
+      // The capture source's buffer lease. The producer may reuse the buffer once it
+      // is released, so it lives as long as the submission that reads it.
+      std::shared_ptr<void> source_lease;
 
       ~imported_image_t() {
         vkDestroySemaphore(vk.act_dev, completion, vk.alloc);
@@ -618,6 +621,7 @@ namespace platf::vulkan {
         return VK_ERROR_OUT_OF_HOST_MEMORY;
       }
       if (source) {
+        input.source_lease = source->keep_alive;
         result = import(*source, input);
         if (result != VK_SUCCESS) return result;
       }

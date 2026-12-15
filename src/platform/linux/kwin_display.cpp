@@ -164,6 +164,7 @@ namespace platf {
             if (!imported->lease) {
               return capture_e::error;
             }
+            imported->source_lease = imported->lease;
             imported->width = width;
             imported->height = height;
             imported->sd.width = width;

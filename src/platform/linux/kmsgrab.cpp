@@ -2425,6 +2425,7 @@ namespace platf {
           source.modifier = sd.modifier;
           source.fourcc = sd.fourcc;
           source.producer_fence = descriptor.producer_fence;
+          source.keep_alive = descriptor.source_lease;
         }
         const auto result = input->write(*frame, descriptor.sequence ? &source : nullptr, matrix, colorspace.full_range);
         if (result == VK_ERROR_INCOMPATIBLE_DRIVER) {

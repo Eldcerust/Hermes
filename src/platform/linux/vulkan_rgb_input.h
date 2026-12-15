@@ -36,6 +36,8 @@ namespace platf::vulkan {
     std::uint64_t modifier;
     std::uint32_t fourcc;
     int producer_fence;
+    // Held until the conversion that reads this scanout has finished on the GPU.
+    std::shared_ptr<void> keep_alive;
   };
 
   /// Copies converted planes into FFmpeg's encoder image using the same Vulkan device.
