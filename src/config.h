@@ -11,6 +11,7 @@
 #include <set>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 // local includes
@@ -312,6 +313,20 @@ namespace config {
 
   int parse(int argc, char *argv[]);
   std::unordered_map<std::string, std::string> parse_config(const std::string_view &file_content);
+
+  /**
+   * @brief Accepted values of fec_percentage. 0 sends video without FEC, as in Sunshine.
+   */
+  inline constexpr std::pair<int, int> fec_percentage_range {0, 255};
+
+  /**
+   * @brief Read a boolean option value, ignoring case.
+   *
+   * "true", "yes", "enable", "enabled", "on" and any value containing '1' are true.
+   * @param boolean The value; it is lowercased in place.
+   * @return Whether the value means true.
+   */
+  bool to_bool(std::string &boolean);
 
   /**
    * @brief Keys the Web UI's config response carries but that are never
