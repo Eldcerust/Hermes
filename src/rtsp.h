@@ -63,6 +63,7 @@ namespace rtsp_stream {
     int surround_info;
     std::string surround_params;
     bool enable_hdr;
+    bool prefer_vulkan_video {false};  ///< Used when the host selects its encoder automatically.
     bool dolby_vision_game {false};  ///< The host app opts into Dolby Vision Game signaling.
     bool game_hdr_mapping {false};
     bool enable_sops;
@@ -115,6 +116,9 @@ namespace rtsp_stream {
    * @return false when another handshake is already pending.
    */
   bool launch_session_raise(std::shared_ptr<launch_session_t> launch_session);
+
+  /** Whether an HTTPS launch is still waiting for its RTSP handoff. */
+  bool launch_session_pending();
 
   /**
    * @brief Clear state for the specified launch session.

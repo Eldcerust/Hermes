@@ -2352,7 +2352,7 @@ exec "$@"
       // encode with.
       {
         std::lock_guard<std::mutex> probe_lock(encoder_probe_mutex);
-        if (rtsp_stream::session_count() == 0 && video::probe_encoders_without_display()) {
+        if (rtsp_stream::session_count() == 0 && video::probe_encoders_without_display(launch_session->prefer_vulkan_video)) {
           launch_session->launch_error_message = "No working video encoder was found for the KWin virtual desktop.";
           BOOST_LOG(error) << "[IsolatedSession] " << launch_session->launch_error_message;
           return 503;
@@ -3345,7 +3345,7 @@ exec "$@"
       auto restore_output = util::fail_guard([&]() {
         config::video.output_name = previous_output;
       });
-      if (rtsp_stream::session_count() == 0 && video::probe_encoders() &&
+      if (rtsp_stream::session_count() == 0 && video::probe_encoders(launch_session->prefer_vulkan_video) &&
           !config::video.ignore_encoder_probe_failure) {
         return 503;
       }
@@ -4090,7 +4090,7 @@ exec "$@"
     // encoder matches the active GPU (which could have changed
     // due to hotplugging, driver crash, primary monitor change,
     // or any number of other factors).
-    if (rtsp_stream::session_count() == 0 && video::probe_encoders()) {
+    if (rtsp_stream::session_count() == 0 && video::probe_encoders(launch_session->prefer_vulkan_video)) {
       if (config::video.ignore_encoder_probe_failure) {
         BOOST_LOG(warning) << "Encoder probe failed, but continuing due to user configuration.";
       } else {

@@ -282,6 +282,10 @@ namespace egl {
     }
 
     void reset() {
+      if (producer_fence >= 0) {
+        close(producer_fence);
+        producer_fence = -1;
+      }
       for (auto x = 0; x < 4; ++x) {
         if (sd.fds[x] >= 0) {
           close(sd.fds[x]);
@@ -291,6 +295,7 @@ namespace egl {
       }
     }
 
+    int producer_fence {-1};
     bool cursor_premultiplied {false};
     surface_descriptor_t sd;
 
