@@ -8,6 +8,7 @@
 #include <atomic>
 #include <bitset>
 #include <deque>
+#include <filesystem>
 #include <cstdio>
 #include <limits>
 #include <list>
@@ -57,6 +58,10 @@ extern "C" {
 
 
 using namespace std::literals;
+
+namespace wl {
+  std::string private_compositor_render_node(const std::string &socket);
+}  // namespace wl
 
 namespace video {
 
@@ -3640,6 +3645,90 @@ namespace video {
     return true;
   }
 
+  /**
+   * @brief Point Vulkan Video at the GPU a private KWin desktop renders on.
+   *
+   * KWin's virtual backend renders on the first DRM device it can open, and
+   * the encoder probe ranks adapters on its own, so on a host with two GPUs
+   * they can disagree and the desktop's DMA-BUFs cannot be imported. When
+   * they do, use the Vulkan adapter on the desktop's GPU if it passes the
+   * encoder probe; otherwise keep the probed adapter and let the capture
+   * check report the mismatch. Only called while no stream is running.
+   */
+#ifdef HERMES_BUILD_WAYLAND
+  static void follow_private_compositor_gpu(const std::string &wayland_socket) {
+    using namespace std::literals;
+    const auto producer = wl::private_compositor_render_node(wayland_socket);
+    if (producer.empty()) {
+      return;
+    }
+    const auto renders_on = [&](const std::string &node) {
+      std::error_code ec;
+      return !node.empty() && std::filesystem::equivalent(producer, node, ec);
+    };
+    if (const auto options = vulkan_capture_options(); options && renders_on(options->render_node)) {
+      return;
+    }
+
+    const auto probed = selected_vulkan_adapter;
+    const auto h264 = vulkan.h264.capabilities;
+    const auto hevc = vulkan.hevc.capabilities;
+    const auto av1 = vulkan.av1.capabilities;
+    const bool intra_refresh = probe_saw_intra_refresh;
+    const int hevc_mode = active_hevc_mode;
+    const int av1_mode = active_av1_mode;
+    const bool old_probe_without_display = std::exchange(probe_without_display, true);
+    const auto restore_display_probe = util::fail_guard([&] { probe_without_display = old_probe_without_display; });
+    for (const auto &adapter : vulkan_adapters()) {
+      if (probed.uuid && adapter.uuid == probed.uuid) {
+        continue;
+      }
+      selected_vulkan_adapter = adapter;
+      const auto options = vulkan_capture_options();
+      if (!options || !renders_on(options->render_node)) {
+        continue;
+      }
+      // Probe this GPU against the configured modes, not the ones the first
+      // probe resolved from another GPU's capabilities.
+      active_hevc_mode = config::video.hevc_mode;
+      active_av1_mode = config::video.av1_mode;
+      if (validate_encoder(vulkan, false)) {
+        // As the encoder probe does: keep the encoder if it lacks a required
+        // mode, then resolve Auto from this GPU.
+        if ((active_hevc_mode == 3 && !vulkan.hevc[encoder_t::DYNAMIC_RANGE]) ||
+            (active_hevc_mode == 2 && !vulkan.hevc[encoder_t::PASSED])) {
+          BOOST_LOG(warning) << "Encoder [vulkan] does not support the configured HEVC mode on ["sv << adapter.name << ']';
+          active_hevc_mode = 0;
+        }
+        if ((active_av1_mode == 3 && !vulkan.av1[encoder_t::DYNAMIC_RANGE]) ||
+            (active_av1_mode == 2 && !vulkan.av1[encoder_t::PASSED])) {
+          BOOST_LOG(warning) << "Encoder [vulkan] does not support the configured AV1 mode on ["sv << adapter.name << ']';
+          active_av1_mode = 0;
+        }
+        if (active_hevc_mode == 0) {
+          active_hevc_mode = vulkan.hevc[encoder_t::PASSED] ? (vulkan.hevc[encoder_t::DYNAMIC_RANGE] ? 3 : 2) : 1;
+        }
+        if (active_av1_mode == 0) {
+          active_av1_mode = vulkan.av1[encoder_t::PASSED] ? (vulkan.av1[encoder_t::DYNAMIC_RANGE] ? 3 : 2) : 1;
+        }
+        BOOST_LOG(info) << "Vulkan Video uses ["sv << adapter.name << "], the GPU the private KWin desktop renders on ("sv
+                        << producer << ")."sv;
+        return;
+      }
+      break;
+    }
+    selected_vulkan_adapter = probed;
+    vulkan.h264.capabilities = h264;
+    vulkan.hevc.capabilities = hevc;
+    vulkan.av1.capabilities = av1;
+    probe_saw_intra_refresh = intra_refresh;
+    active_hevc_mode = hevc_mode;
+    active_av1_mode = av1_mode;
+    BOOST_LOG(warning) << "The private KWin desktop renders on "sv << producer
+                       << ", and no Vulkan Video adapter on that GPU passed the encoder probe."sv;
+  }
+#endif
+
   std::optional<capture_readiness_mode_t> choose_capture_readiness_mode(
     bool client_hdr_requested, bool display_hdr, bool hevc_hdr_supported, bool av1_hdr_supported
   ) {
@@ -3728,6 +3817,11 @@ namespace video {
       return capture_readiness_status_e::failed;
     }
     const auto &encoder = *chosen_encoder;
+#ifdef HERMES_BUILD_WAYLAND
+    if (&encoder == &vulkan && !stream.kwin_wayland_socket.empty()) {
+      follow_private_compositor_gpu(stream.kwin_wayland_socket);
+    }
+#endif
     // The display the stream's capture will open, chosen the same way: the
     // session's own, else the one this launch set up, else the configured
     // output among those present.
