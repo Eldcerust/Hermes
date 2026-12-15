@@ -11,6 +11,10 @@ run `scripts/bump-version.sh <major|minor|patch>` — it moves everything under
 
 ## [Unreleased]
 
+### Fixed
+- Vulkan Video (beta) on a detached desktop encodes on the GPU KWin renders
+  on, so a host with two GPUs no longer needs the adapter set by hand.
+
 ## [0.8.1] - 2026-12-16
 
 ### Security

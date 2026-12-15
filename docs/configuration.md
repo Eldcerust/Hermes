@@ -3045,8 +3045,9 @@ DMA-BUF modifier and a PipeWire acquire/release timeline. KWin and the
 Vulkan encoder must use the same verified render GPU. Hermes waits for
 the acquire fence and signals release after GPU conversion completes.
 This path needs a PipeWire build with explicit sync support and a
-compositor that supplies it. On hybrid NVIDIA hosts, select the NVIDIA
-adapter explicitly when testing this path.
+compositor that supplies it. On a host with two GPUs, Hermes encodes on
+the GPU the private desktop renders on when that GPU passes the Vulkan
+encoder probe.
 
 Start with SDR.
 Experimental HDR10 requires an active full-range 10-bit PQ scanout and
