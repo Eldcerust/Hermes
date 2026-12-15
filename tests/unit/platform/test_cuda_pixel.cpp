@@ -8,6 +8,8 @@
 #include <cstring>
 #include <limits>
 #include <set>
+#include <string>
+#include <utility>
 #include <src/platform/linux/cuda_pixel.h>
 #include <src/video_colorspace.h>
 
@@ -163,4 +165,94 @@ TEST(CudaPixel, ChromaIsTheAverageOfItsBlock) {
   EXPECT_FLOAT_EQ(blended.r, 0.5f);
   EXPECT_FLOAT_EQ(blended.g, 0.25f);
   EXPECT_FLOAT_EQ(blended.b, 0.125f);
+}
+
+namespace {
+  /// The unorm U and V the original 8-bit kernel's calcUV() computes.
+  std::pair<float, float> legacy_uv(const matrix_t &matrix, rgb_t pixel) {
+    return {
+      encode(matrix.u, pixel) * matrix.range_uv[0] + matrix.range_uv[1],
+      encode(matrix.v, pixel) * matrix.range_uv[0] + matrix.range_uv[1],
+    };
+  }
+
+  matrix_t legacy_matrix(video::colorspace_e space, bool full_range) {
+    matrix_t matrix;
+    std::memcpy(&matrix, video::color_vectors_from_colorspace(space, full_range), sizeof(matrix));
+    return matrix;
+  }
+}  // namespace
+
+TEST(CudaPixel, FullRangeSaturatedChromaClampsInsteadOfWrapping) {
+  for (const auto space : {video::colorspace_e::rec601, video::colorspace_e::rec709}) {
+    const auto matrix = legacy_matrix(space, true);
+
+    // Blue drives U to its top and red drives V to its top; yellow and cyan
+    // drive them to the bottom.
+    const float blue_u = legacy_uv(matrix, {0, 0, 1}).first;
+    const float red_v = legacy_uv(matrix, {1, 0, 0}).second;
+    const float yellow_u = legacy_uv(matrix, {1, 1, 0}).first;
+    const float cyan_v = legacy_uv(matrix, {0, 1, 1}).second;
+
+    // What the kernel used to store straight into a byte.
+    EXPECT_GE(blue_u * 256.0f, 256.0f) << "the unclamped value would wrap to 0";
+    EXPECT_GE(red_v * 256.0f, 256.0f) << "the unclamped value would wrap to 0";
+
+    EXPECT_EQ(unsigned {nv12_chroma_sample(blue_u, blue_u, blue_u, blue_u)}, 255u);
+    EXPECT_EQ(unsigned {nv12_chroma_sample(red_v, red_v, red_v, red_v)}, 255u);
+    EXPECT_LE(unsigned {nv12_chroma_sample(yellow_u, yellow_u, yellow_u, yellow_u)}, 1u);
+    EXPECT_LE(unsigned {nv12_chroma_sample(cyan_v, cyan_v, cyan_v, cyan_v)}, 1u);
+  }
+}
+
+TEST(CudaPixel, NV12ChromaSampleKeepsInRangeValues) {
+  const auto matrix = legacy_matrix(video::colorspace_e::rec709, false);
+  const auto [u, v] = legacy_uv(matrix, {0.5f, 0.5f, 0.5f});
+  EXPECT_EQ(unsigned {nv12_chroma_sample(u, u, u, u)}, 128u);
+  EXPECT_EQ(unsigned {nv12_chroma_sample(v, v, v, v)}, 128u);
+
+  // The average of the block, truncated as before.
+  EXPECT_EQ(unsigned {nv12_chroma_sample(0.25f, 0.5f, 0.5f, 0.75f)}, 128u);
+  EXPECT_EQ(unsigned {nv12_chroma_sample(-0.1f, -0.1f, -0.1f, -0.1f)}, 0u);
+  EXPECT_EQ(unsigned {nv12_chroma_sample(std::numeric_limits<float>::quiet_NaN(), 0, 0, 0)}, 0u);
+}
+
+TEST(CudaPixel, LetterboxOffsetsAreEven) {
+  struct case_t {
+    int in_width, in_height, out_width, out_height;
+  };
+
+  for (const auto &c : {
+         case_t {1920, 1080, 2778, 1284},
+         case_t {2560, 1440, 2778, 1284},
+         case_t {1920, 1080, 1920, 1200},
+         case_t {1920, 1200, 1920, 1080},
+         case_t {3440, 1440, 1920, 1080},
+         case_t {1280, 1024, 1920, 1080},
+         case_t {1920, 1080, 1920, 1080},
+       }) {
+    const auto fit = letterbox(c.in_width, c.in_height, c.out_width, c.out_height);
+    const auto label = std::to_string(c.in_width) + "x" + std::to_string(c.in_height) + " -> " + std::to_string(c.out_width) + "x" + std::to_string(c.out_height);
+
+    EXPECT_EQ(fit.offset_x % 2, 0) << label;
+    EXPECT_EQ(fit.offset_y % 2, 0) << label;
+    EXPECT_GE(fit.offset_x, 0) << label;
+    EXPECT_GE(fit.offset_y, 0) << label;
+    EXPECT_LE(fit.offset_x + fit.width, c.out_width) << label;
+    EXPECT_LE(fit.offset_y + fit.height, c.out_height) << label;
+  }
+
+  // The case that used to give an odd offset (247) and swapped red and blue.
+  const auto phone = letterbox(1920, 1080, 2778, 1284);
+  EXPECT_EQ(phone.offset_x, 246);
+  EXPECT_EQ(phone.offset_y, 0);
+  EXPECT_EQ(phone.width, 2282);
+  EXPECT_EQ(phone.height, 1284);
+
+  const auto same = letterbox(1920, 1080, 1920, 1080);
+  EXPECT_EQ(same.offset_x, 0);
+  EXPECT_EQ(same.offset_y, 0);
+  EXPECT_EQ(same.width, 1920);
+  EXPECT_EQ(same.height, 1080);
+  EXPECT_FLOAT_EQ(same.scale, 1.0f);
 }
