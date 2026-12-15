@@ -127,7 +127,7 @@ Each component is maintained independently and can evolve without requiring the 
 
 Always use an up-to-date release.
 
-Versions prior to Hermes 0.8.0 are affected by known security vulnerabilities and should be updated.
+Versions prior to Hermes 0.8.1 are affected by known security vulnerabilities and should be updated.
 
 Please report security vulnerabilities privately through [GitHub Security Advisories](https://github.com/Open-Pantheon/Hermes/security/advisories/new).
 

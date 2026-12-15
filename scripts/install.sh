@@ -16,7 +16,7 @@ set -euo pipefail
 
 HERMES_REPO="Open-Pantheon/Hermes"
 KMS_REPO="Open-Pantheon/Hermes-KMS"
-KMS_RELEASE="v0.4.1"  # Stable release matching Hermes 0.8.0 and current nightlies / UAPI 14
+KMS_RELEASE="v0.4.1"  # Stable release matching Hermes 0.8.1 and current nightlies / UAPI 14
 KMS_DEVELOPMENT_BRANCH="main"
 GAMESCOPE_REPO="Open-Pantheon/hermescope"
 GAMESCOPE_BRANCH="hermes"
