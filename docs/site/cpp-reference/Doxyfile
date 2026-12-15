@@ -21,7 +21,7 @@ SEARCHENGINE           = YES
 
 HAVE_DOT               = YES
 DOT_IMAGE_FORMAT       = svg
-DOT_GRAPH_MAX_NODES    = 60
+DOT_GRAPH_MAX_NODES    = 100
 INTERACTIVE_SVG        = YES
 
 # Keep source documentation diagnostics visible while existing warnings are addressed.
