@@ -981,8 +981,21 @@ jobs:
           #!/bin/bash
           set -e
           setcap cap_sys_admin,cap_mknod,cap_sys_chroot+p /usr/bin/hermes || true
+          # Create the hermes-session group the polkit rule keys on.
+          if command -v systemd-sysusers &> /dev/null; then
+            systemd-sysusers hermes.conf || true
+          fi
           if command -v modprobe &> /dev/null; then
+            modprobe uinput 2>/dev/null || true
+            modprobe uhid 2>/dev/null || true
             modprobe evdi 2>/dev/null || true
+          fi
+          # The 60-hermes.rules grants only apply on a udev event; without this
+          # /dev/uinput and /dev/uhid stay root-only until the next reboot.
+          if [ -d /run/udev ] && command -v udevadm &> /dev/null; then
+            udevadm control --reload-rules || true
+            udevadm trigger --property-match=DEVNAME=/dev/uinput || true
+            udevadm trigger --property-match=DEVNAME=/dev/uhid || true
           fi
           gtk-update-icon-cache -f /usr/share/icons/hicolor/ 2>/dev/null || true
           update-desktop-database /usr/share/applications 2>/dev/null || true

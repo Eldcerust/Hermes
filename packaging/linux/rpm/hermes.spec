@@ -38,3 +38,20 @@ test -f "%{buildroot}%{_libdir}/hermes/libpyrowave-shared.so.0"
 
 %post
 setcap cap_sys_admin,cap_mknod,cap_sys_chroot+p /usr/bin/hermes || true
+# systemd's file triggers reload the udev rules and run sysusers only at the
+# end of the transaction, and do not re-trigger existing devices. Do both here,
+# then trigger, so the 60-hermes.rules grants reach /dev/uinput and /dev/uhid
+# without a reboot. Each step is optional: image-based systems run scriptlets
+# in a sandbox and pick the rules up on the next boot.
+if command -v systemd-sysusers >/dev/null 2>&1; then
+  systemd-sysusers hermes.conf || :
+fi
+if command -v modprobe >/dev/null 2>&1; then
+  modprobe uinput 2>/dev/null || :
+  modprobe uhid 2>/dev/null || :
+fi
+if [ -d /run/udev ] && command -v udevadm >/dev/null 2>&1; then
+  udevadm control --reload-rules || :
+  udevadm trigger --property-match=DEVNAME=/dev/uinput || :
+  udevadm trigger --property-match=DEVNAME=/dev/uhid || :
+fi
