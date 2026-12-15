@@ -2429,6 +2429,10 @@ namespace platf {
           BOOST_LOG(error) << "Vulkan Hermes-KMS capture requires the AMD Mesa Vulkan driver and an implicitly synchronized DMA-BUF."sv;
           return -1;
         }
+        if (result == VK_TIMEOUT) {
+          BOOST_LOG(error) << "Vulkan Hermes-KMS image conversion did not finish within 2 seconds; the GPU may be hung"sv;
+          return -1;
+        }
         if (result != VK_SUCCESS) {
           BOOST_LOG(error) << "Vulkan Hermes-KMS image conversion failed: "sv << static_cast<int>(result);
           return -1;

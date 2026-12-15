@@ -3,9 +3,11 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cstring>
 #include <fcntl.h>
 #include <limits>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <sys/ioctl.h>
@@ -20,15 +22,22 @@
 
 #include "hermes_vulkan_nv12.h"
 #include "hermes_vulkan_p010.h"
+#include "src/logging.h"
 
 extern "C" {
 #include <libavutil/version.h>
 }
 
+using namespace std::literals;
+
 namespace platf::vulkan {
   namespace {
     // The legacy ownership acquire requires a wait covering all commands.
     constexpr VkPipelineStageFlags scanout_acquire_stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+
+    // A conversion takes well under a frame. A GPU that has not finished one in
+    // this time is hung; report it instead of blocking capture forever.
+    constexpr std::uint64_t conversion_timeout_ns = std::chrono::nanoseconds {std::chrono::seconds {2}}.count();
 
     VkFormat rgb_format(std::uint32_t fourcc, bool ten_bit) {
       switch (fourcc) {
@@ -124,6 +133,12 @@ namespace platf::vulkan {
     }
 
     ~state_t() {
+      if (settle(conversion_timeout_ns) != VK_SUCCESS) {
+        // The GPU may still use these objects. Leaking them is safe; destroying them is not.
+        BOOST_LOG(error) << "Vulkan conversion still running at shutdown; leaving its resources allocated"sv;
+        (void) in_flight.release();
+        return;
+      }
       vkDestroyFence(vk.act_dev, fence, vk.alloc);
       vkDestroyCommandPool(vk.act_dev, command_pool, vk.alloc);
       vkDestroyPipeline(vk.act_dev, pipeline, vk.alloc);
@@ -531,6 +546,19 @@ namespace platf::vulkan {
       vkCmdCopyBufferToImage(commands, planes, target.img[0], writable.newLayout, 2, regions);
     }
 
+    // Waits for the last submitted conversion, then releases the scanout it read.
+    VkResult settle(std::uint64_t timeout_ns) {
+      if (!fence_pending) {
+        return VK_SUCCESS;
+      }
+      const auto result = vkWaitForFences(vk.act_dev, 1, &fence, VK_TRUE, timeout_ns);
+      if (result == VK_SUCCESS) {
+        fence_pending = false;
+        in_flight.reset();
+      }
+      return result;
+    }
+
     VkResult write(AVFrame &frame, const scanout_t *source, const std::array<float, 12> &matrix, bool full_range) {
       auto &target = *reinterpret_cast<AVVkFrame *>(frame.data[0]);
       const VkFormat expected = ten_bit ? VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16 :
@@ -541,12 +569,19 @@ namespace platf::vulkan {
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
       }
 
-      imported_image_t input {vk};
+      // A conversion that timed out may still own the command buffer and fence.
+      auto result = settle(0);
+      if (result != VK_SUCCESS) {
+        return result;
+      }
+
+      auto imported = std::make_unique<imported_image_t>(vk);
+      auto &input = *imported;
       if (source) {
-        const auto result = import(*source, input);
+        result = import(*source, input);
         if (result != VK_SUCCESS) return result;
       }
-      auto result = vkResetCommandPool(vk.act_dev, command_pool, 0);
+      result = vkResetCommandPool(vk.act_dev, command_pool, 0);
       if (result != VK_SUCCESS) return result;
       result = vkResetFences(vk.act_dev, 1, &fence);
       if (result != VK_SUCCESS) return result;
@@ -592,6 +627,8 @@ namespace platf::vulkan {
         result = vkQueueSubmit(queue, 1, &submit, fence);
         if (unlock_queue) unlock_queue(frames.device_ctx, queue_family, 0);
         if (result != VK_SUCCESS) return result;
+        fence_pending = true;
+        in_flight = std::move(imported);
         target.sem_value[0] = signal_values[0];
         target.layout[0] = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
         target.access[0] = VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -609,7 +646,7 @@ namespace platf::vulkan {
       }
       // Wait only for this conversion. The imported source and command resources
       // are kept alive through completion, independently of the FFmpeg encode.
-      result = vkWaitForFences(vk.act_dev, 1, &fence, VK_TRUE, std::numeric_limits<std::uint64_t>::max());
+      result = settle(conversion_timeout_ns);
       return result == VK_SUCCESS && !published ? VK_ERROR_INVALID_EXTERNAL_HANDLE : result;
     }
 
@@ -627,6 +664,8 @@ namespace platf::vulkan {
     VkCommandPool command_pool {};
     VkCommandBuffer commands {};
     VkFence fence {};
+    bool fence_pending {false};
+    std::unique_ptr<imported_image_t> in_flight;  // The scanout read by the pending conversion.
     VkBuffer planes {};
     VkDeviceMemory memory {};
     int render_fd {-1};
