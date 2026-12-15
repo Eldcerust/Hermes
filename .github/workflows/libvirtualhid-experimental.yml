@@ -134,6 +134,9 @@ jobs:
       - uses: actions/checkout@v7.0.1
       - name: Install broker dependencies and virtual input module
         run: |
+          # GitHub's Ubuntu images list packages.microsoft.com, which now refuses
+          # apt with 403 and fails the whole update. Nothing here needs it.
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends g++-14 libacl1-dev acl libsdl2-dev pkg-config libboost-log-dev libgtest-dev
           extra_modules="linux-modules-extra-$(uname -r)"
@@ -315,6 +318,9 @@ jobs:
           github-token: ${{ secrets.GITHUB_TOKEN }}
       - name: Load the disposable runner's virtual input modules
         run: |
+          # GitHub's Ubuntu images list packages.microsoft.com, which now refuses
+          # apt with 403 and fails the whole update. Nothing here needs it.
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
           sudo apt-get update
           extra_modules="linux-modules-extra-$(uname -r)"
           if apt-cache show "$extra_modules" >/dev/null 2>&1; then
