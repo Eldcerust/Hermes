@@ -104,6 +104,17 @@ TEST(AdaptiveFec, AConfiguredValueAboveTheCeilingStandsUntilTheFirstReport) {
   EXPECT_EQ(run_seconds(fec, counters, 0.20, 6, 80, 50), 50);
 }
 
+TEST(AdaptiveFec, FecOffStaysOffWithOrWithoutReports) {
+  // fec_percentage = 0 turns FEC off. Adaptive FEC is on by default, so it must not
+  // bring parity back, before or after the client reports loss.
+  adaptive_fec_t fec;
+  counters_t counters;
+  counters.sent += 40 * 60;
+  counters.now_ms += 1000;
+  EXPECT_EQ(sample(fec, counters, 0, 50), 0);
+  EXPECT_EQ(run_seconds(fec, counters, 0.20, 8, 0, 50), 0);
+}
+
 TEST(AdaptiveFec, AReportedLossRaisesParity) {
   adaptive_fec_t fec;
   counters_t counters;

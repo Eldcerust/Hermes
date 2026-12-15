@@ -74,8 +74,15 @@ namespace stream {
      * @param now_ms Monotonic milliseconds.
      * @param configured The operator's configured percentage, used as is until the window has data.
      * @param ceiling The highest percentage the estimate may ask for.
+     * @return 0 when @p configured is 0: the operator turned FEC off, so no estimate applies.
      */
     int percentage(std::uint64_t sent_total, std::uint64_t missing_total, std::uint64_t reported_total, std::int64_t now_ms, int configured, int ceiling) {
+      if (configured <= 0) {
+        current = 0;
+        last_second = -1;
+        required.reset();
+        return 0;
+      }
       if (reported_total == 0) {
         // Traffic alone proves nothing: on_sent() counts every block the host transmits,
         // while only the client's reports say what arrived. Gating on the sent counter

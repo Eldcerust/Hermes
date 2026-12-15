@@ -2562,7 +2562,7 @@ but at the cost of increasing bandwidth usage.
     </tr>
     <tr>
         <td>Range</td>
-        <td colSpan={2}>1-255</td>
+        <td colSpan={2}>0-255. 0 sends video without FEC.</td>
     </tr>
     <tr>
         <td>Example</td>
@@ -2582,7 +2582,8 @@ but at the cost of increasing bandwidth usage.
 Size FEC parity from what the client reports losing instead of using `fec_percentage` for every
 frame. Clients send `SS_FRAME_FEC_STATUS` for each block that needed parity or was dropped; the
 host keeps the worst of the last ten seconds and asks for the smallest redundancy that leaves a
-block unrecoverable less than 0.1% of the time.
+block unrecoverable less than 0.1% of the time. With `fec_percentage = 0` FEC stays off and this
+option has no effect.
 
 A lossy second raises parity as soon as it is counted; lowering waits five seconds, so a single
 clean second does not start a sawtooth. Only the client's own reports count as evidence: until
