@@ -32,6 +32,12 @@ run `scripts/bump-version.sh <major|minor|patch>` — it moves everything under
 
 ### Fixed
 
+- Read boolean options such as `True` or `YES` regardless of case, allow `fec_percentage = 0` to turn FEC off (adaptive FEC included), and ignore hex digits beyond an integer option's size instead of writing past the decoder's buffer.
+- Stop the desktop's Steam before a detached session even when an earlier Steam Big Picture stream started it. That Steam stayed in Hermes' service after the stream and was skipped, so the next session's Steam handed its launch to it: the stream showed an empty desktop while Big Picture opened on the host. Only a Steam in an isolated session's own mount namespace is left running now.
+- Read display connectors for KMS capture without probing them. A probe makes the driver detect the monitor again, which on amdgpu retrains the DisplayPort link: a monitor that had just woken could drop off and reconnect as the stream started. A connector that can't be read is skipped instead of crashing Hermes.
+- Read a Plasma output that `kscreen-doctor -j` lists without "enabled" as enabled, as libkscreen does. Since Plasma 6.8 the key is left out for an output KWin cannot disable, and Hermes rejected the whole output list: a Hermes-KMS output KWin had already enabled was reported as missing and virtual display sessions failed with 503.
+- Give a streamed display that vanishes up to 10 seconds to come back before switching the stream to another display. A DisplayPort monitor waking from deep sleep can fail its first link training on amdgpu and reconnect about 3 seconds later; the stream used to jump to another screen at once.
+- Apply the udev rules, load uinput and uhid, and create the hermes-session group when the .deb or .rpm is installed, so virtual input works without a reboot.
 - Free each framebuffer handle that KMS capture opens, once it is done with it. Capture opened new handles on every frame and every cursor change and never closed them, so for as long as the stream ran it kept old screen and cursor buffers in video memory.
 - Retry UPnP port mapping after 5 seconds, doubling up to 2 minutes, when a pass could not map every port, instead of always waiting 2 minutes. After boot the router or network is often not ready on the first pass, which left the host unreachable from outside for about 2 minutes.
 - Quit on the Troubleshooting page also stops the user service, as the tray's Quit does, so a service that restarts Hermes does not bring it back.
