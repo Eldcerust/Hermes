@@ -81,16 +81,27 @@ namespace platf::desktop_steam {
    * @param uid The user whose Steam to find.
    * @param pid_file The native pid file, tried first; empty to skip it.
    * @param own_cgroup Hermes' own cgroup when it runs as a service; a Steam
-   *                   under it is one Hermes started, not the desktop's.
+   *                   under it may be one of Hermes' sessions.
+   * @param own_mount_ns Hermes' own mount namespace (`mnt:[...]`), or empty if
+   *                     unknown. A Steam under Hermes' cgroup is spared only in
+   *                     another mount namespace, an isolated session's. One
+   *                     in Hermes' own namespace is the host's, such as a
+   *                     Steam Big Picture app started with setsid that outlived
+   *                     its stream, and a session's Steam would hand its
+   *                     launch to it.
    */
-  inline std::optional<client_t> find(const std::filesystem::path &proc, uid_t uid, const std::filesystem::path &pid_file, std::string_view own_cgroup) {
+  inline std::optional<client_t> find(const std::filesystem::path &proc, uid_t uid, const std::filesystem::path &pid_file, std::string_view own_cgroup, std::string_view own_mount_ns = {}) {
     const auto candidate = [&](pid_t pid) -> std::optional<client_t> {
       const auto entry = proc / std::to_string(pid);
       if (pid <= 0 || detail::first_line(entry / "comm") != "steam" || !detail::owned_by(entry, uid)) {
         return std::nullopt;
       }
       if (own_cgroup.ends_with(".service") && detail::first_line(entry / "cgroup").starts_with(own_cgroup)) {
-        return std::nullopt;
+        std::error_code ec;
+        const auto mount_ns = std::filesystem::read_symlink(entry / "ns" / "mnt", ec);
+        if (own_mount_ns.empty() || ec || mount_ns.string() != own_mount_ns) {
+          return std::nullopt;
+        }
       }
       return client_t {pid, detail::in_flatpak(entry)};
     };
