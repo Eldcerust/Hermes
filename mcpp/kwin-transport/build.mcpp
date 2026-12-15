@@ -12,23 +12,40 @@ int main() {
   namespace fs = std::filesystem;
   const auto root = fs::path(mcpp::manifest_dir()).parent_path().parent_path();
   const auto out = fs::path(mcpp::out_dir());
-  auto directory = fs::path(hermes::build::configured_path("HERMES_MCPP_KWIN_PROTOCOLS"));
-  if (directory.empty()) {
-    const auto local = root / ".toolchain/fedora/usr/share/plasma-wayland-protocols";
-    directory = fs::is_directory(local) ? local : fs::path("/usr/share/plasma-wayland-protocols");
-  }
+  // A protocol directory qualifies when its screen-cast interface is version 6
+  // or newer. The configured or system copy is preferred; distributions whose
+  // plasma-wayland-protocols is older (Ubuntu 24.04 and 26.04) use the copy in
+  // third-party, so every package can include the detached desktop.
+  const auto screencast_version = [](const fs::path &directory) {
+    std::ifstream file(directory / "zkde-screencast-unstable-v1.xml");
+    const std::string text {std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+    const std::regex interface(R"re(name="zkde_screencast_unstable_v1"\s+version="([0-9]+)")re");
+    std::smatch match;
+    return std::regex_search(text, match, interface) ? std::stoi(match[1].str()) : 0;
+  };
+  const auto usable = [&](const fs::path &directory) {
+    return !directory.empty() && fs::is_regular_file(directory / "fake-input.xml") && screencast_version(directory) >= 6;
+  };
 
-  const auto screencast = directory / "zkde-screencast-unstable-v1.xml";
-  const auto source = screencast.string();
-  mcpp::rerun_if_changed(source.c_str());
-  std::ifstream file(screencast);
-  const std::string text {std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
-  const std::regex interface(R"re(name="zkde_screencast_unstable_v1"\s+version="([0-9]+)")re");
-  std::smatch match;
-  if (!std::regex_search(text, match, interface) || std::stoi(match[1].str()) < 6) {
-    std::cerr << "KWin transport requires screencast protocol version 6 at " << source << "\n";
+  const auto configured = fs::path(hermes::build::configured_path("HERMES_MCPP_KWIN_PROTOCOLS"));
+  const auto local = root / ".toolchain/fedora/usr/share/plasma-wayland-protocols";
+  const auto bundled = root / "third-party/plasma-wayland-protocols";
+  fs::path directory;
+  for (const auto &candidate : {configured, local, fs::path("/usr/share/plasma-wayland-protocols"), bundled}) {
+    if (candidate.empty()) {
+      continue;
+    }
+    mcpp::rerun_if_changed((candidate / "zkde-screencast-unstable-v1.xml").c_str());
+    if (usable(candidate)) {
+      directory = candidate;
+      break;
+    }
+  }
+  if (directory.empty()) {
+    std::cerr << "KWin transport requires screencast protocol version 6; none was found, including " << bundled.string() << "\n";
     return 1;
   }
+  const auto screencast = directory / "zkde-screencast-unstable-v1.xml";
 
   const auto scanner = hermes::build::wayland_scanner(root.c_str());
   mcpp::include_dir(out.c_str());

@@ -1752,8 +1752,7 @@ rearranges a physical monitor and the keyboard and mouse at the
 machine never reach it. Hermes captures it through KWin's screencast
 protocol and drives its input through KWin's fake-input protocol.
 Its frames are copied through system memory rather than exported as
-DMA-BUFs. It needs KWin and Plasma 6, plasma-wayland-protocols at
-build time, and <code>dbus-run-session</code>. PowerDevil does not
+DMA-BUFs. It needs KWin and Plasma 6 and <code>dbus-run-session</code>. PowerDevil does not
 run inside it, so the host's alone manages the monitors and sleep.
 Apps in it that ask for a password use the host's KDE Wallet (or other
 Secret Service) daemon, already unlocked at login, instead of starting

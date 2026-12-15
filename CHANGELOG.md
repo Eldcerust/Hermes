@@ -32,6 +32,7 @@ run `scripts/bump-version.sh <major|minor|patch>` — it moves everything under
 
 ### Fixed
 
+- Include the detached desktop in the Ubuntu and Debian packages. Their plasma-wayland-protocols predates the screencast version Hermes uses, so the build left the KWin transport out and starting a detached desktop failed. Hermes now carries its own copy of the two KDE protocol files and uses it when the system's is too old.
 - Read boolean options such as `True` or `YES` regardless of case, allow `fec_percentage = 0` to turn FEC off (adaptive FEC included), and ignore hex digits beyond an integer option's size instead of writing past the decoder's buffer.
 - Stop the desktop's Steam before a detached session even when an earlier Steam Big Picture stream started it. That Steam stayed in Hermes' service after the stream and was skipped, so the next session's Steam handed its launch to it: the stream showed an empty desktop while Big Picture opened on the host. Only a Steam in an isolated session's own mount namespace is left running now.
 - Read display connectors for KMS capture without probing them. A probe makes the driver detect the monitor again, which on amdgpu retrains the DisplayPort link: a monitor that had just woken could drop off and reconnect as the stream started. A connector that can't be read is skipped instead of crashing Hermes.
