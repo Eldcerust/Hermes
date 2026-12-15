@@ -25,6 +25,7 @@
 #include "src/logging.h"
 
 extern "C" {
+#include <libavutil/frame.h>
 #include <libavutil/version.h>
 }
 
@@ -79,6 +80,10 @@ namespace platf::vulkan {
       VkImageView view {};
       VkSemaphore producer {};
       VkSemaphore completion {};
+      // A reference to the encoder frame the conversion writes. FFmpeg waits on the
+      // frame's timeline semaphore without a timeout when its pool is freed, so the
+      // frame must not return to the pool while the conversion may still run.
+      AVFrame *target {};
 
       ~imported_image_t() {
         vkDestroySemaphore(vk.act_dev, completion, vk.alloc);
@@ -86,6 +91,7 @@ namespace platf::vulkan {
         vkDestroyImageView(vk.act_dev, view, vk.alloc);
         vkDestroyImage(vk.act_dev, image, vk.alloc);
         vkFreeMemory(vk.act_dev, memory, vk.alloc);
+        av_frame_free(&target);
       }
     };
 
@@ -135,6 +141,7 @@ namespace platf::vulkan {
     ~state_t() {
       if (settle(conversion_timeout_ns) != VK_SUCCESS) {
         // The GPU may still use these objects. Leaking them is safe; destroying them is not.
+        // The leaked conversion keeps its encoder frame, so FFmpeg never waits on it.
         BOOST_LOG(error) << "Vulkan conversion still running at shutdown; leaving its resources allocated"sv;
         (void) in_flight.release();
         return;
@@ -546,7 +553,7 @@ namespace platf::vulkan {
       vkCmdCopyBufferToImage(commands, planes, target.img[0], writable.newLayout, 2, regions);
     }
 
-    // Waits for the last submitted conversion, then releases the scanout it read.
+    // Waits for the last submitted conversion, then releases the scanout and frame it used.
     VkResult settle(std::uint64_t timeout_ns) {
       if (!fence_pending) {
         return VK_SUCCESS;
@@ -577,6 +584,10 @@ namespace platf::vulkan {
 
       auto imported = std::make_unique<imported_image_t>(vk);
       auto &input = *imported;
+      input.target = av_frame_alloc();
+      if (!input.target || av_frame_ref(input.target, &frame) < 0) {
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+      }
       if (source) {
         result = import(*source, input);
         if (result != VK_SUCCESS) return result;
@@ -644,8 +655,8 @@ namespace platf::vulkan {
         published = get_sync_fd && get_sync_fd(vk.act_dev, &done, &fd) == VK_SUCCESS &&
                     publish_consumer_fence(source->fds[0], fd);
       }
-      // Wait only for this conversion. The imported source and command resources
-      // are kept alive through completion, independently of the FFmpeg encode.
+      // Wait only for this conversion. The imported source, the encoder frame and the
+      // command resources are kept alive through completion, independently of the FFmpeg encode.
       result = settle(conversion_timeout_ns);
       return result == VK_SUCCESS && !published ? VK_ERROR_INVALID_EXTERNAL_HANDLE : result;
     }
@@ -665,7 +676,7 @@ namespace platf::vulkan {
     VkCommandBuffer commands {};
     VkFence fence {};
     bool fence_pending {false};
-    std::unique_ptr<imported_image_t> in_flight;  // The scanout read by the pending conversion.
+    std::unique_ptr<imported_image_t> in_flight;  // The scanout and encoder frame of the pending conversion.
     VkBuffer planes {};
     VkDeviceMemory memory {};
     int render_fd {-1};
