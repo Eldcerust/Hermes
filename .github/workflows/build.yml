@@ -879,12 +879,10 @@ jobs:
 
           features=cuda,package-assets,xtest,pyrowave,tray
           tools=(-p hermes-kms-card-broker -p hermes-session-broker -p hermes-gamemode)
-          protocols=/usr/share/plasma-wayland-protocols
-          if [[ -r "$protocols/fake-input.xml" ]] &&
-             grep -Eq 'name="zkde_screencast_unstable_v1"[[:space:]]+version="([6-9]|[1-9][0-9]+)"' "$protocols/zkde-screencast-unstable-v1.xml"; then
-            features+=,kwin
-            tools+=(-p hermes-detached-session)
-          fi
+          # The KWin transport uses the system's plasma-wayland-protocols when it
+          # has screencast v6, and the copy in third-party otherwise.
+          features+=,kwin
+          tools+=(-p hermes-detached-session)
 
           # Keep each build's result.json and resolution.json. They live in a
           # directory per build configuration, and the next build in the same
@@ -1023,14 +1021,15 @@ jobs:
           apt-get install -y ./hermes_*_ubuntu${{ matrix.ubuntu }}_amd64.deb
           bash scripts/tests/package-loader-smoke.sh "/usr/lib/$(dpkg-architecture -qDEB_HOST_MULTIARCH)/hermes"
 
-      # The detached desktop is omitted when the distro's screen-cast
-      # protocol predates version 6.
+      # Every package carries the detached desktop: the build falls back to the
+      # bundled screen-cast protocol when the distro's predates version 6.
       - name: Report the detached desktop transport
         run: |
           if dpkg-deb -c hermes_*_ubuntu${{ matrix.ubuntu }}_amd64.deb | grep -q '/usr/bin/hermes-detached-session$'; then
             echo "::notice title=Detached desktop (Ubuntu ${{ matrix.ubuntu }})::KWin transport built; hermes-detached-session is packaged"
           else
-            echo "::warning title=Detached desktop (Ubuntu ${{ matrix.ubuntu }})::KWin transport not built (plasma-wayland-protocols lacks screencast v6); Detached Desktop is unavailable in this package"
+            echo "::error title=Detached desktop (Ubuntu ${{ matrix.ubuntu }})::hermes-detached-session is missing from this package"
+            exit 1
           fi
 
       - name: Upload DEB Package
@@ -1249,12 +1248,10 @@ jobs:
           export HERMES_MCPP_PYROWAVE_RUNPATH="$(rpm --eval '%{_libdir}')/hermes"
           features=cuda,package-assets,xtest,pyrowave,tray
           tools=(-p hermes-kms-card-broker -p hermes-session-broker -p hermes-gamemode)
-          protocols=/usr/share/plasma-wayland-protocols
-          if [[ -r "$protocols/fake-input.xml" ]] &&
-             grep -Eq 'name="zkde_screencast_unstable_v1"[[:space:]]+version="([6-9]|[1-9][0-9]+)"' "$protocols/zkde-screencast-unstable-v1.xml"; then
-            features+=,kwin
-            tools+=(-p hermes-detached-session)
-          fi
+          # The KWin transport uses the system's plasma-wayland-protocols when it
+          # has screencast v6, and the copy in third-party otherwise.
+          features+=,kwin
+          tools+=(-p hermes-detached-session)
           # Keep each build's result.json and resolution.json. They live in a
           # directory per build configuration, and the next build in the same
           # configuration replaces them: hermes-tray is built in hermes-host's.
@@ -1297,8 +1294,8 @@ jobs:
           dnf install -y "$HERMES_RPM"
           bash scripts/tests/package-loader-smoke.sh "$(rpm --eval '%{_libdir}')/hermes"
 
-      # Older Plasma protocol packages lack screencast v6. The build then leaves
-      # the detached desktop out. Say which way this package went.
+      # Every package carries the detached desktop: the build falls back to the
+      # bundled screen-cast protocol when the distro's predates version 6.
       - name: Report the detached desktop transport
         env:
           HERMES_RPM: ${{ steps.rpm.outputs.path }}
@@ -1306,7 +1303,8 @@ jobs:
           if rpm -qlp "$HERMES_RPM" | grep -qx '/usr/bin/hermes-detached-session'; then
             echo "::notice title=Detached desktop (Fedora ${{ matrix.fedora }})::KWin transport built; hermes-detached-session is packaged"
           else
-            echo "::warning title=Detached desktop (Fedora ${{ matrix.fedora }})::KWin transport not built (plasma-wayland-protocols lacks screencast v6); Detached Desktop is unavailable in this package"
+            echo "::error title=Detached desktop (Fedora ${{ matrix.fedora }})::hermes-detached-session is missing from this package"
+            exit 1
           fi
 
       - name: Upload RPM

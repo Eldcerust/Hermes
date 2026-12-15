@@ -2315,8 +2315,7 @@ exec "$@"
 
   #ifndef HERMES_BUILD_KWIN_TRANSPORT
       return plasma_failed(
-        "is not available: Hermes was built without the KWin transport, which needs "
-        "plasma-wayland-protocols 1.23 or newer"
+        "is not available: this Hermes build does not include the KWin transport"
       );
   #endif
       const auto systemd_run = find_program("systemd-run");
