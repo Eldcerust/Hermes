@@ -10,14 +10,14 @@ fi
 mkdir -p -- "$1"
 sdk=$(cd -- "$1" && pwd -P)
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
-revision=b08c74a02bfb2e8bbe3eccaf224ff05a174aae87
+revision=44ce04f8b797010ba764688be2b53afad861a394
 source_dir="$sdk/source"
 git init -q "$source_dir"
 if [[ -n $(git -C "$source_dir" status --porcelain --untracked-files=normal) ]]; then
     printf 'Expected a clean FFmpeg SDK source tree at %s\n' "$source_dir" >&2
     exit 1
 fi
-git -C "$source_dir" fetch --depth 1 https://github.com/PunkUnity/build-deps.git "$revision"
+git -C "$source_dir" fetch --depth 1 https://github.com/Open-Pantheon/build-deps.git "$revision"
 git -C "$source_dir" checkout --detach "$revision"
 git -C "$source_dir" submodule update --init --recursive
 
