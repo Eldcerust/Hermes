@@ -1,0 +1,76 @@
+name: Vulkan SDR probes
+
+on:
+  push:
+    branches: ['work/vulkan-gpu-pipeline', 'test/vulkan-alpha']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  arch-probes:
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    steps:
+      - name: Install probe dependencies
+        run: |
+          pacman -Syu --noconfirm --needed base-devel git pkgconf \
+            ffmpeg glslang spirv-tools vulkan-headers vulkan-icd-loader \
+            vulkan-swrast vulkan-validation-layers libdrm mesa python
+
+      - uses: actions/checkout@v5
+
+      - uses: actions/checkout@v5
+        with:
+          repository: PunkUnity/Hermes-KMS
+          ref: 032d1b2c2facc937e77438e01b839b497c0ac2c8
+          path: .ci-hermes-kms
+
+      - name: Build and validate probes and shaders
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash tools/vulkan-hdr-probe/build.sh .ci-hermes-kms probe-bundle
+          shader=tools/vulkan-hdr-probe/hermes_video.comp
+          glslangValidator --target-env vulkan1.2 -DHERMES_YUV_BUFFER=1 \
+            --vn hermes_nv12_shader -o probe-bundle/hermes_vulkan_nv12.h "$shader"
+          glslangValidator --target-env vulkan1.2 -DHERMES_YUV_BUFFER=1 -DHERMES_P010=1 \
+            --vn hermes_p010_shader -o probe-bundle/hermes_vulkan_p010.h "$shader"
+          c++ -std=c++23 -Wall -Wextra -Werror -Wno-missing-field-initializers \
+            -Iprobe-bundle $(pkg-config --cflags libavutil libdrm vulkan) \
+            -fsyntax-only src/platform/linux/vulkan_rgb_input.cpp
+          rm probe-bundle/hermes_vulkan_nv12.h probe-bundle/hermes_vulkan_p010.h
+
+          if output=$(probe-bundle/check_scanout_import /dev/dri/renderD999 --hermes-kms /dev/dri/renderD998 2>&1); then
+            exit 1
+          fi
+          grep -q 'Open render node' <<<"$output"
+          if output=$(probe-bundle/check_encode_input /dev/dri/renderD999 hevc_vulkan sdr 1920 1080 120 600 2>&1); then
+            exit 1
+          fi
+          grep -q 'Open DRM render device' <<<"$output"
+
+          driver=$(find /usr/share/vulkan/icd.d -maxdepth 1 -name 'lvp_icd*.json' -print -quit)
+          test -n "$driver"
+          VK_DRIVER_FILES="$driver" VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation \
+            ./probe-bundle/test_probe_rgb probe-bundle 2>&1 | tee rgb-test.log
+          if grep -q 'Validation Error:' rgb-test.log; then
+            exit 1
+          fi
+
+          if python3 probe-bundle/qualify.py --render-node /dev/dri/renderD999 --output missing-device; then
+            exit 1
+          fi
+          python3 -c 'import json; r=json.load(open("missing-device/summary.json")); assert all(not c["passed"] for c in r["encode_cases"]) and not r["live_stream_tested"]'
+          python3 tools/vulkan-hdr-probe/test_qualify.py
+          tar -czf hermes-vulkan-sdr-probes-arch-x86_64.tar.gz -C probe-bundle .
+          sha256sum hermes-vulkan-sdr-probes-arch-x86_64.tar.gz > SHA256SUMS
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hermes-vulkan-sdr-probes-arch-x86_64
+          path: |
+            hermes-vulkan-sdr-probes-arch-x86_64.tar.gz
+            SHA256SUMS
+          if-no-files-found: error

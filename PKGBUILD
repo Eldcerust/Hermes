@@ -41,6 +41,7 @@ makedepends=(
   'base-devel'
   'git'
   'git-lfs'
+  'glslang'
   'jq'
   'ninja'
   'nlohmann-json'

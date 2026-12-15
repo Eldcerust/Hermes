@@ -558,6 +558,10 @@ namespace rtsp_stream {
       _map_cmd_cb.emplace(type, std::move(cb));
     }
 
+    bool session_pending() {
+      return !!launch_event.view(0s);
+    }
+
     /**
      * @brief Launch a new streaming session.
      * @note If the client does not begin streaming within the ping_timeout,
@@ -802,6 +806,10 @@ namespace rtsp_stream {
 
   bool launch_session_raise(std::shared_ptr<launch_session_t> launch_session) {
     return server.session_raise(std::move(launch_session));
+  }
+
+  bool launch_session_pending() {
+    return server.session_pending();
   }
 
   void launch_session_clear(uint32_t launch_session_id) {

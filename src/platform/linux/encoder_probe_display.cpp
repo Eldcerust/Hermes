@@ -14,6 +14,7 @@
 #include "src/platform/common.h"
 #include "src/video.h"
 #include "vaapi.h"
+#include "vulkan_rgb_input.h"
 
 namespace platf {
   namespace {
@@ -24,8 +25,7 @@ namespace platf {
     /**
      * Encoder validation only ever encodes the synthetic frames dummy_img()
      * fills in, so whether an encoder works is a property of the GPU and its
-     * driver, not of any screen. This display stands in for one: it captures
-     * nothing, and frames reach the encoder from system memory.
+     * driver, not of any screen. Vulkan generates test frames on the GPU.
      *
      * VAAPI is opened on the GPU a Hermes-KMS stream encodes on, so what the
      * probe finds is what such a stream can do.
@@ -33,14 +33,26 @@ namespace platf {
     class encoder_probe_display_t final: public display_t {
     public:
       encoder_probe_display_t(mem_type_e memory, const video::config_t &config):
-          memory_type {memory} {
+          memory_type {memory}, vulkan_hdr {memory == mem_type_e::vulkan && config.dynamicRange > 0} {
         width = config.width;
         height = config.height;
         env_width = width;
         env_height = height;
       }
 
+      bool is_hdr() override {
+        return vulkan_hdr;
+      }
+
+      bool get_hdr_metadata(SS_HDR_METADATA &metadata) override {
+        metadata = {};
+        return vulkan_hdr;
+      }
+
       std::shared_ptr<img_t> alloc_img() override {
+        if (memory_type == mem_type_e::vulkan) {
+          return vulkan::make_dummy_image(width, height);
+        }
         auto image = std::make_shared<probe_image_t>();
         image->width = width;
         image->height = height;
@@ -52,6 +64,9 @@ namespace platf {
       }
 
       int dummy_img(img_t *image) override {
+        if (memory_type == mem_type_e::vulkan) {
+          return 0;
+        }
         auto *probe = dynamic_cast<probe_image_t *>(image);
         if (!probe) {
           return -1;
@@ -65,7 +80,10 @@ namespace platf {
         return capture_e::error;
       }
 
-      std::unique_ptr<avcodec_encode_device_t> make_avcodec_encode_device(pix_fmt_e) override {
+      std::unique_ptr<avcodec_encode_device_t> make_avcodec_encode_device(pix_fmt_e format) override {
+        if (memory_type == mem_type_e::vulkan) {
+          return vulkan::make_encode_device(width, height, format == pix_fmt_e::yuv420p10 || format == pix_fmt_e::p010);
+        }
 #ifdef HERMES_BUILD_VAAPI
         if (memory_type == mem_type_e::vaapi) {
           file_t card {open_encode_render_node()};
@@ -86,6 +104,7 @@ namespace platf {
 
     private:
       mem_type_e memory_type;
+      bool vulkan_hdr;
     };
   }  // namespace
 
