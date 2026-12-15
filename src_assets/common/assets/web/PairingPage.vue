@@ -520,7 +520,7 @@ export default defineComponent({
         if (resp.status) {
           this.refreshClients();
         } else {
-          throw new Error(resp.message);
+          throw new Error(resp.message || resp.error);
         }
       })
       .catch(err => {

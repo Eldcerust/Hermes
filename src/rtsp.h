@@ -51,6 +51,8 @@ namespace rtsp_stream {
     std::string unique_id;
     crypto::PERM perm;
     std::shared_ptr<const crypto::named_cert_t> paired_client;
+    /// Set at RTSP admission: the client connected from outside the local network.
+    bool internet_route {false};
 
     bool input_only;
     bool host_audio;
@@ -131,6 +133,32 @@ namespace rtsp_stream {
    * other client's handshake.
    */
   bool cancel_pending_launch(const std::string_view &uuid);
+
+  /**
+   * @brief Gracefully end a device's streams.
+   * @param uuid The device.
+   * @param internet_only End only the streams it runs from outside the local
+   *        network, because it lost its direct Internet permission.
+   * @return The number of streams asked to end.
+   */
+  int stop_device_sessions(const std::string_view &uuid, bool internet_only);
+
+  /**
+   * @brief Apply a device's new name and permissions to every stream it runs.
+   * @return The number of streams updated.
+   */
+  int update_device_sessions(const std::string_view &uuid, const std::string &name, crypto::PERM perm, std::uint32_t revision);
+
+  /**
+   * @brief Re-authorize a pending launch against the device's current record.
+   * @details The launch was authorized at /launch. Before the stream is admitted,
+   * the device must still be paired, still allowed to view, and still approved
+   * for direct Internet access when it connected from outside the local network.
+   * On success the launch carries the current record and its permissions.
+   * Launches from the Web UI carry no paired client and are always allowed.
+   * @return False when the launch must be refused.
+   */
+  bool refresh_launch_authorization(launch_session_t &session);
 
   /**
    * @brief Get the number of active sessions.

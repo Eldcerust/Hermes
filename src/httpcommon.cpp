@@ -41,6 +41,7 @@ namespace http {
   int reload_user_creds(const std::string &file);
   bool user_creds_exist(const std::string &file);
 
+  std::mutex state_file_mutex;
   std::string unique_id;
   uuid_util::uuid_t uuid;
   net::net_e origin_web_ui_allowed;
@@ -70,6 +71,8 @@ namespace http {
   }
 
   int save_user_creds(const std::string &file, const std::string &username, const std::string &password, bool run_our_mouth) {
+    std::lock_guard state_file_lock {state_file_mutex};
+
     nlohmann::json outputTree;
 
     if (fs::exists(file)) {
@@ -102,11 +105,10 @@ namespace http {
     outputTree["username"] = username;
     outputTree["salt"] = salt;
     outputTree["password"] = util::hex(crypto::hash(password + salt)).to_string();
-    try {
-      std::ofstream out(file);
-      out << outputTree.dump(4);  // Pretty-print with an indent of 4 spaces.
-    } catch (std::exception &e) {
-      BOOST_LOG(error) << "error writing to the credentials file, perhaps try this again as an administrator? Details: "sv << e.what();
+    // Replace the file atomically: it also holds the paired devices, so a failed
+    // write must not truncate it.
+    if (!file_handler::write_file_atomic(file, outputTree.dump(4))) {
+      BOOST_LOG(error) << "error writing to the credentials file, perhaps try this again as an administrator?"sv;
       return -1;
     }
 

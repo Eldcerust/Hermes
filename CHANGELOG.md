@@ -50,6 +50,8 @@ run `scripts/bump-version.sh <major|minor|patch>` — it moves everything under
 - Keep device names that contain parentheses, such as "Steam Deck (OLED)", when Hermes restarts. Devices with the same name are still told apart with " (2)", " (3)" and so on.
 - Keep pairing and the web UI reachable over IPv4 when Linux makes IPv6 sockets IPv6-only (`net.ipv6.bindv6only=1`). The HTTP and HTTPS listeners now turn IPv6-only off before they bind, as the streaming sockets already do.
 - Offer "Save order" after Alphabetize changes the app order, instead of sometimes reporting that the apps were already alphabetized.
+- Withdraw a device's access as soon as it is unpaired: HTTPS connections it already had open are refused on their next request, and its pending launch and streams end. Permission changes also apply to connections that are already open.
+- Turning off a device's direct Internet permission ends its streams over the Internet, and leaves its streams on the local network running.
 - Say on the Pairing page that unpairing a device ends any stream it had open, which Hermes already does, instead of telling the user to end it with Force Close. Show an error when the unpair request fails instead of reporting success.
 - Show the translated message when closing an app from the Apps page fails, instead of the raw `apps.close_failed` key.
 - Wake the desktop and wait once more when a new Hermes-KMS display has not shown the requested HDR or SDR frame in time, instead of failing the first launch after the host sat idle with "The virtual display could not apply the requested HDR/SDR mode".

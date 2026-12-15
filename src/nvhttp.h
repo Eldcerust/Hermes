@@ -10,6 +10,7 @@
 #include <chrono>
 #include <list>
 #include <optional>
+#include <stdexcept>
 
 // lib includes
 #include <boost/property_tree/ptree.hpp>
@@ -29,6 +30,18 @@ using namespace std::chrono_literals;
 namespace nvhttp {
 
   using args_t = SimpleWeb::CaseInsensitiveMultimap;
+
+  /**
+   * @brief Thrown when paired-device state couldn't be written to disk.
+   *
+   * The in-memory change has already been applied when this is thrown; it will
+   * be lost on restart.
+   */
+  class state_save_error: public std::runtime_error {
+  public:
+    using std::runtime_error::runtime_error;
+  };
+
   using cmd_list_t = std::list<crypto::command_entry_t>;
 
   /**
@@ -95,6 +108,37 @@ namespace nvhttp {
    * @return True when the certificate belongs to a paired client.
    */
   bool verify_paired_client_certificate(X509 *certificate, crypto::p_named_cert_t &named_cert_out);
+
+  /**
+   * @brief Re-resolve a client verified at the TLS handshake against the current registry.
+   * @details HTTP keep-alive serves later requests on a connection with the record
+   * verified at its handshake. Authorize every request with the record returned here,
+   * which reflects unpairing and permission changes made since.
+   * @param verified The record the connection was verified with, or nullptr.
+   * @return The current record, or nullptr when the client is no longer paired.
+   */
+  crypto::p_named_cert_t current_paired_client(const crypto::named_cert_t *verified);
+
+  /**
+   * @brief Pair a device: add its record to the registry and save it.
+   * @details The first device paired with the server gets full permission.
+   * @param named_cert_p The new record. It is published, and not changed again, once added.
+   * @return False when the record couldn't be saved; the pairing is refused.
+   */
+  bool add_authorized_client(std::shared_ptr<crypto::named_cert_t> named_cert_p);
+
+  /**
+   * @brief Load the paired devices from the state file, as at startup.
+   * @details Revocations that an earlier run couldn't save are read from the
+   * journal beside the state file and applied over it.
+   */
+  void load_state();
+
+  /**
+   * @brief Try again to save revocations that an earlier save couldn't store.
+   * @return True when nothing is pending any more.
+   */
+  bool retry_pending_state_save();
 
   struct hestia_session_prepare_t {
     bool virtual_display = false;
@@ -319,6 +363,7 @@ namespace nvhttp {
   /**
    * @brief Remove single client.
    * @param uuid The UUID of the client to remove.
+   * @throws state_save_error The client was removed but the change couldn't be saved.
    * @examples
    * nvhttp::unpair_client("4D7BB2DD-5704-A405-B41C-891A022932E1");
    * @examples_end
@@ -336,6 +381,7 @@ namespace nvhttp {
 
   /**
    * @brief Remove all paired clients.
+   * @throws state_save_error The clients were removed but the change couldn't be saved.
    * @examples
    * nvhttp::erase_all_clients();
    * @examples_end
@@ -365,7 +411,7 @@ namespace nvhttp {
    * @param[in]  name     New name
    * @param[in]  newPerm  New permission
    */
-  void update_session_info(stream::session_t& session, const std::string& name, const crypto::PERM newPerm);
+  void update_session_info(stream::session_t& session, const std::string& name, const crypto::PERM newPerm, std::uint32_t revision);
 
   /**
    * @brief      Finds and udpate session information.
@@ -374,7 +420,7 @@ namespace nvhttp {
    * @param[in]  name     New name
    * @param[in]  newPerm  New permission
    */
-  bool find_and_udpate_session_info(const std::string& uuid, const std::string& name, const crypto::PERM newPerm);
+  bool find_and_udpate_session_info(const std::string& uuid, const std::string& name, const crypto::PERM newPerm, std::uint32_t revision);
 
   /**
    * @brief      Update device info
@@ -389,7 +435,8 @@ namespace nvhttp {
    * @param[in]  allow_client_commands  Allow client commands
    * @param[in]  always_use_virtual_display  Always use virtual display
    * 
-   * @return     Whether the update is successful
+   * @return     Whether the device was found and updated
+   * @throws     state_save_error The device was updated but the change couldn't be saved.
    */
   bool update_device_info(
     const std::string& uuid,

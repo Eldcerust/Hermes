@@ -153,6 +153,16 @@ TEST_F(UserCredsTest, WritesCredentialsWhenNoStateFileExists) {
   EXPECT_EQ(tree["salt"].get<std::string>().size(), 16u);
 }
 
+TEST_F(UserCredsTest, StateFileIsPrivateToTheOwner) {
+  write(R"({"root":{"uniqueid":"abc","named_devices":[]}})");
+  std::filesystem::permissions(file, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write | std::filesystem::perms::group_read | std::filesystem::perms::others_read);
+
+  ASSERT_EQ(http::save_user_creds(file, "ozzy", "hunter2"), 0);
+
+  const auto perms = std::filesystem::status(file).permissions() & std::filesystem::perms::all;
+  EXPECT_EQ(perms, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write);
+}
+
 TEST_F(UserCredsTest, KeepsPairedClientsWhenChangingCredentials) {
   write(R"({"root":{"uniqueid":"abc","named_devices":["a-paired-client"]}})");
   ASSERT_EQ(http::save_user_creds(file, "ozzy", "hunter2"), 0);

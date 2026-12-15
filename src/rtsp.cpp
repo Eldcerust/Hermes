@@ -29,6 +29,7 @@ extern "C" {
 #include "input.h"
 #include "logging.h"
 #include "network.h"
+#include "nvhttp.h"
 #include "process.h"
 #include "rtsp.h"
 #include "stream.h"
@@ -776,6 +777,49 @@ namespace rtsp_stream {
       return false;
     }
 
+    int update_device_sessions(const std::string_view &uuid, const std::string &name, crypto::PERM perm, std::uint32_t revision) {
+      std::vector<std::shared_ptr<stream::session_t>> matched;
+      {
+        auto lg = _session_slots.lock();
+        for (const auto &slot : *_session_slots) {
+          if (slot && stream::session::uuid_match(*slot, uuid)) {
+            matched.push_back(slot);
+          }
+        }
+      }
+
+      // Revoking view permission stops the stream, which waits, so this runs
+      // after the list is unlocked.
+      for (const auto &session : matched) {
+        stream::session::update_device_info(*session, name, perm, revision);
+      }
+      return static_cast<int>(matched.size());
+    }
+
+    int stop_device_sessions(const std::string_view &uuid, bool internet_only) {
+      std::vector<std::shared_ptr<stream::session_t>> matched;
+      {
+        auto lg = _session_slots.lock();
+        for (const auto &slot : *_session_slots) {
+          if (slot && stream::session::uuid_match(*slot, uuid) &&
+              (!internet_only || stream::session::internet_route(*slot))) {
+            matched.push_back(slot);
+          }
+        }
+      }
+
+      // graceful_stop() waits out a session that is still starting, so it
+      // runs after the list is unlocked.
+      for (const auto &session : matched) {
+        if (internet_only) {
+          stream::session::revoke_internet_access(*session);
+        } else {
+          stream::session::graceful_stop(*session);
+        }
+      }
+      return static_cast<int>(matched.size());
+    }
+
     void terminate_shared_sessions() {
       auto lg = _session_slots.lock();
       for (auto it = _session_slots->begin(); it != _session_slots->end();) {
@@ -818,6 +862,14 @@ namespace rtsp_stream {
 
   bool cancel_pending_launch(const std::string_view &uuid) {
     return server.cancel_pending_launch(uuid);
+  }
+
+  int update_device_sessions(const std::string_view &uuid, const std::string &name, crypto::PERM perm, std::uint32_t revision) {
+    return server.update_device_sessions(uuid, name, perm, revision);
+  }
+
+  int stop_device_sessions(const std::string_view &uuid, bool internet_only) {
+    return server.stop_device_sessions(uuid, internet_only);
   }
 
   int session_count() {
@@ -1153,6 +1205,24 @@ namespace rtsp_stream {
     respond(sock, session, &seqn, 200, "OK", req->sequenceNumber, {});
   }
 
+  bool refresh_launch_authorization(launch_session_t &session) {
+    if (!session.paired_client) {
+      return true;
+    }
+    auto current = nvhttp::current_paired_client(session.paired_client.get());
+    if (!current) {
+      return false;
+    }
+    // The launch was authorized with the record current at /launch. Carry the
+    // record current now, and its permissions, into the stream.
+    session.paired_client = current;
+    session.perm = current->perm;
+    if (!(current->perm & crypto::PERM::_allow_view)) {
+      return false;
+    }
+    return !session.internet_route || current->allow_direct_internet;
+  }
+
   void cmd_announce(rtsp_server_t *server, tcp::socket &sock, launch_session_t &session, msg_t &&req) {
     OPTION_ITEM option {};
 
@@ -1459,7 +1529,9 @@ namespace rtsp_stream {
     }
 
     const auto peer_address = sock.remote_endpoint().address();
-    if (session.paired_client && !net::paired_client_origin_allowed(session.paired_client->allow_direct_internet.load(), peer_address)) {
+    // Revoking direct Internet access later ends the streams classified here.
+    session.internet_route = !net::paired_client_origin_allowed(false, peer_address);
+    if (!refresh_launch_authorization(session)) {
       respond(sock, session, &option, 403, "Forbidden", req->sequenceNumber, {});
       return;
     }
@@ -1512,6 +1584,20 @@ namespace rtsp_stream {
       server->remove(stream_session);
       respond(sock, session, &option, 500, "Internal Server Error", req->sequenceNumber, {});
       return;
+    }
+
+    // A revocation that found this session before it was running could not
+    // stop it. Check again now that it can be stopped.
+    if (!refresh_launch_authorization(session)) {
+      stream::session::graceful_stop(*stream_session);
+      respond(sock, session, &option, 403, "Forbidden", req->sequenceNumber, {});
+      return;
+    }
+    if (session.paired_client) {
+      // An edit made while the stream started may have missed it. Apply the
+      // record read just now; if an edit has meanwhile applied a newer one,
+      // its revision keeps this from overwriting it.
+      stream::session::update_device_info(*stream_session, session.paired_client->name, session.perm, session.paired_client->revision);
     }
 
     respond(sock, session, &option, 200, "OK", req->sequenceNumber, {});

@@ -32,9 +32,11 @@
 #include "globals.h"
 #include "http_listener.h"
 #include "httpcommon.h"
+#include "log_redaction.h"
 #include "logging.h"
 #include "network.h"
 #include "nvhttp.h"
+#include "paired_client_registry.h"
 #include "platform/common.h"
 #include "process.h"
 #include "rtsp.h"
@@ -230,6 +232,40 @@ namespace nvhttp {
   // server threads. Helpers can remove a session while the caller holds this.
   std::recursive_mutex pair_session_mutex;
   client_t client_root;
+  // Every HTTPS request re-resolves its client against client_root, from the
+  // GameStream and the Hestia API server threads, while the Web UI thread pairs,
+  // unpairs and edits devices. Each edit holds this across its change, the save
+  // and the reload, so concurrent edits can't interleave or save each other's
+  // half-finished state. Lock order: this, then http::state_file_mutex.
+  // Recursive: save_state() and reload_state() run inside edits.
+  std::recursive_mutex client_root_mutex;
+
+  /**
+   * @brief A revocation that the state file doesn't hold yet.
+   * @details Unpairing a device, or taking permissions or direct Internet access
+   * away from it, takes effect at once, but a failed save leaves the old record in
+   * the state file and a restart would bring it back. These are written to a
+   * journal beside the state file and applied over it when it is loaded, until a
+   * save succeeds.
+   */
+  struct pending_revocation_t {
+    /// Restrict every device, not one: written when the journal itself couldn't be read.
+    bool all_devices;
+    bool unpaired;
+    std::string uuid;
+    std::string cert;
+    PERM perm;
+    bool allow_direct_internet;
+  };
+  // Guarded by client_root_mutex.
+  std::vector<pending_revocation_t> pending_revocations;
+  // The revision given to the last published record. Guarded by client_root_mutex.
+  std::uint32_t registry_revision = 0;
+
+  /** @brief Give a record about to be published its revision. Caller holds client_root_mutex. */
+  void stamp_revision(crypto::named_cert_t &record) {
+    record.revision = ++registry_revision;
+  }
   std::atomic<uint32_t> session_id_counter;
 
   uint32_t launch_count() {
@@ -331,7 +367,10 @@ namespace nvhttp {
     return commands;
   }
 
-  void save_state() {
+  bool save_state() {
+    std::lock_guard client_lock {client_root_mutex};
+    std::lock_guard state_file_lock {http::state_file_mutex};
+
     nlohmann::json root = nlohmann::json::object();
     // If the state file exists, try to read it.
     if (fs::exists(config::nvhttp.file_state)) {
@@ -340,7 +379,7 @@ namespace nvhttp {
         in >> root;
       } catch (std::exception &e) {
         BOOST_LOG(error) << "Couldn't read "sv << config::nvhttp.file_state << ": "sv << e.what();
-        return;
+        return false;
       }
     }
 
@@ -367,7 +406,7 @@ namespace nvhttp {
         named_cert_node["display_mode"] = named_cert_p->display_mode;
         named_cert_node["perm"] = static_cast<uint32_t>(named_cert_p->perm);
         named_cert_node["enable_legacy_ordering"] = named_cert_p->enable_legacy_ordering;
-        named_cert_node["allow_direct_internet"] = named_cert_p->allow_direct_internet.load();
+        named_cert_node["allow_direct_internet"] = named_cert_p->allow_direct_internet;
         named_cert_node["allow_client_commands"] = named_cert_p->allow_client_commands;
         named_cert_node["always_use_virtual_display"] = named_cert_p->always_use_virtual_display;
 
@@ -395,16 +434,145 @@ namespace nvhttp {
 
     root["root"]["named_devices"] = named_cert_nodes;
 
+    std::string contents;
     try {
-      std::ofstream out(config::nvhttp.file_state);
-      out << root.dump(4);  // Pretty-print with an indent of 4 spaces.
+      contents = root.dump(4);  // Pretty-print with an indent of 4 spaces.
     } catch (std::exception &e) {
-      BOOST_LOG(error) << "Couldn't write "sv << config::nvhttp.file_state << ": "sv << e.what();
-      return;
+      BOOST_LOG(error) << "Couldn't serialize "sv << config::nvhttp.file_state << ": "sv << e.what();
+      return false;
+    }
+
+    // Replace the file atomically so a failed write can't truncate the paired devices.
+    if (!file_handler::write_file_atomic(config::nvhttp.file_state, contents)) {
+      BOOST_LOG(error) << "Couldn't write "sv << config::nvhttp.file_state;
+      return false;
+    }
+
+    return true;
+  }
+
+  std::string revocation_journal_path() {
+    return config::nvhttp.file_state + ".revocations";
+  }
+
+  std::vector<pending_revocation_t> read_revocation_journal() {
+    std::vector<pending_revocation_t> entries;
+    const auto path = revocation_journal_path();
+    if (!fs::exists(path)) {
+      return entries;
+    }
+    try {
+      std::ifstream in(path);
+      nlohmann::json journal;
+      in >> journal;
+      for (const auto &el : journal.at("revocations")) {
+        const auto type = el.at("type").get<std::string>();
+        if (type == "all_devices") {
+          entries.push_back({.all_devices = true, .unpaired = false, .uuid = {}, .cert = {}, .perm = PERM::_no, .allow_direct_internet = false});
+          continue;
+        }
+        if (type != "unpaired" && type != "restricted") {
+          throw std::runtime_error {"unknown revocation type: " + type};
+        }
+        entries.push_back({
+          .all_devices = false,
+          .unpaired = type == "unpaired",
+          .uuid = el.at("uuid").get<std::string>(),
+          .cert = el.at("cert").get<std::string>(),
+          .perm = static_cast<PERM>(el.value("perm", 0u)) & PERM::_all,
+          .allow_direct_internet = el.value("allow_direct_internet", false),
+        });
+      }
+    } catch (const std::exception &e) {
+      // An unreadable journal can't say which devices it was keeping out, so
+      // fail closed: every device loses every permission and direct Internet
+      // access, and the next save stores that. Devices stay listed, so their
+      // permissions can be granted again in the Web UI. The file is moved aside
+      // for inspection rather than removed by that save.
+      const auto aside = path + ".unreadable";
+      std::error_code ec;
+      fs::rename(path, aside, ec);
+      BOOST_LOG(error) << "Couldn't read "sv << path << ": "sv << e.what()
+                       << ". Every paired device's permissions are removed until they are granted again in the Web UI."sv;
+      if (ec) {
+        BOOST_LOG(error) << "Couldn't move it aside to "sv << aside << ": "sv << ec.message();
+      } else {
+        BOOST_LOG(error) << "The unreadable file is kept as "sv << aside;
+      }
+      entries.clear();
+      entries.push_back({.all_devices = true, .unpaired = false, .uuid = {}, .cert = {}, .perm = PERM::_no, .allow_direct_internet = false});
+    }
+    return entries;
+  }
+
+  /**
+   * @brief Write the pending revocations to the journal. Caller holds client_root_mutex.
+   */
+  bool write_revocation_journal() {
+    nlohmann::json entries = nlohmann::json::array();
+    for (const auto &entry : pending_revocations) {
+      nlohmann::json el;
+      if (entry.all_devices) {
+        el["type"] = "all_devices";
+        entries.push_back(el);
+        continue;
+      }
+      el["type"] = entry.unpaired ? "unpaired" : "restricted";
+      el["uuid"] = entry.uuid;
+      el["cert"] = entry.cert;
+      if (!entry.unpaired) {
+        el["perm"] = static_cast<uint32_t>(entry.perm);
+        el["allow_direct_internet"] = entry.allow_direct_internet;
+      }
+      entries.push_back(el);
+    }
+    nlohmann::json journal;
+    journal["revocations"] = entries;
+    if (!file_handler::write_file_atomic(revocation_journal_path(), journal.dump(4))) {
+      BOOST_LOG(error) << "Couldn't write "sv << revocation_journal_path()
+                       << "; the revocation is in effect now but a restart before the next successful save would undo it"sv;
+      return false;
+    }
+    return true;
+  }
+
+  /**
+   * @brief Apply revocations over records loaded from the state file.
+   * @details A revocation matches a record on its uuid and its certificate, or
+   * restricts every record when it is marked all_devices.
+   */
+  void apply_revocations(std::vector<p_named_cert_t> &devices, const std::vector<pending_revocation_t> &revocations) {
+    for (const auto &entry : revocations) {
+      for (auto it = devices.begin(); it != devices.end();) {
+        const auto &device = *it;
+        if (!entry.all_devices && (device->uuid != entry.uuid || device->cert != entry.cert)) {
+          ++it;
+          continue;
+        }
+        if (entry.unpaired) {
+          it = devices.erase(it);
+          continue;
+        }
+        auto restricted = std::make_shared<crypto::named_cert_t>(*device);
+        restricted->perm = restricted->perm & entry.perm;
+        restricted->allow_direct_internet = restricted->allow_direct_internet && entry.allow_direct_internet;
+        stamp_revision(*restricted);
+        *it = std::move(restricted);
+        ++it;
+      }
     }
   }
 
-  void load_state() {
+  /**
+   * @brief Replace client_root with the state file's contents.
+   * @param startup Read the revocation journal and apply it, as at startup.
+   * Reloads after a successful save skip it: the save already holds every
+   * revocation.
+   */
+  void load_state_impl(bool startup) {
+    std::lock_guard client_lock {client_root_mutex};
+    std::unique_lock state_file_lock {http::state_file_mutex};
+
     if (!fs::exists(config::nvhttp.file_state)) {
       BOOST_LOG(info) << "File "sv << config::nvhttp.file_state << " doesn't exist"sv;
       http::unique_id = uuid_util::uuid_t::generate().string();
@@ -436,6 +604,8 @@ namespace nvhttp {
       http::unique_id = http::uuid.string();
     }
 
+    state_file_lock.unlock();
+
     nlohmann::json root = tree["root"];
     client_t client;  // Local client to load into
 
@@ -454,6 +624,7 @@ namespace nvhttp {
             named_cert_p->enable_legacy_ordering = true;
             named_cert_p->allow_client_commands = true;
             named_cert_p->always_use_virtual_display = false;
+            stamp_revision(*named_cert_p);
             client.named_devices.emplace_back(named_cert_p);
           }
         }
@@ -476,35 +647,117 @@ namespace nvhttp {
         // Load command entries for "do" and "undo" keys.
         named_cert_p->do_cmds = extract_command_entries(el, "do");
         named_cert_p->undo_cmds = extract_command_entries(el, "undo");
+        stamp_revision(*named_cert_p);
         client.named_devices.emplace_back(named_cert_p);
       }
     }
 
-    // A pending RTSP launch may still hold a record from the old chain.
-    // Require a fresh authorized launch on WAN after its record is replaced.
-    for (const auto &device : client_root.named_devices) {
-      device->allow_direct_internet = false;
+    if (startup) {
+      pending_revocations = read_revocation_journal();
+      if (!pending_revocations.empty()) {
+        BOOST_LOG(warning) << "Applying "sv << pending_revocations.size()
+                           << " revocation(s) that the last run couldn't save"sv;
+      }
     }
-    cert_chain.clear();
-    for (auto &named_cert : client.named_devices) {
-      cert_chain.add(named_cert);
-    }
+    apply_revocations(client.named_devices, pending_revocations);
 
+    // Records are replaced, never edited, so a pending RTSP launch that holds an
+    // old one re-resolves it against this registry before it is admitted.
+    cert_chain.replace(client.named_devices);
     client_root = client;
   }
 
-  void add_authorized_client(const p_named_cert_t& named_cert_p) {
-    client_t &client = client_root;
-    client.named_devices.push_back(named_cert_p);
+  void load_state() {
+    load_state_impl(true);
+  }
+
+  void reload_state() {
+    load_state_impl(false);
+  }
+
+  /**
+   * @brief Save client_root, and drop the journal once the file holds everything.
+   * Caller holds client_root_mutex.
+   */
+  bool save_registry() {
+    if (!save_state()) {
+      return false;
+    }
+    pending_revocations.clear();
+    std::error_code ec;
+    fs::remove(revocation_journal_path(), ec);
+    if (ec) {
+      BOOST_LOG(warning) << "Couldn't remove "sv << revocation_journal_path() << ": "sv << ec.message();
+    }
+    return true;
+  }
+
+  /**
+   * @brief Keep revocations that a failed save didn't store. Caller holds client_root_mutex.
+   */
+  bool journal_revocations(std::vector<pending_revocation_t> entries) {
+    if (entries.empty()) {
+      return true;
+    }
+    pending_revocations.insert(pending_revocations.end(), std::make_move_iterator(entries.begin()), std::make_move_iterator(entries.end()));
+    return write_revocation_journal();
+  }
+
+  /**
+   * @brief Report a failed save, saying what happens to the change on a restart.
+   * @param revoked The change took something away and was journaled.
+   * @param journaled The journal holding it was written.
+   */
+  [[noreturn]] void throw_state_save_error(bool revoked, bool journaled) {
+    if (!revoked) {
+      throw state_save_error {"Couldn't save paired devices. The change is in effect now but will be lost on restart."};
+    }
+    if (journaled) {
+      throw state_save_error {"Couldn't save paired devices. The change is in effect now and stays in effect after a restart; saving is retried every 30 seconds."};
+    }
+    throw state_save_error {"Couldn't save paired devices or record the change for a restart. It is in effect now, but a restart before the next successful save would undo it."};
+  }
+
+  bool retry_pending_state_save() {
+    std::lock_guard client_lock {client_root_mutex};
+    if (pending_revocations.empty()) {
+      return true;
+    }
+    if (!save_registry()) {
+      return false;
+    }
+    BOOST_LOG(info) << "Saved the paired devices that an earlier save couldn't"sv;
+    reload_state();
+    return true;
+  }
+
+  bool add_authorized_client(std::shared_ptr<crypto::named_cert_t> new_cert_p) {
+    {
+      std::lock_guard client_lock {client_root_mutex};
+      // The first device paired with the server gets full permission. Decided
+      // here, under the lock, so two pairings at once can't both be first.
+      if (client_root.named_devices.empty()) {
+        new_cert_p->perm = PERM::_all;
+      }
+      stamp_revision(*new_cert_p);
+      const p_named_cert_t named_cert_p = new_cert_p;
+      client_root.named_devices.push_back(named_cert_p);
+
+      if (!config::sunshine.flags[config::flag::FRESH_STATE]) {
+        if (!save_registry()) {
+          // A pairing that can't be stored would silently disappear on restart. Refuse it.
+          std::erase(client_root.named_devices, named_cert_p);
+          return false;
+        }
+        reload_state();
+      }
+    }
 
 #if defined HERMES_TRAY && HERMES_TRAY >= 1
-    system_tray::update_tray_paired(named_cert_p->name);
+    system_tray::update_tray_paired(new_cert_p->name);
 #endif
 
-    if (!config::sunshine.flags[config::flag::FRESH_STATE]) {
-      save_state();
-      load_state();
-    }
+    return true;
   }
 
   std::shared_ptr<rtsp_stream::launch_session_t> make_launch_session(bool host_audio, bool input_only, const args_t &args, const crypto::named_cert_t* named_cert_p) {
@@ -792,12 +1045,8 @@ namespace nvhttp {
       }
       named_cert_p->cert = std::move(client.cert);
       named_cert_p->uuid = uuid_util::uuid_t::generate().string();
-      // If the device is the first one paired with the server, assign full permission.
-      if (client_root.named_devices.empty()) {
-        named_cert_p->perm = PERM::_all;
-      } else {
-        named_cert_p->perm = PERM::_default;
-      }
+      // add_authorized_client() raises this to full permission for the first device.
+      named_cert_p->perm = PERM::_default;
 
       named_cert_p->enable_legacy_ordering = true;
       named_cert_p->allow_client_commands = true;
@@ -805,7 +1054,10 @@ namespace nvhttp {
 
       // Keep sess alive until the single remove_session() below. Erasing it
       // here made that later cleanup dereference a destroyed map value.
-      add_authorized_client(named_cert_p);
+      if (!add_authorized_client(named_cert_p)) {
+        tree.put("root.paired", 0);
+        BOOST_LOG(error) << "Pairing refused: couldn't save the paired device"sv;
+      }
     } else {
       tree.put("root.paired", 0);
       BOOST_LOG(warning) << "Pair attempt failed due to same_hash: " << same_hash << ", verify: " << verify;
@@ -828,14 +1080,55 @@ namespace nvhttp {
     static auto constexpr to_string = "NONE"sv;
   };
 
-  inline crypto::named_cert_t* get_verified_cert(req_https_t request) {
-    return (crypto::named_cert_t*)request->userp.get();
+  inline const crypto::named_cert_t* get_verified_cert(req_https_t request) {
+    return request_client(request->userp).get();
+  }
+
+  void write_unauthorized(resp_https_t response, req_https_t request) {
+    pt::ptree tree;
+    tree.put("root.<xmlattr>.status_code"s, 401);
+    tree.put("root.<xmlattr>.query"s, request->path);
+    tree.put("root.<xmlattr>.status_message"s, "The client is not authorized. Certificate verification failed."s);
+    std::ostringstream data;
+    pt::write_xml(data, tree);
+    response->write(data.str());
+    response->close_connection_after_response = true;
+  }
+
+  /**
+   * @brief Authorize this request with the client's current registry record.
+   * @details The handshake verified the client once, and keep-alive carries that
+   * record to every later request on the connection. Swap it for the current one,
+   * so handlers see permission changes, and drop it once the device is unpaired,
+   * so the connection loses its authorization with it.
+   * @return False when the client is no longer paired.
+   */
+  bool refresh_verified_cert(const req_https_t &request) {
+    auto current = current_paired_client(get_verified_cert(request));
+    const bool paired = current != nullptr;
+    set_request_client(request->userp, std::move(current));
+    return paired;
+  }
+
+  template <class Handler>
+  auto require_paired_client(Handler handler) {
+    return [handler = std::move(handler)](resp_https_t response, req_https_t request) {
+      if (!refresh_verified_cert(request)) {
+        write_unauthorized(response, request);
+        return;
+      }
+      handler(response, request);
+    };
   }
 
   template <class Handler>
   auto require_paired_client_origin(Handler handler) {
     return [handler = std::move(handler)](resp_https_t response, req_https_t request) {
-      if (net::paired_client_origin_allowed(get_verified_cert(request)->allow_direct_internet.load(), request->remote_endpoint().address())) {
+      if (!refresh_verified_cert(request)) {
+        write_unauthorized(response, request);
+        return;
+      }
+      if (net::paired_client_origin_allowed(get_verified_cert(request)->allow_direct_internet, request->remote_endpoint().address())) {
         handler(response, request);
         return;
       }
@@ -858,13 +1151,13 @@ namespace nvhttp {
     BOOST_LOG(debug) << "DESTINATION :: "sv << request->path;
 
     for (auto &[name, val] : request->header) {
-      BOOST_LOG(debug) << name << " -- " << val;
+      BOOST_LOG(debug) << name << " -- " << http::log_value(name, val);
     }
 
     BOOST_LOG(debug) << " [--] "sv;
 
     for (auto &[name, val] : request->parse_query_string()) {
-      BOOST_LOG(debug) << name << " -- " << val;
+      BOOST_LOG(debug) << name << " -- " << http::log_value(name, val);
     }
 
     BOOST_LOG(debug) << " [--] "sv;
@@ -1227,7 +1520,7 @@ namespace nvhttp {
       tree.put("root.mac", platf::get_mac_address(net::addr_to_normalized_string(local_endpoint.address())));
 
       auto named_cert_p = get_verified_cert(request);
-      const bool origin_allowed = net::paired_client_origin_allowed(named_cert_p->allow_direct_internet.load(), request->remote_endpoint().address());
+      const bool origin_allowed = net::paired_client_origin_allowed(named_cert_p->allow_direct_internet, request->remote_endpoint().address());
       if (origin_allowed && !!(named_cert_p->perm & PERM::server_cmd)) {
         pt::ptree& root_node = tree.get_child("root");
 
@@ -1314,8 +1607,9 @@ namespace nvhttp {
 
   nlohmann::json get_all_clients() {
     nlohmann::json named_cert_nodes = nlohmann::json::array();
-    client_t &client = client_root;
     std::list<std::string> connected_uuids = rtsp_stream::get_all_session_uuids();
+    std::lock_guard client_lock {client_root_mutex};
+    client_t &client = client_root;
 
     for (auto &named_cert : client.named_devices) {
       nlohmann::json named_cert_node;
@@ -1324,7 +1618,7 @@ namespace nvhttp {
       named_cert_node["display_mode"] = named_cert->display_mode;
       named_cert_node["perm"] = static_cast<uint32_t>(named_cert->perm);
       named_cert_node["enable_legacy_ordering"] = named_cert->enable_legacy_ordering;
-      named_cert_node["allow_direct_internet"] = named_cert->allow_direct_internet.load();
+      named_cert_node["allow_direct_internet"] = named_cert->allow_direct_internet;
       named_cert_node["allow_client_commands"] = named_cert->allow_client_commands;
       named_cert_node["always_use_virtual_display"] = named_cert->always_use_virtual_display;
 
@@ -1630,7 +1924,7 @@ namespace nvhttp {
     }
     host_audio = util::from_view(get_arg(args, "localAudioPlayMode"));
     auto launch_session = make_launch_session(host_audio, is_input_only, args, named_cert_p);
-    launch_session->paired_client = std::static_pointer_cast<crypto::named_cert_t>(request->userp);
+    launch_session->paired_client = request_client(request->userp);
     launch_session->dolby_vision_game = requested_app && requested_app->dolby_vision_game;
     launch_session->game_hdr_mapping = requested_app && requested_app->game_hdr_mapping;
     const auto hestia_prepare = !is_input_only ? take_hestia_session_prepare(named_cert_p->uuid) : std::nullopt;
@@ -2016,7 +2310,7 @@ namespace nvhttp {
       host_audio = util::from_view(get_arg(args, "localAudioPlayMode"));
     }
     auto launch_session = make_launch_session(host_audio, false, args, named_cert_p);
-    launch_session->paired_client = std::static_pointer_cast<crypto::named_cert_t>(request->userp);
+    launch_session->paired_client = request_client(request->userp);
     const auto &apps = proc::proc.get_apps();
     const auto current_app = std::ranges::find(apps, std::to_string(current_appid), &proc::ctx_t::id);
     launch_session->dolby_vision_game = current_app != apps.end() && current_app->dolby_vision_game;
@@ -2420,6 +2714,14 @@ namespace nvhttp {
     return certificate != nullptr && cert_chain.verify(certificate, named_cert_out) == nullptr;
   }
 
+  p_named_cert_t current_paired_client(const crypto::named_cert_t *verified) {
+    if (!verified) {
+      return nullptr;
+    }
+    std::lock_guard client_lock {client_root_mutex};
+    return find_current_paired_client(client_root.named_devices, *verified);
+  }
+
   void store_hestia_session_prepare(const std::string &client_uuid, hestia_session_prepare_t prepare) {
     std::lock_guard lock(pending_hestia_session_prepares_mutex);
     pending_hestia_session_prepares[client_uuid] = {
@@ -2511,28 +2813,15 @@ namespace nvhttp {
       }
 
       verified = true;
-      req->userp = named_cert_p;
+      set_request_client(req->userp, named_cert_p);
 
       return true;
     };
 
-    https_server.on_verify_failed = [](resp_https_t resp, req_https_t req) {
-      pt::ptree tree;
-      auto g = util::fail_guard([&]() {
-        std::ostringstream data;
-
-        pt::write_xml(data, tree);
-        resp->write(data.str());
-        resp->close_connection_after_response = true;
-      });
-
-      tree.put("root.<xmlattr>.status_code"s, 401);
-      tree.put("root.<xmlattr>.query"s, req->path);
-      tree.put("root.<xmlattr>.status_message"s, "The client is not authorized. Certificate verification failed."s);
-    };
+    https_server.on_verify_failed = write_unauthorized;
 
     https_server.default_resource["GET"] = not_found<SunshineHTTPS>;
-    https_server.resource["^/serverinfo$"]["GET"] = serverinfo<SunshineHTTPS>;
+    https_server.resource["^/serverinfo$"]["GET"] = require_paired_client(serverinfo<SunshineHTTPS>);
     https_server.resource["^/pair$"]["GET"] = pair<SunshineHTTPS>;
     https_server.resource["^/applist$"]["GET"] = require_paired_client_origin(applist);
     https_server.resource["^/appasset$"]["GET"] = require_paired_client_origin(appasset);
@@ -2575,8 +2864,11 @@ namespace nvhttp {
     std::thread ssl {accept_and_run, &https_server};
     std::thread tcp {accept_and_run, &http_server};
 
-    // Wait for any event
-    shutdown_event->view();
+    // Wait for any event. Meanwhile, keep retrying a save that failed, so a
+    // revocation it held reaches the state file once the file is writable again.
+    while (!shutdown_event->view(30s)) {
+      retry_pending_state_save();
+    }
 
     {
       std::lock_guard lock {pair_session_mutex};
@@ -2604,16 +2896,49 @@ namespace nvhttp {
     return one_time_pin;
   }
 
+  /**
+   * @brief Withdraw what an unpaired device was still allowed to do.
+   * @details Its HTTPS connections lose their authorization on their next request.
+   * A launch waiting for its RTSP handshake would still be admitted from a local
+   * address, and a stream already running keeps going, so end both here.
+   */
+  void revoke_unpaired_device(const std::string &uuid) {
+    rtsp_stream::cancel_pending_launch(uuid);
+    clear_hestia_session_prepare(uuid);
+    rtsp_stream::stop_device_sessions(uuid, false);
+  }
+
   void
   erase_all_clients() {
-    for (const auto &device : client_root.named_devices) {
-      device->allow_direct_internet = false;
+    std::vector<std::string> removed;
+    bool saved;
+    bool journaled = true;
+    {
+      std::lock_guard client_lock {client_root_mutex};
+      std::vector<pending_revocation_t> revocations;
+      for (const auto &device : client_root.named_devices) {
+        removed.push_back(device->uuid);
+        revocations.push_back({.all_devices = false, .unpaired = true, .uuid = device->uuid, .cert = device->cert, .perm = PERM {}, .allow_direct_internet = false});
+      }
+      client_root = client_t {};
+      cert_chain.clear();
+
+      saved = save_registry();
+      if (saved) {
+        reload_state();
+      } else {
+        // Don't reload the old file: that would restore the removed devices.
+        journaled = journal_revocations(std::move(revocations));
+      }
     }
-    client_t client;
-    client_root = client;
-    cert_chain.clear();
-    save_state();
-    load_state();
+
+    for (const auto &uuid : removed) {
+      revoke_unpaired_device(uuid);
+    }
+
+    if (!saved) {
+      throw_state_save_error(true, journaled);
+    }
   }
 
   void stop_session(stream::session_t& session, bool graceful) {
@@ -2633,17 +2958,13 @@ namespace nvhttp {
     return false;
   }
 
-  void update_session_info(stream::session_t& session, const std::string& name, const crypto::PERM newPerm) {
-    stream::session::update_device_info(session, name, newPerm);
+  void update_session_info(stream::session_t& session, const std::string& name, const crypto::PERM newPerm, std::uint32_t revision) {
+    stream::session::update_device_info(session, name, newPerm, revision);
   }
 
-  bool find_and_udpate_session_info(const std::string& uuid, const std::string& name, const crypto::PERM newPerm) {
-    auto session = rtsp_stream::find_session(uuid);
-    if (session) {
-      update_session_info(*session, name, newPerm);
-      return true;
-    }
-    return false;
+  bool find_and_udpate_session_info(const std::string& uuid, const std::string& name, const crypto::PERM newPerm, std::uint32_t revision) {
+    // A device can stream more than once at a time; update every stream.
+    return rtsp_stream::update_device_sessions(uuid, name, newPerm, revision) > 0;
   }
 
   bool update_device_info(
@@ -2658,57 +2979,125 @@ namespace nvhttp {
     const bool always_use_virtual_display,
     std::optional<bool> allow_direct_internet
   ) {
-    find_and_udpate_session_info(uuid, name, newPerm);
-
-    client_t &client = client_root;
-    auto it = client.named_devices.begin();
-    for (; it != client.named_devices.end(); ++it) {
-      auto named_cert_p = *it;
-      if (named_cert_p->uuid == uuid) {
-        named_cert_p->name = name;
-        named_cert_p->display_mode = display_mode;
-        named_cert_p->perm = newPerm;
-        named_cert_p->do_cmds = do_cmds;
-        named_cert_p->undo_cmds = undo_cmds;
-        named_cert_p->enable_legacy_ordering = enable_legacy_ordering;
-        named_cert_p->allow_client_commands = allow_client_commands;
-        named_cert_p->always_use_virtual_display = always_use_virtual_display;
-        if (allow_direct_internet.has_value()) {
-          named_cert_p->allow_direct_internet = *allow_direct_internet;
-        }
-        save_state();
-        return true;
+    bool saved;
+    bool internet_revoked = false;
+    bool perm_revoked = false;
+    bool journaled = true;
+    std::string applied_name;
+    PERM applied_perm;
+    std::uint32_t applied_revision;
+    {
+      std::lock_guard client_lock {client_root_mutex};
+      auto it = std::find_if(client_root.named_devices.begin(), client_root.named_devices.end(), [&](const auto &device) {
+        return device->uuid == uuid;
+      });
+      if (it == client_root.named_devices.end()) {
+        return false;
       }
+
+      // Publish a new record rather than editing the one other threads hold.
+      const auto old_cert_p = *it;
+      auto new_cert_p = std::make_shared<crypto::named_cert_t>(*old_cert_p);
+      new_cert_p->name = name;
+      new_cert_p->display_mode = display_mode;
+      new_cert_p->perm = newPerm;
+      new_cert_p->do_cmds = do_cmds;
+      new_cert_p->undo_cmds = undo_cmds;
+      new_cert_p->enable_legacy_ordering = enable_legacy_ordering;
+      new_cert_p->allow_client_commands = allow_client_commands;
+      new_cert_p->always_use_virtual_display = always_use_virtual_display;
+      if (allow_direct_internet.has_value()) {
+        new_cert_p->allow_direct_internet = *allow_direct_internet;
+      }
+      internet_revoked = old_cert_p->allow_direct_internet && !new_cert_p->allow_direct_internet;
+      perm_revoked = (static_cast<uint32_t>(old_cert_p->perm) & ~static_cast<uint32_t>(newPerm)) != 0;
+
+      stamp_revision(*new_cert_p);
+      *it = new_cert_p;
+      cert_chain.replace(client_root.named_devices);
+
+      saved = save_registry();
+      if (saved) {
+        reload_state();
+      } else if (internet_revoked || perm_revoked) {
+        journaled = journal_revocations({{
+          .all_devices = false,
+          .unpaired = false,
+          .uuid = new_cert_p->uuid,
+          .cert = new_cert_p->cert,
+          .perm = new_cert_p->perm,
+          .allow_direct_internet = new_cert_p->allow_direct_internet,
+        }});
+      }
+
+      // What the device's streams should now carry: the record as it stands
+      // after the save and reload, with the revision that orders it.
+      p_named_cert_t applied = new_cert_p;
+      for (const auto &device : client_root.named_devices) {
+        if (device->uuid == uuid) {
+          applied = device;
+          break;
+        }
+      }
+      applied_name = applied->name;
+      applied_perm = applied->perm;
+      applied_revision = applied->revision;
     }
 
-    return false;
+    // New HTTPS requests and pending RTSP launches re-resolve the record, so
+    // they already see the change. Running streams take the new permissions;
+    // one running over the Internet ends if that access was taken away. The
+    // device's local streams are left alone.
+    find_and_udpate_session_info(uuid, applied_name, applied_perm, applied_revision);
+    if (internet_revoked) {
+      rtsp_stream::stop_device_sessions(uuid, true);
+    }
+
+    if (!saved) {
+      throw_state_save_error(internet_revoked || perm_revoked, journaled);
+    }
+
+    return true;
   }
 
   bool unpair_client(const std::string_view uuid) {
     bool removed = false;
-    client_t &client = client_root;
-    for (auto it = client.named_devices.begin(); it != client.named_devices.end();) {
-      if ((*it)->uuid == uuid) {
-        (*it)->allow_direct_internet = false;
-        it = client.named_devices.erase(it);
-        removed = true;
+    bool none_left = false;
+    bool saved;
+    bool journaled = true;
+    {
+      std::lock_guard client_lock {client_root_mutex};
+      std::vector<pending_revocation_t> revocations;
+      for (auto it = client_root.named_devices.begin(); it != client_root.named_devices.end();) {
+        if ((*it)->uuid == uuid) {
+          revocations.push_back({.all_devices = false, .unpaired = true, .uuid = (*it)->uuid, .cert = (*it)->cert, .perm = PERM {}, .allow_direct_internet = false});
+          it = client_root.named_devices.erase(it);
+          removed = true;
+        } else {
+          ++it;
+        }
+      }
+      cert_chain.replace(client_root.named_devices);
+
+      saved = save_registry();
+      if (saved) {
+        reload_state();
       } else {
-        ++it;
+        // Don't reload the old file: that would restore the removed device.
+        journaled = journal_revocations(std::move(revocations));
+      }
+      none_left = client_root.named_devices.empty();
+    }
+
+    if (removed) {
+      revoke_unpaired_device(std::string {uuid});
+      if (none_left) {
+        proc::proc.terminate();
       }
     }
 
-    save_state();
-    load_state();
-
-    if (removed) {
-      auto session = rtsp_stream::find_session(uuid);
-      if (session) {
-        stop_session(*session, true);
-      }
-
-      if (client.named_devices.empty()) {
-        proc::proc.terminate();
-      }
+    if (!saved) {
+      throw_state_save_error(removed, journaled);
     }
 
     return removed;

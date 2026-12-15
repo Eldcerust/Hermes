@@ -99,3 +99,31 @@ TEST(FileHandlerTests, ReadMissingFileTest) {
   const auto filename = SunshineEnvironment::artifact_directory / "non-existing-file.txt";
   EXPECT_EQ(file_handler::read_file(filename.c_str()), "");
 }
+
+TEST(FileHandlerTests, WriteFileAtomicReplacesContentsWithPrivateMode) {
+  const auto directory = SunshineEnvironment::artifact_directory / "atomic";
+  std::filesystem::create_directories(directory);
+  const auto filename = directory / "state.json";
+
+  // An existing, more permissive file is replaced, not rewritten in place.
+  {
+    std::ofstream file(filename);
+    file << "old contents that are longer than the new ones";
+  }
+  std::filesystem::permissions(filename, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write | std::filesystem::perms::group_read | std::filesystem::perms::others_read);
+
+  ASSERT_TRUE(file_handler::write_file_atomic(filename.string(), "{\"new\": true}"));
+  EXPECT_EQ(file_handler::read_file(filename.c_str()), "{\"new\": true}");
+
+  const auto perms = std::filesystem::status(filename).permissions();
+  EXPECT_EQ(perms & std::filesystem::perms::all, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write);
+
+  // No temporary files are left behind.
+  EXPECT_EQ(std::distance(std::filesystem::directory_iterator(directory), std::filesystem::directory_iterator {}), 1);
+}
+
+TEST(FileHandlerTests, WriteFileAtomicFailureLeavesNothingBehind) {
+  const auto filename = SunshineEnvironment::artifact_directory / "missing-directory" / "state.json";
+  EXPECT_FALSE(file_handler::write_file_atomic(filename.string(), "contents"));
+  EXPECT_FALSE(std::filesystem::exists(filename.parent_path()));
+}

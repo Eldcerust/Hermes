@@ -6,6 +6,8 @@
 
 // standard includes
 #include <string>
+#include <string_view>
+#include <sys/types.h>
 
 /**
  * @brief Responsible for file handling functions.
@@ -51,4 +53,20 @@ namespace file_handler {
    * @examples_end
    */
   int write_file(const char *path, const std::string_view &contents);
+
+  /**
+   * @brief Replace a file atomically.
+   *
+   * The contents are written to a temporary file in the same directory, synced to
+   * disk and renamed over the destination, so readers and a crash at any point see
+   * either the complete old file or the complete new one.
+   * @param path The path of the file.
+   * @param contents The contents to write.
+   * @param mode Permission bits of the new file (default: owner read/write only).
+   * @return `true` on success. On failure the destination is left untouched.
+   * @examples
+   * bool saved = write_file_atomic("path/to/file", "file contents");
+   * @examples_end
+   */
+  bool write_file_atomic(const std::string &path, std::string_view contents, mode_t mode = 0600);
 }  // namespace file_handler
