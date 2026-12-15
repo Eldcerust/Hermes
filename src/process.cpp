@@ -410,7 +410,9 @@ namespace proc {
 
     std::optional<platf::desktop_steam::client_t> find_desktop_steam() {
       const char *home = std::getenv("HOME");
-      return platf::desktop_steam::find("/proc", ::getuid(), std::string {home ? home : ""} + "/.steam/steam.pid", read_proc_line(getpid(), "cgroup"));
+      std::error_code ec;
+      const auto own_mount_ns = std::filesystem::read_symlink("/proc/self/ns/mnt", ec);
+      return platf::desktop_steam::find("/proc", ::getuid(), std::string {home ? home : ""} + "/.steam/steam.pid", read_proc_line(getpid(), "cgroup"), ec ? std::string {} : own_mount_ns.string());
     }
 
     /**

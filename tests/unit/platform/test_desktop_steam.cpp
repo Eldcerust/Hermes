@@ -29,13 +29,17 @@ namespace {
       fs::remove_all(root);
     }
 
-    void process(int pid, const std::string &comm, const std::string &exe, uid_t uid, const std::string &cgroup = "0::/user.slice/app.slice/steam.scope", bool flatpak_info = false) {
+    void process(int pid, const std::string &comm, const std::string &exe, uid_t uid, const std::string &cgroup = "0::/user.slice/app.slice/steam.scope", bool flatpak_info = false, const std::string &mount_ns = {}) {
       const auto entry = proc / std::to_string(pid);
       fs::create_directories(entry / "root");
       std::ofstream {entry / "comm"} << comm << '\n';
       std::ofstream {entry / "status"} << "Name:\t" << comm << "\nUid:\t" << uid << '\t' << uid << '\t' << uid << '\t' << uid << '\n';
       std::ofstream {entry / "cgroup"} << cgroup << '\n';
       fs::create_symlink(exe, entry / "exe");
+      if (!mount_ns.empty()) {
+        fs::create_directories(entry / "ns");
+        fs::create_symlink(mount_ns, entry / "ns" / "mnt");
+      }
       if (flatpak_info) {
         std::ofstream {entry / "root" / ".flatpak-info"} << "[Application]\nname=com.valvesoftware.Steam\n";
       }
@@ -103,6 +107,22 @@ TEST_F(FakeProc, ASteamUnderHermesOwnServiceIsNotTheDesktops) {
   const std::string own = "0::/user.slice/user@1000.service/app.slice/hermes.service";
   process(4400, "steam", "/home/u/.local/share/Steam/ubuntu12_32/steam", 1000, own + "/session");
   EXPECT_FALSE(find(proc, 1000, pid_file(4400), own));
+}
+
+TEST_F(FakeProc, AnIsolatedSessionsSteamIsNotTheDesktops) {
+  const std::string own = "0::/user.slice/user@1000.service/app.slice/hermes.service";
+  process(4400, "steam", "/home/u/.local/share/Steam/ubuntu12_32/steam", 1000, own + "/session", false, "mnt:[4026533171]");
+  EXPECT_FALSE(find(proc, 1000, pid_file(4400), own, "mnt:[4026531832]"));
+}
+
+TEST_F(FakeProc, ASteamHermesStartedOnTheHostIsTheDesktops) {
+  // Steam Big Picture starts Steam with setsid: it stays in hermes.service,
+  // in the host's mount namespace, after the stream.
+  const std::string own = "0::/user.slice/user@1000.service/app.slice/hermes.service";
+  process(4400, "steam", "/home/u/.local/share/Steam/ubuntu12_32/steam", 1000, own, false, "mnt:[4026531832]");
+  const auto client = find(proc, 1000, pid_file(4400), own, "mnt:[4026531832]");
+  ASSERT_TRUE(client);
+  EXPECT_EQ(client->pid, 4400);
 }
 
 TEST_F(FakeProc, NoSteamNoClient) {
