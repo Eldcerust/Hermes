@@ -8,6 +8,7 @@
 #include <atomic>
 #include <bitset>
 #include <deque>
+#include <cstdio>
 #include <limits>
 #include <list>
 #include <mutex>
@@ -17,6 +18,7 @@
 // lib includes
 #include <boost/pointer_cast.hpp>
 #include <dlfcn.h>
+#include <drm_fourcc.h>
 #include <vulkan/vulkan.h>
 
 extern "C" {
@@ -51,6 +53,7 @@ extern "C" {
 
 #include "platform/linux/misc.h"
 #include "platform/linux/vulkan_encode_queue.h"
+#include "platform/linux/vulkan_rgb_input.h"
 
 
 using namespace std::literals;
@@ -1026,7 +1029,7 @@ namespace video {
     }
 
     AVDictionary *options = nullptr;
-    if (encode_device->vulkan_dma_buf_input) {
+    if (encode_device->vulkan_dma_buf_input && !encode_device->vulkan_external_queue) {
       av_dict_set(&options, "device_extensions", VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME, 0);
     }
     const auto free_options = util::fail_guard([&] { av_dict_free(&options); });
@@ -1057,6 +1060,86 @@ namespace video {
     }
     BOOST_LOG(debug) << "Vulkan Video encoder GPU: "sv << properties.deviceName;
     return device;
+  }
+
+  std::optional<platf::vulkan::capture_options_t> vulkan_capture_options() {
+    platf::avcodec_encode_device_t probe;
+    auto device = vulkan_init_device(&probe);
+    if (!device.has_left()) {
+      return std::nullopt;
+    }
+    const auto *context = reinterpret_cast<const AVHWDeviceContext *>(device.left()->data);
+    const auto *vk = static_cast<const AVVulkanDeviceContext *>(context->hwctx);
+    const auto enumerate = reinterpret_cast<PFN_vkEnumerateDeviceExtensionProperties>(
+      vk->get_proc_addr(vk->inst, "vkEnumerateDeviceExtensionProperties"));
+    const auto properties = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(
+      vk->get_proc_addr(vk->inst, "vkGetPhysicalDeviceProperties2"));
+    const auto format_properties = reinterpret_cast<PFN_vkGetPhysicalDeviceFormatProperties2>(
+      vk->get_proc_addr(vk->inst, "vkGetPhysicalDeviceFormatProperties2"));
+    if (!enumerate || !properties || !format_properties) {
+      return std::nullopt;
+    }
+    std::uint32_t count {};
+    if (enumerate(vk->phys_dev, nullptr, &count, nullptr) != VK_SUCCESS) {
+      return std::nullopt;
+    }
+    std::vector<VkExtensionProperties> extensions(count);
+    if (enumerate(vk->phys_dev, nullptr, &count, extensions.data()) != VK_SUCCESS) {
+      return std::nullopt;
+    }
+    const auto supports = [&](std::string_view name) {
+      return std::ranges::any_of(extensions, [&](const auto &extension) { return name == extension.extensionName; });
+    };
+    if (!supports(VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME) ||
+        !supports(VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME)) {
+      return std::nullopt;
+    }
+
+    VkPhysicalDeviceDrmPropertiesEXT drm {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRM_PROPERTIES_EXT};
+    VkPhysicalDevicePCIBusInfoPropertiesEXT pci {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT};
+    const bool has_pci = supports(VK_EXT_PCI_BUS_INFO_EXTENSION_NAME);
+    VkPhysicalDeviceDriverProperties driver {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+    if (supports(VK_EXT_PHYSICAL_DEVICE_DRM_EXTENSION_NAME)) {
+      driver.pNext = &drm;
+      if (has_pci) drm.pNext = &pci;
+    } else if (has_pci) {
+      driver.pNext = &pci;
+    }
+    VkPhysicalDeviceProperties2 gpu {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &driver};
+    properties(vk->phys_dev, &gpu);
+    const bool foreign = supports(VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME);
+    if ((!drm.hasRender && !has_pci) || (!foreign && driver.driverID != VK_DRIVER_ID_NVIDIA_PROPRIETARY)) {
+      return std::nullopt;
+    }
+
+    VkDrmFormatModifierPropertiesListEXT list {VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT};
+    VkFormatProperties2 format {VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2, &list};
+    format_properties(vk->phys_dev, VK_FORMAT_B8G8R8A8_UNORM, &format);
+    const auto capacity = list.drmFormatModifierCount;
+    std::vector<VkDrmFormatModifierPropertiesEXT> modifiers(capacity);
+    list.pDrmFormatModifierProperties = modifiers.data();
+    format_properties(vk->phys_dev, VK_FORMAT_B8G8R8A8_UNORM, &format);
+    platf::vulkan::capture_options_t options;
+    options.sync = foreign ? platf::vulkan::capture_sync_t::leased_foreign : platf::vulkan::capture_sync_t::leased_external;
+    if (drm.hasRender) {
+      options.render_node = "/dev/dri/renderD" + std::to_string(drm.renderMinor);
+    } else {
+      char node[80] {};
+      std::snprintf(node, sizeof(node), "/dev/dri/by-path/pci-%04x:%02x:%02x.%x-render",
+                    pci.pciDomain, pci.pciBus, pci.pciDevice, pci.pciFunction);
+      options.render_node = node;
+    }
+    for (std::uint32_t i = 0; i < std::min(capacity, list.drmFormatModifierCount); ++i) {
+      const auto &modifier = modifiers[i];
+      if (modifier.drmFormatModifier != DRM_FORMAT_MOD_INVALID && modifier.drmFormatModifierPlaneCount <= 4 &&
+          (modifier.drmFormatModifierTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)) {
+        options.modifiers.push_back(modifier.drmFormatModifier);
+      }
+    }
+    if (options.modifiers.empty()) {
+      return std::nullopt;
+    }
+    return options;
   }
 
   // With the stream bitrate set, FFmpeg prefers VBR when the driver supports it.
@@ -1979,7 +2062,7 @@ namespace video {
     auto colorspace = encode_device->colorspace;
     if (vulkan_encoder && !config.encoder_probe) {
       if (!encode_device->vulkan_dma_buf_input) {
-        BOOST_LOG(error) << "Live Vulkan Video requires the Hermes-KMS GPU DMA-BUF input."sv;
+        BOOST_LOG(error) << "Live Vulkan Video requires a supported GPU DMA-BUF input."sv;
         return nullptr;
       }
       if (disp->is_hdr() && !colorspace_is_hdr(colorspace)) {
@@ -3557,7 +3640,7 @@ namespace video {
       return capture_readiness_status_e::failed;
     }
     if (&encoder == &vulkan) {
-      BOOST_LOG(debug) << "Vulkan capture check: converting the first Hermes-KMS frame"sv;
+      BOOST_LOG(debug) << "Vulkan capture check: converting the first live DMA-BUF frame"sv;
     }
     if (session->convert(frame)) {
       failure = "A frame from " + label + " could not be imported or converted on the " + std::string {encoder.name} + " encoder's GPU";

@@ -4,6 +4,9 @@
 #include <array>
 #include <cstdint>
 #include <memory>
+#include <optional>
+#include <string>
+#include <vector>
 
 extern "C" {
 #include <libavutil/hwcontext.h>
@@ -16,7 +19,15 @@ namespace platf {
 }
 
 namespace platf::vulkan {
-  std::unique_ptr<avcodec_encode_device_t> make_encode_device(int width, int height, bool ten_bit);
+  enum class capture_sync_t { amdgpu_reservation, leased_foreign, leased_external };
+
+  struct capture_options_t {
+    std::string render_node;
+    std::vector<std::uint64_t> modifiers;
+    capture_sync_t sync;
+  };
+
+  std::unique_ptr<avcodec_encode_device_t> make_encode_device(int width, int height, bool ten_bit, capture_sync_t sync = capture_sync_t::amdgpu_reservation);
   std::shared_ptr<img_t> make_dummy_image(int width, int height);
   struct scanout_t {
     std::array<int, 4> fds;
@@ -30,7 +41,7 @@ namespace platf::vulkan {
   /// Copies converted planes into FFmpeg's encoder image using the same Vulkan device.
   class rgb_input_t {
   public:
-    explicit rgb_input_t(AVFrame &frame);
+    explicit rgb_input_t(AVFrame &frame, capture_sync_t sync = capture_sync_t::amdgpu_reservation);
     ~rgb_input_t();
 
     VkResult init();
@@ -44,4 +55,8 @@ namespace platf::vulkan {
     struct state_t;
     std::unique_ptr<state_t> state;
   };
+}
+
+namespace video {
+  std::optional<platf::vulkan::capture_options_t> vulkan_capture_options();
 }

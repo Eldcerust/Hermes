@@ -13,6 +13,7 @@ include_dirs = [
     "../../.toolchain/fedora/usr/include",
     "../../.toolchain/fedora/usr/include/pipewire-0.3",
     "../../.toolchain/fedora/usr/include/spa-0.2",
+    "../../.toolchain/fedora/usr/include/libdrm",
 ]
 cxxflags = ["-pthread"]
 ldflags = ["-pthread"]
@@ -24,7 +25,7 @@ kind = "lib"
 hermes-build-support = { path = "../build-support" }
 
 [runtime]
-libraries = ["wayland-client", "../../.toolchain/fedora/usr/lib64/libpipewire-0.3.so"]
+libraries = ["wayland-client", "drm", "../../.toolchain/fedora/usr/lib64/libpipewire-0.3.so"]
 link_library_dirs = ["../../.toolchain/fedora/usr/lib64"]
 
 # Preserve the transport library's GNU C++26 language mode.

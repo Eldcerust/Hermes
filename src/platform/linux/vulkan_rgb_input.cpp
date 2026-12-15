@@ -8,6 +8,7 @@
 #include <fcntl.h>
 #include <limits>
 #include <memory>
+#include <poll.h>
 #include <string>
 #include <string_view>
 #include <sys/ioctl.h>
@@ -18,6 +19,7 @@
 #include <amdgpu_drm.h>
 #include <drm_fourcc.h>
 #include <linux/dma-buf.h>
+#include <linux/sync_file.h>
 #include <xf86drm.h>
 
 #include "hermes_vulkan_nv12.h"
@@ -127,12 +129,14 @@ namespace platf::vulkan {
   }
 
   struct rgb_input_t::state_t {
-    explicit state_t(AVFrame &frame):
+    explicit state_t(AVFrame &frame, capture_sync_t sync):
         frames {*reinterpret_cast<AVHWFramesContext *>(frame.hw_frames_ctx->data)},
         format {*static_cast<AVVulkanFramesContext *>(frames.hwctx)},
         vk {*static_cast<AVVulkanDeviceContext *>(frames.device_ctx->hwctx)},
         width {static_cast<std::uint32_t>(frame.width)}, height {static_cast<std::uint32_t>(frame.height)},
         target_family {reinterpret_cast<const AVVkFrame *>(frame.data[0])->queue_family[0]},
+        use_reservation {sync == capture_sync_t::amdgpu_reservation},
+        source_family {sync == capture_sync_t::leased_external ? VK_QUEUE_FAMILY_EXTERNAL : VK_QUEUE_FAMILY_FOREIGN_EXT},
         ten_bit {frames.sw_format == AV_PIX_FMT_P010},
         row_width {ten_bit ? width : (width + 3u) & ~3u},
         luma_bytes {VkDeviceSize {row_width} * height * (ten_bit ? 2u : 1u)} {
@@ -257,11 +261,14 @@ namespace platf::vulkan {
       }
 
       for (auto name : {VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME, VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME,
-                        VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME, VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME,
-                        VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME}) {
+                        VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME}) {
         if (!extension_enabled(vk, name)) {
           return VK_ERROR_EXTENSION_NOT_PRESENT;
         }
+      }
+      if ((source_family == VK_QUEUE_FAMILY_FOREIGN_EXT && !extension_enabled(vk, VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME)) ||
+          (use_reservation && !extension_enabled(vk, VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME))) {
+        return VK_ERROR_EXTENSION_NOT_PRESENT;
       }
       for (int i = 0; i < vk.nb_qf; ++i) {
         const auto family = static_cast<std::uint32_t>(vk.qf[i].idx);
@@ -388,7 +395,7 @@ namespace platf::vulkan {
       // amdgpu takes the buffer reservation lock during submit. It waits on
       // implicit dependencies and attaches the job fence before execution.
       // The separate sync-file export alone cannot provide this atomicity.
-      if (!uses_implicit_sync(source.fds[0])) return VK_ERROR_INCOMPATIBLE_DRIVER;
+      if (use_reservation && !uses_implicit_sync(source.fds[0])) return VK_ERROR_INCOMPATIBLE_DRIVER;
 
       VkPhysicalDeviceImageDrmFormatModifierInfoEXT modifier_query {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT};
       modifier_query.drmFormatModifier = source.modifier;
@@ -466,6 +473,28 @@ namespace platf::vulkan {
       result = vkCreateImageView(vk.act_dev, &view, vk.alloc, &input.view);
       if (result != VK_SUCCESS) return result;
 
+      if (!use_reservation) {
+        // The compositor retains the buffer until the consumer signals
+        // release. Wait on its acquire fence even on drivers without SYNC_FD
+        // semaphore support, without mapping or copying the raw pixels.
+        pollfd producer {source.producer_fence, POLLIN, 0};
+        const int status = poll(&producer, 1, 500);
+        if (status == 0) return VK_TIMEOUT;
+        if (status < 0 || !(producer.revents & POLLIN) || (producer.revents & (POLLERR | POLLNVAL))) {
+          return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+        }
+        // Readiness also covers fences signalled with a producer error.
+        sync_file_info fence_info {};
+        int info_status;
+        do {
+          info_status = ioctl(producer.fd, SYNC_IOC_FILE_INFO, &fence_info);
+        } while (info_status == -1 && errno == EINTR);
+        if (info_status == -1 || fence_info.status != 1) {
+          return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+        }
+        return VK_SUCCESS;
+      }
+
       VkSemaphoreCreateInfo sem {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
       result = vkCreateSemaphore(vk.act_dev, &sem, vk.alloc, &input.producer);
       if (result != VK_SUCCESS) return result;
@@ -505,7 +534,7 @@ namespace platf::vulkan {
       VkImageMemoryBarrier acquire {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
       acquire.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
       acquire.oldLayout = acquire.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-      acquire.srcQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT;
+      acquire.srcQueueFamilyIndex = source_family;
       acquire.dstQueueFamilyIndex = queue_family;
       acquire.image = input.image;
       acquire.subresourceRange = color_range;
@@ -621,8 +650,8 @@ namespace platf::vulkan {
         const VkSemaphore signals[] {target.sem[0], input.completion};
         const VkPipelineStageFlags stages[] {VK_PIPELINE_STAGE_TRANSFER_BIT, scanout_acquire_stage};
         VkTimelineSemaphoreSubmitInfo values {VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
-        values.waitSemaphoreValueCount = source ? 2 : 1;
-        values.signalSemaphoreValueCount = source ? 2 : 1;
+        values.waitSemaphoreValueCount = source && use_reservation ? 2 : 1;
+        values.signalSemaphoreValueCount = source && use_reservation ? 2 : 1;
         values.pWaitSemaphoreValues = wait_values;
         values.pSignalSemaphoreValues = signal_values;
         VkSubmitInfo submit {VK_STRUCTURE_TYPE_SUBMIT_INFO};
@@ -646,7 +675,7 @@ namespace platf::vulkan {
       }
 
       bool published = true;
-      if (source) {
+      if (source && use_reservation) {
         const auto get_sync_fd = device_function<PFN_vkGetSemaphoreFdKHR>(vk, "vkGetSemaphoreFdKHR");
         VkSemaphoreGetFdInfoKHR done {VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR};
         done.semaphore = input.completion;
@@ -665,6 +694,8 @@ namespace platf::vulkan {
     AVVulkanFramesContext &format;
     const AVVulkanDeviceContext &vk;
     const std::uint32_t width, height, target_family;
+    const bool use_reservation;
+    const std::uint32_t source_family;
     const bool ten_bit;
     const std::uint32_t row_width;
     const VkDeviceSize luma_bytes;
@@ -688,7 +719,7 @@ namespace platf::vulkan {
     VkPipeline pipeline {};
   };
 
-  rgb_input_t::rgb_input_t(AVFrame &frame): state {std::make_unique<state_t>(frame)} {}
+  rgb_input_t::rgb_input_t(AVFrame &frame, capture_sync_t sync): state {std::make_unique<state_t>(frame, sync)} {}
   rgb_input_t::~rgb_input_t() = default;
 
   VkResult rgb_input_t::init() {

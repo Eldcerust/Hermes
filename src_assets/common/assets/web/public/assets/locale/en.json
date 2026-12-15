@@ -321,7 +321,7 @@
         "encoder_desc": "Force a specific encoder, otherwise Hermes will select the best available option. Note: If you specify a hardware encoder on Windows, it must match the GPU where the display is connected.",
         "encoder_software": "Software",
         "encoder_vulkan": "Vulkan (beta)",
-        "encoder_vulkan_desc": "Test SDR streaming on a local network. Live Vulkan encoding requires a Vulkan-enabled FFmpeg build, a matching Hermes-KMS virtual output, and the AMD Mesa Vulkan driver with implicit DMA-BUF synchronization. Autodetect can use another encoder if Vulkan cannot start. Reference loss recovers with a keyframe.",
+        "encoder_vulkan_desc": "Test SDR streaming on a local network with a Vulkan-enabled FFmpeg build. Use a matching AMD Mesa Hermes-KMS output or a private KWin desktop with explicit PipeWire DMA-BUF synchronization on the encode GPU. Autodetect can use another encoder if Vulkan cannot start. Reference loss recovers with a keyframe.",
         "envvar_compatibility_mode": "ENVVAR compatibility mode",
         "envvar_compatibility_mode_desc": "Enable compatibility mode for environment variables. This will modify the behavior of certain environment variables to be more compatible with older tools.",
         "external_ip": "External IP",

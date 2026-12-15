@@ -2361,9 +2361,11 @@ namespace platf {
 
     class hermes_vulkan_encode_device_t final: public avcodec_encode_device_t {
     public:
-      hermes_vulkan_encode_device_t(int width, int height, bool ten_bit): width {width}, height {height} {
+      hermes_vulkan_encode_device_t(int width, int height, bool ten_bit, vulkan::capture_sync_t sync):
+          width {width}, height {height}, sync {sync} {
         data = this;
         vulkan_dma_buf_input = true;
+        vulkan_external_queue = sync == vulkan::capture_sync_t::leased_external;
         if (ten_bit) {
           host_input_format = AV_PIX_FMT_X2RGB10LE;
         }
@@ -2377,13 +2379,13 @@ namespace platf {
       int set_frame(AVFrame *next_frame, AVBufferRef *hw_frames_ctx) override {
         frame = next_frame;
         if (!hw_frames_ctx || frame->width != width || frame->height != height) {
-          BOOST_LOG(error) << "Vulkan Video requires an unscaled, matching Hermes-KMS mode."sv;
+          BOOST_LOG(error) << "Vulkan Video requires an unscaled, matching capture mode."sv;
           return -1;
         }
         if (av_hwframe_get_buffer(hw_frames_ctx, frame, 0) < 0) {
           return -1;
         }
-        input = std::make_unique<vulkan::rgb_input_t>(*frame);
+        input = std::make_unique<vulkan::rgb_input_t>(*frame, sync);
         if (const auto result = input->init(); result != VK_SUCCESS) {
           BOOST_LOG(error) << "Could not initialize Vulkan DMA-BUF conversion: "sv << static_cast<int>(result);
           return -1;
@@ -2434,7 +2436,7 @@ namespace platf {
           return -1;
         }
         if (result != VK_SUCCESS) {
-          BOOST_LOG(error) << "Vulkan Hermes-KMS image conversion failed: "sv << static_cast<int>(result);
+          BOOST_LOG(error) << "Vulkan DMA-BUF image conversion failed: "sv << static_cast<int>(result);
           return -1;
         }
         return 0;
@@ -2442,6 +2444,7 @@ namespace platf {
 
     private:
       int width, height;
+      vulkan::capture_sync_t sync;
       std::array<float, 12> matrix {};
       std::unique_ptr<vulkan::rgb_input_t> input;
     };
@@ -2561,7 +2564,7 @@ namespace platf {
 
       std::unique_ptr<avcodec_encode_device_t> make_avcodec_encode_device(pix_fmt_e pix_fmt) override {
         if (mem_type == mem_type_e::vulkan) {
-          return std::make_unique<hermes_vulkan_encode_device_t>(width, height, hermes_ten_bit_format(source_fourcc));
+          return vulkan::make_encode_device(width, height, hermes_ten_bit_format(source_fourcc));
         }
 #ifdef HERMES_BUILD_VAAPI
         if (mem_type == mem_type_e::vaapi) {
@@ -3188,8 +3191,8 @@ namespace platf {
 
   }  // namespace kms
 
-  std::unique_ptr<avcodec_encode_device_t> vulkan::make_encode_device(int width, int height, bool ten_bit) {
-    return std::make_unique<kms::hermes_vulkan_encode_device_t>(width, height, ten_bit);
+  std::unique_ptr<avcodec_encode_device_t> vulkan::make_encode_device(int width, int height, bool ten_bit, capture_sync_t sync) {
+    return std::make_unique<kms::hermes_vulkan_encode_device_t>(width, height, ten_bit, sync);
   }
 
   std::shared_ptr<img_t> vulkan::make_dummy_image(int width, int height) {

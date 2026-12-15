@@ -1669,18 +1669,6 @@ std::string get_local_ip_for_gateway() {
   }
 
   std::shared_ptr<display_t> display(mem_type_e hwdevice_type, const std::string &display_name, const video::config_t &config) {
-    if (hwdevice_type == mem_type_e::vulkan) {
-#ifdef HERMES_BUILD_DRM
-      if (VDISPLAY::isHermesKmsDisplay(display_name) && config.kwin_wayland_socket.empty() && config.kwin_pipewire_socket.empty()) {
-        return kms_display(hwdevice_type, display_name, config);
-      }
-#endif
-      if (config.encoder_probe && display_name.empty()) {
-        return encoder_probe_display(hwdevice_type, config);
-      }
-      BOOST_LOG(error) << "Live Vulkan Video capture requires a Hermes-KMS virtual output."sv;
-      return nullptr;
-    }
     if (!config.kwin_wayland_socket.empty() || !config.kwin_pipewire_socket.empty()) {
       if (config.kwin_wayland_socket.empty() || config.kwin_pipewire_socket.empty()) {
         BOOST_LOG(error) << "Incomplete private KWin endpoint; refusing host capture";
@@ -1692,6 +1680,18 @@ std::string get_local_ip_for_gateway() {
       BOOST_LOG(error) << "Private KWin capture support was not built; refusing host capture";
       return nullptr;
 #endif
+    }
+    if (hwdevice_type == mem_type_e::vulkan) {
+#ifdef HERMES_BUILD_DRM
+      if (VDISPLAY::isHermesKmsDisplay(display_name)) {
+        return kms_display(hwdevice_type, display_name, config);
+      }
+#endif
+      if (config.encoder_probe && display_name.empty()) {
+        return encoder_probe_display(hwdevice_type, config);
+      }
+      BOOST_LOG(error) << "Live Vulkan Video capture requires a Hermes-KMS output or private KWin DMA-BUF capture."sv;
+      return nullptr;
     }
 
 #ifdef HERMES_BUILD_WAYLAND
