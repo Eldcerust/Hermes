@@ -385,6 +385,12 @@ namespace platf {
     std::uint16_t game_hdr_output_peak_nits {};
     virtual ~encode_device_t() = default;
 
+    /**
+     * @brief Prepare `img` for the encoder.
+     * @return 0 when converted; a negative value on failure; a positive value
+     *         when the frame is not ready yet and the previous one should be
+     *         encoded again.
+     */
     virtual int convert(platf::img_t &img) = 0;
 
     video::sunshine_colorspace_t colorspace;

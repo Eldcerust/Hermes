@@ -2817,18 +2817,24 @@ namespace video {
             continue;
           }
 
-          if (session->convert(*img)) {
+          const int converted = session->convert(*img);
+          if (converted < 0) {
             BOOST_LOG(error) << "Could not convert image"sv;
             break;
           }
 
-          if (time_diff < frame_variation_threshold) {
-            *frame_timestamp = encode_frame_timestamp;
+          if (converted > 0) {
+            // Not ready: encode the previous picture again, as on a timeout.
+            frame_timestamp.reset();
           } else {
-            encode_frame_timestamp = current_timestamp;
-          }
+            if (time_diff < frame_variation_threshold) {
+              *frame_timestamp = encode_frame_timestamp;
+            } else {
+              encode_frame_timestamp = current_timestamp;
+            }
 
-          encode_frame_timestamp += encode_frame_threshold;
+            encode_frame_timestamp += encode_frame_threshold;
+          }
         } else if (!images->running()) {
           break;
         }
@@ -3083,7 +3089,8 @@ namespace video {
             ctx->idr_events->pop();
           }
 
-          if (frame_captured && pos->session->convert(*img)) {
+          const int converted = frame_captured ? pos->session->convert(*img) : 0;
+          if (converted < 0) {
             BOOST_LOG(error) << "Could not convert image"sv;
             ctx->shutdown_event->raise(true);
 
@@ -3091,7 +3098,8 @@ namespace video {
           }
 
           std::optional<std::chrono::steady_clock::time_point> frame_timestamp;
-          if (img) {
+          // A frame that was not ready encodes the previous picture again.
+          if (img && converted == 0) {
             frame_timestamp = img->frame_timestamp;
           }
 

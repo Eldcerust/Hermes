@@ -171,7 +171,16 @@ namespace platf::kwin {
     }
 
 #if PW_CHECK_VERSION(1, 2, 0)
-    std::shared_ptr<dma_buf_frame_t> read_dma_buf(spa_buffer &buffer) {
+    /**
+     * @brief Retain a DMA-BUF frame and its explicit synchronization.
+     *
+     * `skipped` is set for a buffer that carries no picture: the compositor
+     * marks a cursor-only update corrupted. Its release point is still
+     * signalled after its acquire point once the returned frame is dropped,
+     * so the compositor can reuse the buffer.
+     */
+    std::shared_ptr<dma_buf_frame_t> read_dma_buf(spa_buffer &buffer, bool &skipped) {
+      skipped = false;
       if (buffer.n_datas < 3 || buffer.n_datas > 6) {
         return {};
       }
@@ -183,18 +192,23 @@ namespace platf::kwin {
       const auto valid_fd = [](const spa_data &data) {
         return data.fd >= 0 && data.fd <= std::numeric_limits<int>::max();
       };
+      const bool corrupted = std::any_of(buffer.datas, buffer.datas + count, [](const spa_data &plane) {
+        return plane.chunk && (plane.chunk->flags & SPA_CHUNK_FLAG_CORRUPTED);
+      });
       if (!timeline || !timeline->acquire_point || timeline->release_point <= timeline->acquire_point ||
           acquire.type != SPA_DATA_SyncObj || release.type != SPA_DATA_SyncObj ||
           !valid_fd(acquire) || !valid_fd(release)) {
+        // Without its timeline there is nothing to release for a skipped buffer.
+        skipped = corrupted;
         return {};
       }
       auto frame = std::make_shared<dma_buf_frame_t>();
       frame->drm = drm;
       frame->modifier = format.modifier;
-      for (std::uint32_t i = 0; i < count; ++i) {
+      for (std::uint32_t i = 0; !corrupted && i < count; ++i) {
         const auto &plane = buffer.datas[i];
         if (plane.type != SPA_DATA_DmaBuf || !valid_fd(plane) || plane.mapoffset || !plane.chunk ||
-            plane.chunk->stride <= 0 || (plane.chunk->flags & SPA_CHUNK_FLAG_CORRUPTED)) {
+            plane.chunk->stride <= 0) {
           return {};
         }
         frame->fds[i] = fcntl(static_cast<int>(plane.fd), F_DUPFD_CLOEXEC, 0);
@@ -210,6 +224,14 @@ namespace platf::kwin {
       }
       frame->acquire_point = timeline->acquire_point;
       frame->release_point = timeline->release_point;
+      if (corrupted) {
+  #ifdef SPA_META_SYNC_TIMELINE_UNSCHEDULED_RELEASE
+        timeline->flags &= ~SPA_META_SYNC_TIMELINE_UNSCHEDULED_RELEASE;
+  #endif
+        frame->release_required = true;
+        skipped = true;
+        return frame;
+      }
       std::uint32_t sync {};
       if (drmSyncobjCreate(drm->fd, 0, &sync) != 0) {
         return {};
@@ -239,7 +261,16 @@ namespace platf::kwin {
       if (self.format_ready && spa && self.drm) {
 #if PW_CHECK_VERSION(1, 2, 0)
         try {
-          self.latest.dma_buf = self.read_dma_buf(*spa);
+          bool skipped = false;
+          auto frame = self.read_dma_buf(*spa, skipped);
+          if (skipped) {
+            // No new picture (a cursor-only update). Dropping the frame
+            // releases the buffer once the compositor's work is done.
+            frame.reset();
+            pw_stream_queue_buffer(self.stream, buffer);
+            return;
+          }
+          self.latest.dma_buf = std::move(frame);
           valid = static_cast<bool>(self.latest.dma_buf);
         } catch (...) {
           self.fail("Could not retain the private DMA-BUF frame");
@@ -247,8 +278,12 @@ namespace platf::kwin {
 #endif
       } else if (self.format_ready && spa && spa->n_datas == 1) {
         const auto &plane = spa->datas[0];
-        if ((plane.type == SPA_DATA_MemFd || plane.type == SPA_DATA_MemPtr) && plane.chunk &&
-            !(plane.chunk->flags & SPA_CHUNK_FLAG_CORRUPTED)) {
+        if (plane.chunk && (plane.chunk->flags & SPA_CHUNK_FLAG_CORRUPTED)) {
+          // No new picture (a cursor-only update): keep the previous one.
+          pw_stream_queue_buffer(self.stream, buffer);
+          return;
+        }
+        if ((plane.type == SPA_DATA_MemFd || plane.type == SPA_DATA_MemPtr) && plane.chunk) {
           try {
             valid = copy_bgrx(self.latest.bgrx, plane.data, plane.maxsize, plane.chunk->offset, plane.chunk->size, plane.chunk->stride, self.width, self.height);
           } catch (...) {
