@@ -1248,8 +1248,9 @@ namespace video {
    * @param dev_type The encoder device type used for display lookup.
    * @param display_names The list of display names to repopulate.
    * @param current_display_index The current display index or -1 if not yet known.
+   * @return False when enumeration found no displays and the previous list was kept.
    */
-  void refresh_displays(platf::mem_type_e dev_type, std::vector<std::string> &display_names, int &current_display_index, std::string &preferred_display_name) {
+  bool refresh_displays(platf::mem_type_e dev_type, std::vector<std::string> &display_names, int &current_display_index, std::string &preferred_display_name) {
     // It is possible that the output name may be empty even if it wasn't before (device disconnected) or vice-versa
     const auto output_name { display_device::map_output_name(config::video.output_name) };
     std::string current_display_name = preferred_display_name;
@@ -1267,7 +1268,7 @@ namespace video {
     if (display_names.empty() && !old_display_names.empty()) {
       BOOST_LOG(error) << "No displays were found after reenumeration!"sv;
       display_names = std::move(old_display_names);
-      return;
+      return false;
     } else if (display_names.empty()) {
       display_names.emplace_back(output_name);
     }
@@ -1284,7 +1285,7 @@ namespace video {
       for (int x = 0; x < display_names.size(); ++x) {
         if (display_names[x] == current_display_name) {
           current_display_index = x;
-          return;
+          return true;
         }
       }
 
@@ -1294,15 +1295,49 @@ namespace video {
       for (int x = 0; x < display_names.size(); ++x) {
         if (display_names[x] == output_name) {
           current_display_index = x;
-          return;
+          return true;
         }
+      }
+    }
+    return true;
+  }
+
+  /**
+   * @brief Give a display that vanished during a stream a moment to come back.
+   * @details Monitors can drop off the link and return a few seconds later: a
+   * DisplayPort monitor coming out of deep sleep may fail its first link
+   * training and reconnect. Falling back to the first display at once would
+   * move the stream to another screen. Only runs once @p name has actually
+   * gone missing, so a display that stays costs nothing.
+   * @param listed What the caller's refresh_displays() returned. False means
+   * enumeration found nothing and @p display_names is the stale list, so a
+   * name in it does not mean the display is still there.
+   * @param keep_waiting Returns false once nobody needs the display any more,
+   * or the user has picked another display.
+   */
+  void wait_for_display(platf::mem_type_e dev_type, std::vector<std::string> &display_names, int &display_p, const std::string &name, bool listed, const std::function<bool()> &keep_waiting) {
+    const auto present = [&]() {
+      return display_p >= 0 && display_p < (int) display_names.size() && display_names[display_p] == name;
+    };
+    if (name.empty() || (listed && present())) {
+      return;
+    }
+
+    BOOST_LOG(info) << "Display ["sv << name << "] went away; giving it up to 10 seconds to come back."sv;
+    const auto deadline = std::chrono::steady_clock::now() + 10s;
+    while (keep_waiting() && std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(500ms);
+      std::string preferred = name;
+      if (refresh_displays(dev_type, display_names, display_p, preferred) && present()) {
+        BOOST_LOG(info) << "Display ["sv << name << "] is back."sv;
+        return;
       }
     }
   }
 
-  void refresh_displays(platf::mem_type_e dev_type, std::vector<std::string> &display_names, int &current_display_index) {
+  bool refresh_displays(platf::mem_type_e dev_type, std::vector<std::string> &display_names, int &current_display_index) {
     static std::string empty_str = "";
-    refresh_displays(dev_type, display_names, current_display_index, empty_str);
+    return refresh_displays(dev_type, display_names, current_display_index, empty_str);
   }
 
   void captureThread(
@@ -1546,7 +1581,11 @@ namespace video {
 
               // Refresh display names since a display removal might have caused the reinitialization
               if (!session_scoped_display) {
-                refresh_displays(encoder.platform_formats->dev_type, display_names, display_p, proc::proc.display_name);
+                const auto listed = refresh_displays(encoder.platform_formats->dev_type, display_names, display_p, proc::proc.display_name);
+                wait_for_display(encoder.platform_formats->dev_type, display_names, display_p, proc::proc.display_name, listed, [&]() {
+                  // A display the user switched to ends the wait for the old one.
+                  return capture_ctx_queue->running() && !switch_display_event->peek();
+                });
 
                 // Process any pending display switch with the new list of displays
                 if (switch_display_event->peek()) {
@@ -2875,7 +2914,12 @@ namespace video {
 
     while (encode_session_ctx_queue.running()) {
       // Refresh display names since a display removal might have caused the reinitialization
-      refresh_displays(encoder.platform_formats->dev_type, display_names, display_p);
+      const auto streamed_display = display_p >= 0 && display_p < (int) display_names.size() ? display_names[display_p] : std::string {};
+      const auto listed = refresh_displays(encoder.platform_formats->dev_type, display_names, display_p);
+      wait_for_display(encoder.platform_formats->dev_type, display_names, display_p, streamed_display, listed, [&]() {
+        // A display the user switched to ends the wait for the old one.
+        return encode_session_ctx_queue.running() && !switch_display_event->peek();
+      });
 
       // Process any pending display switch with the new list of displays
       if (switch_display_event->peek()) {
