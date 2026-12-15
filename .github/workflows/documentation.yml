@@ -54,6 +54,9 @@ jobs:
           DOXYGEN_VERSION: '1.18.0'
           DOXYGEN_SHA256: 14fa81bdc34171edb5f1f02b1d60e74802f0439b77fa44e592565d517d72df90
         run: |
+          # GitHub's Ubuntu images list packages.microsoft.com, which now refuses
+          # apt with 403 and fails the whole update. Nothing here needs it.
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
           sudo apt-get update
           sudo apt-get install --yes --no-install-recommends graphviz libtinfo6
           archive="$RUNNER_TEMP/doxygen.tar.gz"

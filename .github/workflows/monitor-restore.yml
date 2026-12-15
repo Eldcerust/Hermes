@@ -25,6 +25,9 @@ jobs:
       - uses: actions/checkout@v7.0.1
       - name: Install GCC 14 and Ninja
         run: |
+          # GitHub's Ubuntu images list packages.microsoft.com, which now refuses
+          # apt with 403 and fails the whole update. Nothing here needs it.
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends curl g++-14 ninja-build
       - name: Prepare mcpp with the runner toolchain

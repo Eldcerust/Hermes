@@ -49,6 +49,9 @@ jobs:
           git -C third-party/moonlight-common-c submodule update --init --depth 1 enet
       - name: Install build dependencies
         run: |
+          # GitHub's Ubuntu images list packages.microsoft.com, which now refuses
+          # apt with 403 and fails the whole update. Nothing here needs it.
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
           sudo apt-get update
           sudo apt-get install -y g++-14 ninja-build libboost-log-dev libboost-system-dev nlohmann-json3-dev
       - name: Prepare mcpp with the runner toolchain
