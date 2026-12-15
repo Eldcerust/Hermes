@@ -264,6 +264,7 @@ namespace wl {
      * @return 0 on success, -1 on failure.
      */
     int init(const char *display_name = nullptr);
+    bool init_from_fd(int fd);
 
     // Roundtrip with Wayland connection
     void roundtrip();
@@ -305,6 +306,7 @@ namespace wl {
    *         compositor did not say or the protocol is too old.
    */
   std::string compositor_render_node(display_t &display, zwp_linux_dmabuf_v1 *dmabuf_interface);
+  std::string private_compositor_render_node(const std::string &socket);
 
   /**
    * @brief Size of a head in the compositor's logical coordinates, the wlr

@@ -34,6 +34,7 @@
 // local includes
 #include "graphics.h"
 #include "misc.h"
+#include "session_socket.h"
 #include "src/config.h"
 #include "src/logging.h"
 #include "src/platform/common.h"
@@ -128,6 +129,11 @@ namespace wl {
     BOOST_LOG(info) << "Found display ["sv << display_name << ']';
 
     return 0;
+  }
+
+  bool display_t::init_from_fd(int fd) {
+    display_internal.reset(wl_display_connect_to_fd(fd));
+    return static_cast<bool>(display_internal);
   }
 
   void display_t::roundtrip() {
@@ -817,7 +823,7 @@ namespace wl {
     }
   }  // namespace
 
-  std::string compositor_render_node(display_t &display, zwp_linux_dmabuf_v1 *dmabuf_interface) {
+  static std::string read_compositor_render_node(display_t &display, zwp_linux_dmabuf_v1 *dmabuf_interface, bool bounded) {
     if (!display.get() || !dmabuf_interface) {
       return {};
     }
@@ -830,10 +836,19 @@ namespace wl {
     feedback_ctx_t ctx;
     auto feedback = zwp_linux_dmabuf_v1_get_default_feedback(dmabuf_interface);
     zwp_linux_dmabuf_feedback_v1_add_listener(feedback, &feedback_listener, &ctx);
-    auto roundtrip = wl_display_roundtrip(display.get());
+    if (bounded) {
+      const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+      while (!ctx.done && std::chrono::steady_clock::now() < deadline) {
+        if (!display.dispatch(std::chrono::milliseconds(25)) && display.connection_error()) {
+          break;
+        }
+      }
+    } else {
+      display.roundtrip();
+    }
     zwp_linux_dmabuf_feedback_v1_destroy(feedback);
 
-    if (roundtrip < 0) {
+    if (display.connection_error()) {
       BOOST_LOG(warning) << "Wayland connection failed while reading linux-dmabuf feedback"sv;
       return {};
     }
@@ -850,6 +865,46 @@ namespace wl {
     if (!node.empty()) {
       BOOST_LOG(info) << "The compositor renders on "sv << node << " (linux-dmabuf feedback)"sv;
     }
+    return node;
+  }
+
+  std::string compositor_render_node(display_t &display, zwp_linux_dmabuf_v1 *dmabuf_interface) {
+    return read_compositor_render_node(display, dmabuf_interface, false);
+  }
+
+  std::string private_compositor_render_node(const std::string &socket) {
+    std::string error;
+    const int fd = platf::kwin::connect_session_socket(socket, error);
+    display_t display;
+    if (fd < 0 || !display.init_from_fd(fd)) {
+      return {};
+    }
+    zwp_linux_dmabuf_v1 *dmabuf {};
+    static const wl_registry_listener listener {
+      [](void *data, wl_registry *registry, std::uint32_t id, const char *name, std::uint32_t version) {
+        auto &interface = *static_cast<zwp_linux_dmabuf_v1 **>(data);
+        if (!interface && !std::strcmp(name, zwp_linux_dmabuf_v1_interface.name) &&
+            version >= ZWP_LINUX_DMABUF_V1_GET_DEFAULT_FEEDBACK_SINCE_VERSION) {
+          interface = static_cast<zwp_linux_dmabuf_v1 *>(wl_registry_bind(
+            registry, id, &zwp_linux_dmabuf_v1_interface, ZWP_LINUX_DMABUF_V1_GET_DEFAULT_FEEDBACK_SINCE_VERSION));
+        }
+      },
+      [](void *, wl_registry *, std::uint32_t) {}
+    };
+    const auto registry = display.registry();
+    wl_registry_add_listener(registry, &listener, &dmabuf);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    while (!dmabuf && std::chrono::steady_clock::now() < deadline) {
+      if (!display.dispatch(std::chrono::milliseconds(25)) && display.connection_error()) {
+        break;
+      }
+    }
+    wl_registry_destroy(registry);
+    if (!dmabuf) {
+      return {};
+    }
+    auto node = read_compositor_render_node(display, dmabuf, true);
+    zwp_linux_dmabuf_v1_destroy(dmabuf);
     return node;
   }
 

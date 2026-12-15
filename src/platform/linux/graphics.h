@@ -5,6 +5,7 @@
 #pragma once
 
 // standard includes
+#include <memory>
 #include <optional>
 #include <string_view>
 
@@ -293,9 +294,12 @@ namespace egl {
           sd.fds[x] = -1;
         }
       }
+      source_lease.reset();
     }
 
     int producer_fence {-1};
+    // Keeps the capture source's buffer from being reused while a GPU copy may still read it.
+    std::shared_ptr<void> source_lease;
     bool cursor_premultiplied {false};
     surface_descriptor_t sd;
 

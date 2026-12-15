@@ -3029,14 +3029,25 @@ Select **Vulkan (beta)** under **Advanced → Encoder**, or set
 allow fallback during encoder capability checks. Forcing Vulkan makes an
 unsupported encoder or live capture configuration fail visibly.
 
-Live Vulkan Video uses the dedicated Hermes-KMS virtual display. Select a
-virtual output mode that matches the stream size. Capture, RGB-to-YUV
-conversion and encoding use DMA-BUF and Vulkan on the GPU. The test path
+Live Vulkan Video uses the dedicated Hermes-KMS virtual display or the
+private KWin SDR screencast. Select an output mode that matches the stream
+size. Capture, RGB-to-YUV conversion and encoding use DMA-BUF and Vulkan
+on the GPU. The Hermes-KMS scanout path
 requires the AMD Mesa Vulkan driver (RADV) with encode support for the
 requested codec, compatible DRM format modifiers and external memory and
 semaphore support. The scanout needs an implicitly synchronized DMA-BUF so
 AMDGPU can wait on the compositor's writes and register the conversion
-fence with the buffer reservation during GPU submission. Start with SDR.
+fence with the buffer reservation during GPU submission.
+
+On a private KWin desktop, the SDR screencast negotiates a compatible
+DMA-BUF modifier and a PipeWire acquire/release timeline. KWin and the
+Vulkan encoder must use the same verified render GPU. Hermes waits for
+the acquire fence and signals release after GPU conversion completes.
+This path needs a PipeWire build with explicit sync support and a
+compositor that supplies it. On hybrid NVIDIA hosts, select the NVIDIA
+adapter explicitly when testing this path.
+
+Start with SDR.
 Experimental HDR10 requires an active full-range 10-bit PQ scanout and
 HEVC Main10 or AV1 10-bit encode support. Separate cursor planes, scaling, HDR10+ and
 Dolby Vision are outside the Vulkan beta. A client can use its ordinary

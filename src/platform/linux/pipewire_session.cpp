@@ -7,11 +7,49 @@
 #include "session_socket.h"
 
 #include <cerrno>
+#include <algorithm>
+#include <atomic>
+#include <fcntl.h>
+#include <limits>
 #include <mutex>
 #include <pipewire/pipewire.h>
 #include <spa/param/video/format-utils.h>
+#include <unistd.h>
+#include <xf86drm.h>
 
 namespace platf::kwin {
+  struct dma_buf_device_t {
+    int fd {-1};
+    std::atomic_bool release_failed {};
+
+    ~dma_buf_device_t() {
+      if (fd >= 0) close(fd);
+    }
+  };
+
+  dma_buf_frame_t::~dma_buf_frame_t() {
+    // The last owner drops this only after all conversion reads completed.
+    // A skipped frame still inherits the producer's acquire dependency.
+    if (release_required &&
+        drmSyncobjTransfer(drm->fd, release_handle, release_point, acquire_handle, acquire_point, 0) != 0) {
+      drm->release_failed = true;
+    }
+    if (release_handle && release_handle != acquire_handle) {
+      drmSyncobjDestroy(drm->fd, release_handle);
+    }
+    if (acquire_handle) {
+      drmSyncobjDestroy(drm->fd, acquire_handle);
+    }
+    if (producer_fence >= 0) {
+      close(producer_fence);
+    }
+    for (int fd : fds) {
+      if (fd >= 0) {
+        close(fd);
+      }
+    }
+  }
+
   struct video_receiver_t::impl_t {
     pw_thread_loop *loop {};
     pw_context *context {};
@@ -29,6 +67,8 @@ namespace platf::kwin {
     bool streaming {};
     std::string failure;
     frame_t latest;
+    std::shared_ptr<dma_buf_device_t> drm;
+    std::vector<std::uint64_t> modifiers;
 
     ~impl_t() {
       if (started) {
@@ -96,6 +136,32 @@ namespace platf::kwin {
       self.format_ready = true;
       std::uint8_t buffer[512];
       spa_pod_builder builder = SPA_POD_BUILDER_INIT(buffer, sizeof(buffer));
+#if PW_CHECK_VERSION(1, 2, 0)
+      if (self.drm) {
+        if (!spa_pod_find_prop(param, nullptr, SPA_FORMAT_VIDEO_modifier) ||
+            std::ranges::find(self.modifiers, format.modifier) == self.modifiers.end()) {
+          self.fail("Private capture did not negotiate a compatible DMA-BUF modifier");
+          return;
+        }
+        spa_pod_frame object {};
+        spa_pod_builder_push_object(&builder, &object, SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers);
+        spa_pod_builder_add(&builder, SPA_PARAM_BUFFERS_dataType, SPA_POD_CHOICE_FLAGS_Int(1 << SPA_DATA_DmaBuf), 0);
+        spa_pod_builder_prop(&builder, SPA_PARAM_BUFFERS_metaType, SPA_POD_PROP_FLAG_MANDATORY);
+        spa_pod_builder_int(&builder, 1 << SPA_META_SyncTimeline);
+        const spa_pod *params[] = {
+          static_cast<const spa_pod *>(spa_pod_builder_pop(&builder, &object)),
+          static_cast<const spa_pod *>(spa_pod_builder_add_object(
+            &builder, SPA_TYPE_OBJECT_ParamMeta, SPA_PARAM_Meta,
+            SPA_PARAM_META_type, SPA_POD_Id(SPA_META_SyncTimeline),
+            SPA_PARAM_META_size, SPA_POD_Int(sizeof(spa_meta_sync_timeline))
+          )),
+        };
+        if (pw_stream_update_params(self.stream, params, 2) < 0) {
+          self.fail("Could not negotiate explicit synchronization for private DMA-BUF capture");
+        }
+        return;
+      }
+#endif
       const spa_pod *params[] = {
         static_cast<const spa_pod *>(spa_pod_builder_add_object(&builder, SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers, SPA_PARAM_BUFFERS_dataType, SPA_POD_CHOICE_FLAGS_Int((1 << SPA_DATA_MemFd) | (1 << SPA_DATA_MemPtr)))),
       };
@@ -103,6 +169,64 @@ namespace platf::kwin {
         self.fail("Could not negotiate mapped private capture buffers");
       }
     }
+
+#if PW_CHECK_VERSION(1, 2, 0)
+    std::shared_ptr<dma_buf_frame_t> read_dma_buf(spa_buffer &buffer) {
+      if (buffer.n_datas < 3 || buffer.n_datas > 6) {
+        return {};
+      }
+      auto *timeline = static_cast<spa_meta_sync_timeline *>(
+        spa_buffer_find_meta_data(&buffer, SPA_META_SyncTimeline, sizeof(spa_meta_sync_timeline)));
+      const auto count = buffer.n_datas - 2;
+      const auto &acquire = buffer.datas[count];
+      const auto &release = buffer.datas[count + 1];
+      const auto valid_fd = [](const spa_data &data) {
+        return data.fd >= 0 && data.fd <= std::numeric_limits<int>::max();
+      };
+      if (!timeline || !timeline->acquire_point || timeline->release_point <= timeline->acquire_point ||
+          acquire.type != SPA_DATA_SyncObj || release.type != SPA_DATA_SyncObj ||
+          !valid_fd(acquire) || !valid_fd(release)) {
+        return {};
+      }
+      auto frame = std::make_shared<dma_buf_frame_t>();
+      frame->drm = drm;
+      frame->modifier = format.modifier;
+      for (std::uint32_t i = 0; i < count; ++i) {
+        const auto &plane = buffer.datas[i];
+        if (plane.type != SPA_DATA_DmaBuf || !valid_fd(plane) || plane.mapoffset || !plane.chunk ||
+            plane.chunk->stride <= 0 || (plane.chunk->flags & SPA_CHUNK_FLAG_CORRUPTED)) {
+          return {};
+        }
+        frame->fds[i] = fcntl(static_cast<int>(plane.fd), F_DUPFD_CLOEXEC, 0);
+        if (frame->fds[i] < 0) {
+          return {};
+        }
+        frame->pitches[i] = plane.chunk->stride;
+        frame->offsets[i] = plane.chunk->offset;
+      }
+      if (drmSyncobjFDToHandle(drm->fd, static_cast<int>(acquire.fd), &frame->acquire_handle) != 0 ||
+          drmSyncobjFDToHandle(drm->fd, static_cast<int>(release.fd), &frame->release_handle) != 0) {
+        return {};
+      }
+      frame->acquire_point = timeline->acquire_point;
+      frame->release_point = timeline->release_point;
+      std::uint32_t sync {};
+      if (drmSyncobjCreate(drm->fd, 0, &sync) != 0) {
+        return {};
+      }
+      const bool ready = drmSyncobjTransfer(drm->fd, sync, 0, frame->acquire_handle, frame->acquire_point, 0) == 0 &&
+                         drmSyncobjExportSyncFile(drm->fd, sync, &frame->producer_fence) == 0;
+      drmSyncobjDestroy(drm->fd, sync);
+      if (!ready) {
+        return {};
+      }
+  #ifdef SPA_META_SYNC_TIMELINE_UNSCHEDULED_RELEASE
+      timeline->flags &= ~SPA_META_SYNC_TIMELINE_UNSCHEDULED_RELEASE;
+  #endif
+      frame->release_required = true;
+      return frame;
+    }
+#endif
 
     static void process(void *data) {
       auto &self = *static_cast<impl_t *>(data);
@@ -112,7 +236,16 @@ namespace platf::kwin {
       }
       bool valid = false;
       auto *spa = buffer->buffer;
-      if (self.format_ready && spa && spa->n_datas == 1) {
+      if (self.format_ready && spa && self.drm) {
+#if PW_CHECK_VERSION(1, 2, 0)
+        try {
+          self.latest.dma_buf = self.read_dma_buf(*spa);
+          valid = static_cast<bool>(self.latest.dma_buf);
+        } catch (...) {
+          self.fail("Could not retain the private DMA-BUF frame");
+        }
+#endif
+      } else if (self.format_ready && spa && spa->n_datas == 1) {
         const auto &plane = spa->datas[0];
         if ((plane.type == SPA_DATA_MemFd || plane.type == SPA_DATA_MemPtr) && plane.chunk &&
             !(plane.chunk->flags & SPA_CHUNK_FLAG_CORRUPTED)) {
@@ -128,7 +261,8 @@ namespace platf::kwin {
       }
       pw_stream_queue_buffer(self.stream, buffer);
       if (!valid) {
-        self.fail("Private capture supplied an invalid mapped frame");
+        self.fail(self.drm ? "Private capture supplied an invalid DMA-BUF or missing explicit synchronization" :
+                             "Private capture supplied an invalid mapped frame");
         return;
       }
       self.latest.width = self.width;
@@ -144,7 +278,7 @@ namespace platf::kwin {
 
   video_receiver_t::~video_receiver_t() = default;
 
-  std::unique_ptr<video_receiver_t> video_receiver_t::open(const std::string &socket, std::uint64_t serial, std::uint32_t width, std::uint32_t height, std::uint32_t framerate, std::string &error) {
+  std::unique_ptr<video_receiver_t> video_receiver_t::open(const std::string &socket, std::uint64_t serial, std::uint32_t width, std::uint32_t height, std::uint32_t framerate, std::string &error, const dma_buf_config_t *dma_buf) {
     error.clear();
     if (socket.empty() || socket.front() != '/' || socket.find('\0') != std::string::npos || serial == 0 ||
         !width || !height || width > 16384 || height > 16384 || !framerate || framerate > 1000) {
@@ -156,6 +290,29 @@ namespace platf::kwin {
       pw_init(nullptr, nullptr);
     });
     auto state = std::make_unique<impl_t>();
+    if (dma_buf) {
+#if PW_CHECK_VERSION(1, 2, 0)
+      if (dma_buf->modifiers.empty() || dma_buf->modifiers.size() > 1024) {
+        error = "The Vulkan GPU has no compatible private capture modifiers";
+        return nullptr;
+      }
+      state->drm = std::make_shared<dma_buf_device_t>();
+      state->drm->fd = ::open(dma_buf->render_node.c_str(), O_RDWR | O_CLOEXEC);
+      if (state->drm->fd < 0) {
+        error = "Could not open the private capture GPU render node";
+        return nullptr;
+      }
+      std::uint64_t timeline {};
+      if (drmGetCap(state->drm->fd, DRM_CAP_SYNCOBJ_TIMELINE, &timeline) != 0 || !timeline) {
+        error = "The capture GPU lacks DRM syncobj timelines";
+        return nullptr;
+      }
+      state->modifiers = dma_buf->modifiers;
+#else
+      error = "This PipeWire build does not support DMA-BUF capture with explicit synchronization";
+      return nullptr;
+#endif
+    }
     state->width = width;
     state->height = height;
     state->loop = pw_thread_loop_new("hermes-private-capture", nullptr);
@@ -204,8 +361,8 @@ namespace platf::kwin {
       return events;
     }();
     pw_stream_add_listener(state->stream, &state->stream_listener, &stream_events, state.get());
-    std::uint8_t buffer[1024];
-    spa_pod_builder builder = SPA_POD_BUILDER_INIT(buffer, sizeof(buffer));
+    std::vector<std::uint8_t> buffer(1024 + sizeof(std::uint64_t) * state->modifiers.size());
+    spa_pod_builder builder = SPA_POD_BUILDER_INIT(buffer.data(), static_cast<std::uint32_t>(buffer.size()));
     spa_video_info_raw format {};
     format.format = SPA_VIDEO_FORMAT_BGRx;
     format.size = {width, height};
@@ -215,10 +372,9 @@ namespace platf::kwin {
     // Negotiate a ceiling rather than requiring an exact compositor rate.
     // CVT rounding can yield 119.930 Hz for a nominal 120 FPS request.
     const spa_fraction minimum_rate {0, 1};
-    const spa_pod *params[] {static_cast<const spa_pod *>(spa_pod_builder_add_object(
-      &builder,
-      SPA_TYPE_OBJECT_Format,
-      SPA_PARAM_EnumFormat,
+    spa_pod_frame object {};
+    spa_pod_builder_push_object(&builder, &object, SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat);
+    spa_pod_builder_add(&builder,
       SPA_FORMAT_mediaType,
       SPA_POD_Id(SPA_MEDIA_TYPE_video),
       SPA_FORMAT_mediaSubtype,
@@ -230,9 +386,22 @@ namespace platf::kwin {
       SPA_FORMAT_VIDEO_framerate,
       SPA_POD_Fraction(&format.framerate),
       SPA_FORMAT_VIDEO_maxFramerate,
-      SPA_POD_CHOICE_RANGE_Fraction(&format.max_framerate, &minimum_rate, &format.max_framerate)
-    ))};
-    const auto flags = static_cast<pw_stream_flags>(PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS | PW_STREAM_FLAG_DONT_RECONNECT | PW_STREAM_FLAG_INACTIVE);
+      SPA_POD_CHOICE_RANGE_Fraction(&format.max_framerate, &minimum_rate, &format.max_framerate),
+      0
+    );
+    if (state->drm) {
+      spa_pod_frame choice {};
+      spa_pod_builder_prop(&builder, SPA_FORMAT_VIDEO_modifier, SPA_POD_PROP_FLAG_MANDATORY | SPA_POD_PROP_FLAG_DONT_FIXATE);
+      spa_pod_builder_push_choice(&builder, &choice, SPA_CHOICE_Enum, 0);
+      spa_pod_builder_long(&builder, state->modifiers.front());
+      for (auto modifier : state->modifiers) {
+        spa_pod_builder_long(&builder, modifier);
+      }
+      spa_pod_builder_pop(&builder, &choice);
+    }
+    const spa_pod *params[] {static_cast<const spa_pod *>(spa_pod_builder_pop(&builder, &object))};
+    const auto flags = static_cast<pw_stream_flags>(PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_DONT_RECONNECT |
+                                                   PW_STREAM_FLAG_INACTIVE | (state->drm ? 0 : PW_STREAM_FLAG_MAP_BUFFERS));
     if (pw_stream_connect(state->stream, PW_DIRECTION_INPUT, PW_ID_ANY, flags, params, 1) < 0) {
       error = "Could not connect private capture node";
       return nullptr;
@@ -262,7 +431,7 @@ namespace platf::kwin {
     pw_thread_loop_lock(impl->loop);
     timespec deadline {};
     pw_thread_loop_get_time(impl->loop, &deadline, std::chrono::duration_cast<std::chrono::nanoseconds>(timeout).count());
-    while (!impl->pending && impl->failure.empty()) {
+    while (!impl->pending && impl->failure.empty() && !(impl->drm && impl->drm->release_failed)) {
       int result = pw_thread_loop_timed_wait_full(impl->loop, &deadline);
       if (result == -ETIMEDOUT) {
         break;
@@ -273,12 +442,15 @@ namespace platf::kwin {
       }
     }
     auto result = frame_result_t::timeout;
-    if (!impl->failure.empty()) {
+    if (impl->drm && impl->drm->release_failed) {
+      error = "Could not signal a private KWin DMA-BUF release point";
+      result = frame_result_t::failed;
+    } else if (!impl->failure.empty()) {
       error = impl->failure;
       result = frame_result_t::failed;
     } else if (impl->pending) {
-      // Move ownership out while holding the loop lock. PipeWire's mapped buffer
-      // was already returned; the encoder never holds a server-owned mapping.
+      // Mapped pixels already belong to Hermes. A DMA-BUF lease instead
+      // keeps the producer from reusing the buffer until its release point.
       frame = std::move(impl->latest);
       impl->pending = false;
       result = frame_result_t::ready;

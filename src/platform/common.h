@@ -395,6 +395,7 @@ namespace platf {
     AVFrame *frame {};
     AVPixelFormat host_input_format {AV_PIX_FMT_BGR0};
     bool vulkan_dma_buf_input {false};
+    bool vulkan_external_queue {false};
     // Complete registered T.35 payload for the image currently in frame.
     std::vector<std::uint8_t> hdr10plus;
 
