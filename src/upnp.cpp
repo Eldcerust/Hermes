@@ -25,6 +25,7 @@
 #include "confighttp.h"
 #include "globals.h"
 #include "logging.h"
+#include "media_probe.h"
 #include "network.h"
 #include "nvhttp.h"
 #include "rtsp.h"
@@ -37,18 +38,6 @@ using namespace std::literals;
 
 namespace upnp {
 
-  /**
-   * @brief UPnP port mapping description and lease state.
-   */
-  struct mapping_t {
-    struct {
-      std::string wan;  ///< External gateway port exposed by the mapping.
-      std::string lan;  ///< Internal Hermes port targeted by the mapping.
-      std::string proto;  ///< Transport protocol used by the mapping.
-    } port;  ///< WAN/LAN/protocol tuple for the mapped port.
-
-    std::string description;  ///< Human-readable UPnP lease description advertised to the gateway.
-  };
 
   /**
    * @brief A discovered IGD and the data needed to manage its port mappings.
@@ -226,33 +215,45 @@ namespace upnp {
     return ambiguous ? std::nullopt : best;
   }
 
+  std::vector<mapping_t> requested_mappings() {
+    auto port = [](int offset) {
+      return std::to_string(net::map_port(offset));
+    };
+    auto rtsp = port(rtsp_stream::RTSP_SETUP_PORT);
+    auto video = port(stream::VIDEO_STREAM_PORT);
+    auto audio = port(stream::AUDIO_STREAM_PORT);
+    auto control = port(stream::CONTROL_PORT);
+    auto mic = port(stream::MIC_STREAM_PORT);
+    auto gs_http = port(nvhttp::PORT_HTTP);
+    auto gs_https = port(nvhttp::PORT_HTTPS);
+    auto hestia_https = port(confighttp::PORT_HTTPS);
+    auto probe = port(media_probe::port_offset);
+
+    std::vector<mapping_t> mappings {
+      {{rtsp, rtsp, "TCP"s}, "Hermes - RTSP"s},
+      {{video, video, "UDP"s}, "Hermes - Video"s},
+      {{audio, audio, "UDP"s}, "Hermes - Audio"s},
+      {{control, control, "UDP"s}, "Hermes - Control"s},
+      {{mic, mic, "UDP"s}, "Hermes - Microphone"s},
+      {{gs_http, gs_http, "TCP"s}, "Hermes - Client HTTP"s},
+      {{gs_https, gs_https, "TCP"s}, "Hermes - Client HTTPS"s},
+      {{probe, probe, "UDP"s}, "Hermes - Bandwidth test"s},
+    };
+
+    // The Web UI and the Hestia API share this HTTPS port. The Hestia API needs a paired
+    // client certificate, and Web UI requests from outside the allowed origin are refused,
+    // so mapping the port doesn't expose the Web UI login.
+    mappings.emplace_back(mapping_t {{hestia_https, hestia_https, "TCP"s}, "Hermes - Hestia API"s});
+    return mappings;
+  }
+
   /**
    * @brief RAII helper that runs shutdown cleanup when destroyed.
    */
   class deinit_t: public platf::deinit_t {
   public:
     deinit_t() {
-      auto rtsp = std::to_string(net::map_port(rtsp_stream::RTSP_SETUP_PORT));
-      auto video = std::to_string(net::map_port(stream::VIDEO_STREAM_PORT));
-      auto audio = std::to_string(net::map_port(stream::AUDIO_STREAM_PORT));
-      auto control = std::to_string(net::map_port(stream::CONTROL_PORT));
-      auto gs_http = std::to_string(net::map_port(nvhttp::PORT_HTTP));
-      auto gs_https = std::to_string(net::map_port(nvhttp::PORT_HTTPS));
-      auto wm_http = std::to_string(net::map_port(confighttp::PORT_HTTPS));
-
-      mappings.assign({
-        {{rtsp, rtsp, "TCP"s}, "Hermes - RTSP"s},
-        {{video, video, "UDP"s}, "Hermes - Video"s},
-        {{audio, audio, "UDP"s}, "Hermes - Audio"s},
-        {{control, control, "UDP"s}, "Hermes - Control"s},
-        {{gs_http, gs_http, "TCP"s}, "Hermes - Client HTTP"s},
-        {{gs_https, gs_https, "TCP"s}, "Hermes - Client HTTPS"s},
-      });
-
-      // Only map port for the Web Manager if it is configured to accept connection from WAN
-      if (net::from_enum_string(config::nvhttp.origin_web_ui_allowed) > net::LAN) {
-        mappings.emplace_back(mapping_t {{wm_http, wm_http, "TCP"s}, "Hermes - Web UI"s});
-      }
+      mappings = requested_mappings();
 
       // Start the mapping thread
       upnp_thread = std::jthread {&deinit_t::upnp_thread_proc, this};

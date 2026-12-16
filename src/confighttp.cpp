@@ -1130,6 +1130,10 @@ namespace confighttp {
   void getWelcomePage(resp_https_t response, req_https_t request) {
     print_req(request);
 
+    if (!checkIPOrigin(response, request)) {
+      return;
+    }
+
     if (!config::sunshine.username.empty()) {
       send_redirect(response, request, "/");
       return;
@@ -1209,6 +1213,10 @@ namespace confighttp {
   void getFaviconImage(resp_https_t response, req_https_t request) {
     print_req(request);
 
+    if (!checkIPOrigin(response, request)) {
+      return;
+    }
+
     send_web_asset(response, request, WEB_DIR "images/hermes.ico", "image/x-icon");
   }
 
@@ -1221,6 +1229,10 @@ namespace confighttp {
    */
   void getHermesLogoImage(resp_https_t response, req_https_t request) {
     print_req(request);
+
+    if (!checkIPOrigin(response, request)) {
+      return;
+    }
 
     send_web_asset(response, request, WEB_DIR "images/logo-hermes-45.png", "image/png");
   }
@@ -1243,6 +1255,10 @@ namespace confighttp {
    */
   void getNodeModules(resp_https_t response, req_https_t request) try {
     print_req(request);
+
+    if (!checkIPOrigin(response, request)) {
+      return;
+    }
 
     fs::path webDirPath(WEB_DIR);
     fs::path nodeModulesPath(webDirPath / "assets");
@@ -3669,6 +3685,10 @@ namespace confighttp {
   void getLocale(resp_https_t response, req_https_t request) {
     print_req(request);
 
+    if (!checkIPOrigin(response, request)) {
+      return;
+    }
+
     nlohmann::json output_tree;
     output_tree["status"] = true;
     output_tree["locale"] = config::sunshine.locale;
@@ -4296,6 +4316,11 @@ fi')CLIP";
    * @api_examples{/api/password| POST| {"currentUsername":"admin","currentPassword":"admin","newUsername":"admin","newPassword":"admin","confirmNewPassword":"admin"}}
    */
   void savePassword(resp_https_t response, req_https_t request) {
+    // Setting the first credentials skips authenticate(), so check the origin here too:
+    // the HTTPS port can be reachable from the Internet.
+    if (!checkIPOrigin(response, request)) {
+      return;
+    }
     if ((!config::sunshine.username.empty() && !authenticate(response, request)) || !validateContentType(response, request, "application/json"))
       return;
     print_req(request);
