@@ -3758,11 +3758,18 @@ namespace video {
   }
 
   static capture_readiness_status_e check_capture_frame(
-    platf::display_t &disp, const encoder_t &encoder, const config_t &config,
-    platf::img_t &frame, bool client_hdr_requested, const std::string &label,
-    std::string &failure, capture_readiness_t &result
+    platf::display_t &disp,
+    const encoder_t &encoder,
+    const config_t &config,
+    platf::img_t &frame,
+    bool client_hdr_requested,
+    const std::string &label,
+    std::string &failure,
+    capture_readiness_t &result,
+    bool &frame_not_ready
   ) {
     using namespace std::literals;
+    frame_not_ready = false;
     platf::note_vaapi_encode_gpu(-1);
     auto encode_device = make_encode_device(disp, encoder, config);
     if (!encode_device) {
@@ -3783,8 +3790,13 @@ namespace video {
     if (&encoder == &vulkan) {
       BOOST_LOG(debug) << "Vulkan capture check: converting the first live DMA-BUF frame"sv;
     }
-    if (session->convert(frame)) {
-      failure = "A frame from " + label + " could not be imported or converted on the " + std::string {encoder.name} + " encoder's GPU";
+    if (const auto converted = session->convert(frame); converted != 0) {
+      // Not ready (the producer is still drawing it): the caller retries
+      // with a fresh frame instead of judging the path on this one.
+      frame_not_ready = converted > 0;
+      failure = frame_not_ready ?
+                  "The frame from " + label + " was still being drawn when the " + std::string {encoder.name} + " encoder needed it" :
+                  "A frame from " + label + " could not be imported or converted on the " + std::string {encoder.name} + " encoder's GPU";
       return capture_readiness_status_e::failed;
     }
     if (&encoder == &vulkan) {
@@ -3926,33 +3938,39 @@ namespace video {
     bool timed_out = false;
     std::vector<std::shared_ptr<platf::img_t>> pool;
     bool cursor = false;
-    const auto status = disp->capture(
-      [&](std::shared_ptr<platf::img_t> &&img, bool frame_captured) {
-        if (frame_captured && img) {
-          frame = std::move(img);
-          return false;
-        }
-        if (std::chrono::steady_clock::now() >= deadline) {
-          timed_out = true;
-          return false;
-        }
-        return true;
-      },
-      [&](std::shared_ptr<platf::img_t> &img_out) {
-        for (auto &img : pool) {
-          if (img.use_count() == 1) {
-            img_out = img;
-            return true;
+    platf::capture_e status;
+    const auto capture_frame = [&]() {
+      timed_out = false;
+      frame.reset();
+      status = disp->capture(
+        [&](std::shared_ptr<platf::img_t> &&img, bool frame_captured) {
+          if (frame_captured && img) {
+            frame = std::move(img);
+            return false;
           }
-        }
-        if (pool.size() >= 3) {
-          return false;
-        }
-        img_out = pool.emplace_back(disp->alloc_img());
-        return static_cast<bool>(img_out);
-      },
-      &cursor
-    );
+          if (std::chrono::steady_clock::now() >= deadline) {
+            timed_out = true;
+            return false;
+          }
+          return true;
+        },
+        [&](std::shared_ptr<platf::img_t> &img_out) {
+          for (auto &img : pool) {
+            if (img.use_count() == 1) {
+              img_out = img;
+              return true;
+            }
+          }
+          if (pool.size() >= 3) {
+            return false;
+          }
+          img_out = pool.emplace_back(disp->alloc_img());
+          return static_cast<bool>(img_out);
+        },
+        &cursor
+      );
+    };
+    capture_frame();
     if (!frame) {
       if (timed_out || status == platf::capture_e::timeout) {
         if (&encoder == &vulkan) {
@@ -3968,7 +3986,27 @@ namespace video {
     }
 
     const auto preferred_format = config.videoFormat;
-    auto readiness = check_capture_frame(*disp, encoder, config, *frame, stream.dynamicRange, label, failure, result);
+    bool frame_not_ready = false;
+    auto readiness = check_capture_frame(*disp, encoder, config, *frame, stream.dynamicRange, label, failure, result, frame_not_ready);
+    // A frame still being drawn says nothing about the path: judge it on
+    // the next frame, within the same 5 seconds.
+    while (frame_not_ready && std::chrono::steady_clock::now() < deadline) {
+      BOOST_LOG(info) << "Capture readiness: "sv << failure << "; trying a newer frame"sv;
+      capture_frame();
+      if (!frame) {
+        break;
+      }
+      readiness = check_capture_frame(*disp, encoder, config, *frame, stream.dynamicRange, label, failure, result, frame_not_ready);
+    }
+    if (frame_not_ready || !frame) {
+      if (!frame && failure.empty()) {
+        failure = "Capture failed on " + label;
+      }
+      if (frame_not_ready || timed_out || status == platf::capture_e::timeout) {
+        failure = std::string {encoder.name} + " could not get a finished frame from " + label + " within 5 seconds";
+      }
+      return capture_readiness_status_e::failed;
+    }
     if (&encoder == &vulkan && readiness == capture_readiness_status_e::failed) {
       // The requested display mode can exceed an individual codec's usable
       // limits even when the adapter passed the general codec probe. Try the
@@ -3983,7 +4021,12 @@ namespace video {
 
         BOOST_LOG(info) << "Capture readiness: "sv << failure << "; trying ["sv << codec.name << ']';
         config.videoFormat = format;
-        readiness = check_capture_frame(*disp, encoder, config, *frame, stream.dynamicRange, label, failure, result);
+        readiness = check_capture_frame(*disp, encoder, config, *frame, stream.dynamicRange, label, failure, result, frame_not_ready);
+        if (frame_not_ready) {
+          // Retrying codecs on a frame that is still being drawn only
+          // repeats the wait; the stream starts on the next frame anyway.
+          break;
+        }
         if (readiness != capture_readiness_status_e::failed) {
           break;
         }

@@ -5,6 +5,7 @@
 // standard includes
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -2419,10 +2420,18 @@ namespace platf {
         // is replaced, so the previous picture is still there.
         if (descriptor.sequence && descriptor.producer_fence >= 0 && sync != vulkan::capture_sync_t::amdgpu_reservation) {
           pollfd producer {descriptor.producer_fence, POLLIN, 0};
+          // One 500 ms budget, also across signals that interrupt the wait.
+          const auto deadline = std::chrono::steady_clock::now() + 500ms;
           int status;
           do {
-            status = poll(&producer, 1, 500);
+            const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
+            status = poll(&producer, 1, std::max<int>(0, static_cast<int>(left.count())));
           } while (status < 0 && errno == EINTR);
+          if (status < 0 || (status > 0 && (producer.revents & (POLLERR | POLLNVAL)))) {
+            BOOST_LOG(error) << "The compositor's frame fence could not be waited on: "sv
+                             << (status < 0 ? std::strerror(errno) : "invalid fence");
+            return -1;
+          }
           if (status == 0) {
             if (++stalled_frames >= max_stalled_frames) {
               BOOST_LOG(error) << "The compositor has not finished a frame for 2 seconds; ending the Vulkan capture"sv;
