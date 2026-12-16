@@ -14,6 +14,11 @@ run `scripts/bump-version.sh <major|minor|patch>` — it moves everything under
 ### Fixed
 - Vulkan Video (beta) on a detached desktop encodes on the GPU KWin renders
   on, so a host with two GPUs no longer needs the adapter set by hand.
+- A detached-desktop stream no longer ends when KWin sends a cursor-only
+  update, or when a frame is still being drawn after half a second: the
+  previous picture is sent again. Only a compositor that stays stalled for
+  two seconds ends the stream. The launch check also waits for a finished
+  frame instead of failing on one that is still being drawn.
 
 ## [0.8.1] - 2026-12-16
 

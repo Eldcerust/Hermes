@@ -5,6 +5,7 @@
 // standard includes
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -2411,6 +2412,39 @@ namespace platf {
       }
 
       int convert(platf::img_t &img) override {
+        const auto &descriptor = static_cast<const egl::img_descriptor_t &>(img);
+        // A leased compositor frame is read only once its producer fence has
+        // signalled. A frame that is still being drawn after half a second is
+        // skipped, and the previous picture is encoded again; only a producer
+        // that stays stalled ends the stream. Checked before the encoder frame
+        // is replaced, so the previous picture is still there.
+        if (descriptor.sequence && descriptor.producer_fence >= 0 && sync != vulkan::capture_sync_t::amdgpu_reservation) {
+          pollfd producer {descriptor.producer_fence, POLLIN, 0};
+          // One 500 ms budget, also across signals that interrupt the wait.
+          const auto deadline = std::chrono::steady_clock::now() + 500ms;
+          int status;
+          do {
+            const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
+            status = poll(&producer, 1, std::max<int>(0, static_cast<int>(left.count())));
+          } while (status < 0 && errno == EINTR);
+          if (status < 0 || (status > 0 && (producer.revents & (POLLERR | POLLNVAL)))) {
+            BOOST_LOG(error) << "The compositor's frame fence could not be waited on: "sv
+                             << (status < 0 ? std::strerror(errno) : "invalid fence");
+            return -1;
+          }
+          if (status == 0) {
+            if (++stalled_frames >= max_stalled_frames) {
+              BOOST_LOG(error) << "The compositor has not finished a frame for 2 seconds; ending the Vulkan capture"sv;
+              return -1;
+            }
+            if (stalled_frames == 1) {
+              BOOST_LOG(warning) << "The compositor had not finished a frame after 500 ms; encoding the previous frame again"sv;
+            }
+            return 1;
+          }
+        }
+        stalled_frames = 0;
+
         if (!av_frame_is_writable(frame)) {
           auto *next = av_frame_alloc();
           if (!next || av_hwframe_get_buffer(frame->hw_frames_ctx, next, 0) < 0 || av_frame_copy_props(next, frame) < 0) {
@@ -2422,7 +2456,6 @@ namespace platf {
           av_frame_free(&next);
         }
 
-        const auto &descriptor = static_cast<const egl::img_descriptor_t &>(img);
         vulkan::scanout_t source {};
         if (descriptor.sequence) {
           const auto &sd = descriptor.sd;
@@ -2454,8 +2487,10 @@ namespace platf {
       }
 
     private:
+      static constexpr int max_stalled_frames = 4;  // 4 × 500 ms
       int width, height;
       vulkan::capture_sync_t sync;
+      int stalled_frames {};
       std::array<float, 12> matrix {};
       std::unique_ptr<vulkan::rgb_input_t> input;
     };
