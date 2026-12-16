@@ -135,6 +135,7 @@ namespace config {
     bool isolated_virtual_display_option;
     bool ignore_encoder_probe_failure;
     bool pyrowave;
+    bool strict_gpu_only;  ///< Refuse a stream whose pixels would go through CPU memory (beta).
   };
 
   struct audio_t {

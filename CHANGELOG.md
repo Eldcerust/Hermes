@@ -34,6 +34,13 @@ built before it.
 
 ### Added
 
+- Each stream's log now says how many frames reached the encoder from GPU
+  memory and how many were copied through CPU memory, and the launch check
+  reports it in the troubleshooting report. An opt-in beta setting, Strict
+  GPU-only streaming, refuses a stream whose picture would go through CPU
+  memory, or whose capture route cannot say, and tells the client why. A
+  client can ask for it per launch with `strictGpuOnly=1`, and Hermes
+  confirms it in the launch and resume reply.
 - Always keep Hermes running (Linux, off by default): starts Hermes again about 10 seconds after it ends, unless it was stopped on purpose. A Hermes that keeps failing to start is left stopped after 10 tries in 5 minutes.
 - Show under the 10-bit HDR desktop on Hermes-KMS (Plasma) setting whether the running desktop uses it, needs a new login, or paused it after KWin crashed.
 - Tell Hestia when an HDR stream from the Plasma desktop on Hermes-KMS will be 8-bit and why, so it can show a short notice. The host logs the same notice.

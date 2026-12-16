@@ -216,6 +216,18 @@ namespace {
       return 0;
     }
   };
+
+  struct gpu_img_t: platf::img_t {
+    platf::pixel_memory_e pixel_memory() const override {
+      return platf::pixel_memory_e::gpu;
+    }
+  };
+
+  struct cpu_img_t: platf::img_t {
+    platf::pixel_memory_e pixel_memory() const override {
+      return platf::pixel_memory_e::cpu;
+    }
+  };
 }  // namespace
 
 TEST(CapturedFrameCheck, ALateFirstFrameYieldsToTheNextFrameOfTheSameCapture) {
@@ -263,4 +275,56 @@ TEST(CapturedFrameCheck, AFrameAfterTheDeadlineIsNotChecked) {
   EXPECT_FALSE(seen.checked);
   EXPECT_TRUE(seen.timed_out);
   EXPECT_EQ(checks, 0);
+}
+
+TEST(PixelTrace, FramesFromGpuMemoryStayGpuOnly) {
+  video::pixel_trace_t trace;
+  gpu_img_t gpu;
+  trace.note(gpu);
+  trace.note(gpu);
+  EXPECT_EQ(trace.gpu_frames, 2u);
+  EXPECT_TRUE(trace.gpu_only());
+  EXPECT_EQ(trace.path(), "gpu");
+}
+
+TEST(PixelTrace, AFrameInCpuMemoryIsNotGpuOnly) {
+  video::pixel_trace_t trace;
+  gpu_img_t gpu;
+  cpu_img_t cpu;
+  trace.note(gpu);
+  trace.note(cpu);
+  EXPECT_EQ(trace.cpu_frames, 1u);
+  EXPECT_FALSE(trace.gpu_only());
+  EXPECT_EQ(trace.path(), "cpu");
+}
+
+TEST(PixelTrace, AFrameFromAnUnlabelledBackendIsNeverGpuOnly) {
+  video::pixel_trace_t trace;
+  gpu_img_t gpu;
+  platf::img_t unlabelled;
+  trace.note(gpu);
+  trace.note(unlabelled);
+  EXPECT_EQ(trace.unknown_frames, 1u);
+  EXPECT_FALSE(trace.clean());
+  EXPECT_FALSE(trace.gpu_only());
+  EXPECT_EQ(trace.path(), "unknown");
+}
+
+TEST(PixelTrace, StandInPicturesAreNotCounted) {
+  video::pixel_trace_t trace;
+  cpu_img_t stand_in;
+  stand_in.synthetic = true;
+  trace.note(stand_in);
+  EXPECT_EQ(trace.gpu_frames + trace.cpu_frames + trace.unknown_frames, 0u);
+  EXPECT_TRUE(trace.clean());
+  EXPECT_FALSE(trace.gpu_only()) << "no captured frame is no evidence";
+}
+
+TEST(PixelTrace, TheSoftwareEncoderIsNotGpuOnly) {
+  video::pixel_trace_t trace;
+  gpu_img_t gpu;
+  trace.software_encode = true;
+  trace.note(gpu);
+  EXPECT_FALSE(trace.gpu_only());
+  EXPECT_EQ(trace.path(), "cpu");
 }

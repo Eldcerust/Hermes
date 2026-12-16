@@ -198,6 +198,7 @@ export default defineComponent({
             "legacy_ordering": "disabled",
             "ignore_encoder_probe_failure": "disabled",
             "pyrowave": "disabled",
+            "strict_gpu_only": "disabled",
             "hevc_mode": 0,
             "hevc_hdr10plus": "disabled",
             "hevc_dolby_vision": "disabled",

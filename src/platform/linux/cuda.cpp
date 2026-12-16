@@ -86,6 +86,10 @@ namespace cuda {
 
   class img_t: public platf::img_t {
   public:
+    platf::pixel_memory_e pixel_memory() const override {
+      return platf::pixel_memory_e::gpu;
+    }
+
     tex_t tex;
   };
 

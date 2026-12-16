@@ -1081,6 +1081,10 @@ namespace platf {
         delete[] data;
         data = nullptr;
       }
+
+      platf::pixel_memory_e pixel_memory() const override {
+        return platf::pixel_memory_e::cpu;
+      }
     };
 
 #ifdef HERMES_BUILD_CUDA
@@ -1089,6 +1093,10 @@ namespace platf {
       ~cuda_host_img_t() override {
         cuda::free_host(data);
         data = nullptr;
+      }
+
+      platf::pixel_memory_e pixel_memory() const override {
+        return platf::pixel_memory_e::cpu;
       }
     };
 

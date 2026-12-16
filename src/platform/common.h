@@ -346,6 +346,13 @@ namespace platf {
     virtual ~deinit_t() = default;
   };
 
+  /// Where an image's pixels are held.
+  enum class pixel_memory_e {
+    unknown,  ///< Not stated by the capture backend.
+    gpu,  ///< GPU memory: a DMA-BUF or a CUDA texture.
+    cpu,  ///< A copy in CPU memory, at `data`.
+  };
+
   struct img_t: std::enable_shared_from_this<img_t> {
   public:
     img_t() = default;
@@ -362,6 +369,18 @@ namespace platf {
     std::int32_t row_pitch {};
 
     std::optional<std::chrono::steady_clock::time_point> frame_timestamp;
+
+    /**
+     * @brief Where this image's pixels live. Capture backends say so for
+     * their own image types; anything that does not stays unknown, and
+     * unknown is never taken for GPU memory.
+     */
+    virtual pixel_memory_e pixel_memory() const {
+      return pixel_memory_e::unknown;
+    }
+
+    /// A stand-in picture (from dummy_img) converted before any capture.
+    bool synthetic {false};
 
     virtual ~img_t() = default;
   };

@@ -70,6 +70,8 @@ namespace video {
     std::string display_name;
     // Internal capability probing encodes synthetic frames, never a stream.
     bool encoder_probe {false};
+    // The client asked for strict GPU-only for this stream.
+    bool strict_gpu_only {false};
     // Explicit native detached endpoints; empty preserves existing capture.
     std::string kwin_wayland_socket;
     std::string kwin_pipewire_socket;
@@ -238,8 +240,60 @@ namespace video {
     uint32_t flags;
   };
 
+  /**
+   * @brief Where the pixels of each frame an encode session converted came from.
+   * @details A frame in GPU memory stays on the GPU through conversion and
+   * hardware encode. A frame in CPU memory was copied there by capture and is
+   * uploaded again for the encoder, or encoded in software.
+   */
+  struct pixel_trace_t {
+    std::uint64_t gpu_frames {0};  ///< Captured frames converted from GPU memory.
+    std::uint64_t cpu_frames {0};  ///< Captured frames whose pixels were in CPU memory.
+    std::uint64_t unknown_frames {0};  ///< Captured frames whose backend did not say.
+    bool software_encode {false};  ///< Whether the encoder runs on the CPU.
+    bool strict {false};  ///< Whether strict_gpu_only refuses frames that are not GPU only.
+
+    void note(const platf::img_t &img) {
+      if (img.synthetic) {
+        return;  // A stand-in picture says nothing about the capture route.
+      }
+      switch (img.pixel_memory()) {
+        case platf::pixel_memory_e::gpu:
+          ++gpu_frames;
+          break;
+        case platf::pixel_memory_e::cpu:
+          ++cpu_frames;
+          break;
+        case platf::pixel_memory_e::unknown:
+          ++unknown_frames;
+          break;
+      }
+    }
+
+    /// Nothing seen so far rules GPU only out.
+    bool clean() const {
+      return !software_encode && cpu_frames == 0 && unknown_frames == 0;
+    }
+
+    /// At least one captured frame came from GPU memory, and none from
+    /// CPU memory or an unknown place, into a hardware encoder.
+    bool gpu_only() const {
+      return clean() && gpu_frames > 0;
+    }
+
+    std::string summary() const;
+
+    /// "gpu", "cpu" or "unknown", as the readiness record reports it.
+    std::string path() const;
+  };
+
   struct encode_session_t {
-    virtual ~encode_session_t() = default;
+    virtual ~encode_session_t();
+
+    /// Checked against strict_gpu_only before every frame is converted.
+    int note_frame(const platf::img_t &img);
+
+    pixel_trace_t pixel_trace;
 
     virtual int convert(platf::img_t &img) = 0;
 
@@ -480,6 +534,7 @@ namespace video {
     int framerate {0};
     std::string encoder;  ///< The encoder, such as vaapi or nvenc.
     std::string gpu;  ///< The GPU it encodes on, where the platform can say.
+    std::string pixel_path;  ///< "gpu", "cpu" or "unknown" for the frame checked; empty when no frame was.
     std::string failure;  ///< The failed step and its reason, when not ok.
     std::int64_t checked_at {0};  ///< Unix time of the check, in seconds.
     std::string client;  ///< The paired client whose launch ran the check.

@@ -2710,6 +2710,7 @@ namespace confighttp {
         {"height", readiness.height},
         {"fps", readiness.framerate},
         {"encoder", readiness.encoder},
+        {"pixel_path", readiness.pixel_path},
         {"gpu", readiness.gpu},
         {"failure", readiness.failure},
         {"checked_at", readiness.checked_at},
@@ -3416,6 +3417,9 @@ namespace confighttp {
           << "Result: " << (readiness.ok ? readiness.frame_seen ? "passed" : "passed; no new frame in time" : "FAILED: " + readiness.failure) << '\n'
           << "Capture: " << readiness.capture << " (" << readiness.width << 'x' << readiness.height << " at " << readiness.framerate << " fps)\n"
           << "Encoder: " << readiness.encoder << (readiness.gpu.empty() ? "" : " on " + readiness.gpu) << '\n';
+      if (!readiness.pixel_path.empty()) {
+        out << "Pixels: " << (readiness.pixel_path == "gpu" ? "GPU only (no CPU copy of the picture)" : "copied through CPU memory") << '\n';
+      }
     }
 
     const auto log = tail_lines(config::sunshine.log_file, 3000);

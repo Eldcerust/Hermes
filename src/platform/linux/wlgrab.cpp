@@ -47,6 +47,10 @@ namespace wl {
       delete[] data;
       data = nullptr;
     }
+
+    platf::pixel_memory_e pixel_memory() const override {
+      return platf::pixel_memory_e::cpu;
+    }
   };
 
   class wlr_t: public platf::display_t {

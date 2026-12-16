@@ -305,12 +305,20 @@ namespace platf {
 
   struct x11_img_t: public img_t {
     ximg_t img;
+
+    platf::pixel_memory_e pixel_memory() const override {
+      return platf::pixel_memory_e::cpu;
+    }
   };
 
   struct shm_img_t: public img_t {
     ~shm_img_t() override {
       delete[] data;
       data = nullptr;
+    }
+
+    platf::pixel_memory_e pixel_memory() const override {
+      return platf::pixel_memory_e::cpu;
     }
   };
 

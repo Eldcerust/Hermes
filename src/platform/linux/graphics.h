@@ -278,6 +278,10 @@ namespace egl {
   // Allow cursor and the underlying image to be kept together
   class img_descriptor_t: public cursor_t {
   public:
+    platf::pixel_memory_e pixel_memory() const override {
+      return platf::pixel_memory_e::gpu;
+    }
+
     ~img_descriptor_t() {
       reset();
     }
