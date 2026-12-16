@@ -7,12 +7,13 @@
 #include <array>
 #include <atomic>
 #include <bitset>
+#include <cstdio>
 #include <deque>
 #include <filesystem>
-#include <cstdio>
 #include <limits>
 #include <list>
 #include <mutex>
+#include <sstream>
 #include <thread>
 #include <tuple>
 
@@ -402,6 +403,9 @@ namespace video {
     }
 
     int convert(platf::img_t &img) override {
+      if (note_frame(img)) {
+        return -1;
+      }
       return device ? device->convert(img) : -1;
     }
 
@@ -532,7 +536,7 @@ namespace video {
     }
 
     int convert(platf::img_t &img) override {
-      if (!device) {
+      if (!device || note_frame(img)) {
         return -1;
       }
       return device->convert(img);
@@ -616,7 +620,7 @@ namespace video {
     }
 
     int convert(platf::img_t &img) override {
-      if (!device) {
+      if (!device || note_frame(img)) {
         return -1;
       }
       return device->convert(img);
@@ -2661,7 +2665,56 @@ namespace video {
   }
 #endif
 
-  std::unique_ptr<encode_session_t> make_encode_session(platf::display_t *disp, const encoder_t &encoder, const config_t &config, int width, int height, std::unique_ptr<platf::encode_device_t> encode_device) {
+  std::string pixel_trace_t::summary() const {
+    std::ostringstream out;
+    out << gpu_frames << " frames from GPU memory, " << cpu_frames << " from CPU memory, " << unknown_frames
+        << " from an unknown place, " << (software_encode ? "software encoder" : "hardware encoder") << " - "
+        << (gpu_only() ? "GPU only" : "not GPU only");
+    return out.str();
+  }
+
+  std::string pixel_trace_t::path() const {
+    if (gpu_only()) {
+      return "gpu";
+    }
+    if (software_encode || cpu_frames > 0) {
+      return "cpu";
+    }
+    return "unknown";
+  }
+
+  namespace {
+    // The readiness check runs its encode session on the calling thread, so
+    // what that session saw is read back from here once it is gone.
+    thread_local pixel_trace_t last_pixel_trace;
+    thread_local bool strict_refused = false;
+  }  // namespace
+
+  encode_session_t::~encode_session_t() {
+    const auto frames = pixel_trace.gpu_frames + pixel_trace.cpu_frames + pixel_trace.unknown_frames;
+    if (frames > 1) {
+      BOOST_LOG(info) << "Pixel path: "sv << pixel_trace.summary();
+    }
+    last_pixel_trace = pixel_trace;
+  }
+
+  int encode_session_t::note_frame(const platf::img_t &img) {
+    pixel_trace.note(img);
+    if (pixel_trace.strict && !pixel_trace.clean()) {
+      if (!strict_refused) {
+        BOOST_LOG(error) << "Strict GPU-only: refusing this stream ("sv
+                         << (pixel_trace.software_encode ? "software encoder"sv :
+                             pixel_trace.cpu_frames ? "capture copied the frame to CPU memory"sv :
+                                                      "capture cannot say where the frame is held"sv)
+                         << ')';
+      }
+      strict_refused = true;
+      return -1;
+    }
+    return 0;
+  }
+
+  static std::unique_ptr<encode_session_t> make_encode_session_impl(platf::display_t *disp, const encoder_t &encoder, const config_t &config, int width, int height, std::unique_ptr<platf::encode_device_t> encode_device) {
 #ifdef HAVE_PYROWAVE
     if (config.videoFormat == PYROWAVE_VIDEO_FORMAT) {
       auto avcodec_encode_device = boost::dynamic_pointer_cast<platf::avcodec_encode_device_t>(std::move(encode_device));
@@ -2681,6 +2734,16 @@ namespace video {
     }
 
     return nullptr;
+  }
+
+  std::unique_ptr<encode_session_t> make_encode_session(platf::display_t *disp, const encoder_t &encoder, const config_t &config, int width, int height, std::unique_ptr<platf::encode_device_t> encode_device) {
+    auto session = make_encode_session_impl(disp, encoder, config, width, height, std::move(encode_device));
+    if (session) {
+      session->pixel_trace.software_encode = &encoder == &software;
+      // Encoder probes use stand-in frames; only real streams are held to it.
+      session->pixel_trace.strict = (config::video.strict_gpu_only || config.strict_gpu_only) && !config.encoder_probe;
+    }
+    return session;
   }
 
   void encode_run(
@@ -2740,6 +2803,9 @@ namespace video {
       // allocation which can be freed immediately after convert(), so we do this
       // in a separate scope.
       auto dummy_img = disp->alloc_img();
+      if (dummy_img) {
+        dummy_img->synthetic = true;
+      }
       if (!dummy_img || disp->dummy_img(dummy_img.get()) || session->convert(*dummy_img)) {
         return;
       }
@@ -3038,7 +3104,11 @@ namespace video {
 
     std::vector<sync_session_t> synced_sessions;
     for (auto &ctx : synced_session_ctxs) {
+      // The stand-in picture primes the encoder; the same image then holds
+      // real captures, which count.
+      img->synthetic = true;
       auto synced_session = make_synced_session(disp.get(), encoder, *img, *ctx);
+      img->synthetic = false;
       if (!synced_session) {
         return encode_e::error;
       }
@@ -3341,6 +3411,9 @@ namespace video {
     {
       // Image buffers are large, so we use a separate scope to free it immediately after convert()
       auto img = disp->alloc_img();
+      if (img) {
+        img->synthetic = true;
+      }
       if (!img || disp->dummy_img(img.get()) || session->convert(*img)) {
         return -1;
       }
@@ -4059,7 +4132,19 @@ namespace video {
   capture_readiness_status_e check_capture_path(const config_t &stream, std::string &failure, const std::string &client) {
     capture_readiness_t result;
     result.client = client;
-    const auto status = check_capture_path_impl(stream, failure, result);
+    last_pixel_trace = {};
+    strict_refused = false;
+    auto status = check_capture_path_impl(stream, failure, result);
+    if (strict_refused) {
+      failure = "Strict GPU-only is on, and " + (result.encoder.empty() ? "this host"s : result.encoder) +
+                (last_pixel_trace.software_encode ? " encodes in software" :
+                 last_pixel_trace.cpu_frames      ? " gets this screen's frames through CPU memory" :
+                                                    " cannot confirm this screen's frames stay in GPU memory");
+      status = capture_readiness_status_e::failed;
+    }
+    if (status == capture_readiness_status_e::ready && result.frame_seen) {
+      result.pixel_path = last_pixel_trace.path();
+    }
     result.checked = true;
     result.ok = status == capture_readiness_status_e::ready;
     result.failure = result.ok ? std::string {} : failure;

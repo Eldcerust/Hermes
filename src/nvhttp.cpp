@@ -841,6 +841,7 @@ namespace nvhttp {
     launch_session->gcmap = util::from_view(get_arg(args, "gcmap", "0"));
     launch_session->enable_hdr = util::from_view(get_arg(args, "hdrMode", "0"));
     launch_session->prefer_vulkan_video = config::video.encoder.empty() && get_arg(args, "preferVulkanVideo", "0") == "1";
+    launch_session->strict_gpu_only = get_arg(args, "strictGpuOnly", "0") == "1";
     launch_session->virtual_display = util::from_view(get_arg(args, "virtualDisplay", "0")) || named_cert_p->always_use_virtual_display;
     launch_session->scale_factor = util::from_view(get_arg(args, "scaleFactor", "100"));
     if (args.find("scaleFactor") != args.end()) {
@@ -2164,6 +2165,7 @@ namespace nvhttp {
       stream.display_name = launch_session->display_name;
       stream.kwin_wayland_socket = launch_session->kwin_wayland_socket;
       stream.kwin_pipewire_socket = launch_session->kwin_pipewire_socket;
+      stream.strict_gpu_only = launch_session->strict_gpu_only;
       // The preflight must know that the client asked for HDR; an HDR output
       // cannot be validated by trying to capture it as an SDR-only stream.
       stream.dynamicRange = launch_session->enable_hdr ? 1 : 0;
@@ -2175,7 +2177,8 @@ namespace nvhttp {
       std::string failure;
       const auto readiness = check_preferred_capture(stream, named_cert_p->uuid, launch_session->prefer_vulkan_video, failure);
       if (readiness != video::capture_readiness_status_e::ready) {
-        if (config::video.ignore_encoder_probe_failure) {
+        // Strict GPU-only is the client's own request: never waived.
+        if (config::video.ignore_encoder_probe_failure && !launch_session->strict_gpu_only) {
           // The same escape hatch the encoder probe honours.
           BOOST_LOG(warning) << "Capture readiness: " << failure << "; continuing due to user configuration."sv;
         } else {
@@ -2233,6 +2236,11 @@ namespace nvhttp {
       )
     );
     tree.put("root.gamesession", 1);
+    // Tells the client this host enforces its strict GPU-only request; an
+    // older host that ignores the request never says so.
+    if (launch_session->strict_gpu_only) {
+      tree.put("root.strictGpuOnly", 1);
+    }
   }
 
   void resume(bool &host_audio, resp_https_t response, req_https_t request) {
@@ -2437,7 +2445,7 @@ namespace nvhttp {
       return;
     }
 
-    if ((launch_session->prefer_vulkan_video || config::video.encoder == "vulkan") &&
+    if ((launch_session->prefer_vulkan_video || config::video.encoder == "vulkan" || launch_session->strict_gpu_only) &&
         !launch_session->input_only && rtsp_stream::session_count() == 0) {
       video::config_t stream {};
       stream.width = launch_session->width;
@@ -2445,11 +2453,13 @@ namespace nvhttp {
       stream.display_name = launch_session->display_name;
       stream.kwin_wayland_socket = launch_session->kwin_wayland_socket;
       stream.kwin_pipewire_socket = launch_session->kwin_pipewire_socket;
+      stream.strict_gpu_only = launch_session->strict_gpu_only;
       stream.dynamicRange = launch_session->enable_hdr ? 1 : 0;
       stream.framerate = launch_session->fps / 1000;
       std::string failure;
       const auto readiness = check_preferred_capture(stream, named_cert_p->uuid, launch_session->prefer_vulkan_video, failure);
-      if (readiness != video::capture_readiness_status_e::ready && !config::video.ignore_encoder_probe_failure) {
+      if (readiness != video::capture_readiness_status_e::ready &&
+          (!config::video.ignore_encoder_probe_failure || launch_session->strict_gpu_only)) {
         if (launch_session->session_virtual_display_cleanup_pending) {
           VDISPLAY::removeVirtualDisplay(launch_session->display_guid);
         }
@@ -2482,6 +2492,9 @@ namespace nvhttp {
       )
     );
     tree.put("root.resume", 1);
+    if (launch_session->strict_gpu_only) {
+      tree.put("root.strictGpuOnly", 1);
+    }
 
 #if defined HERMES_TRAY && HERMES_TRAY >= 1
     system_tray::update_tray_client_connected(named_cert_p->name);

@@ -493,6 +493,8 @@
         "isolated_hide_hid_gamepads_desc": "Switch Pro, DualShock 4 and DualSense emulation are HID devices that a kernel driver turns into a gamepad. Steam reads them through hidraw and does not grab that gamepad, so a game reading it as well gets every press twice: raw and through Steam Input. When enabled, an isolated session gets only their hidraw nodes, and games see Steam Input's controller alone. A game run without Steam Input then has no controller.",
         "pyrowave": "PyroWave (Experimental)",
         "pyrowave_desc": "Advertise the optional Vulkan PyroWave codec to Hestia clients. Requires a build with pyrowave-shared and is intended for high-bandwidth LAN streaming.",
+        "strict_gpu_only": "Strict GPU-only streaming (Beta)",
+        "strict_gpu_only_desc": "Refuse a stream whose picture would be copied through CPU memory on this host, and tell the client why. Off: every stream is allowed, and the log says how each frame reached the encoder.",
         "install_steam_audio_drivers": "Install Steam Audio Drivers",
         "install_steam_audio_drivers_desc": "If Steam is installed, this will automatically install the Steam Streaming Speakers driver to support 5.1/7.1 surround sound and muting host audio.",
         "isolated_virtual_display_option": "Use the Virtual Display exclusively",

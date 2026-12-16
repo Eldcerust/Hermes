@@ -2814,6 +2814,47 @@ sensitive to packet loss.
   </tbody>
 </table>
 
+### strict_gpu_only
+
+<table>
+  <tbody>
+    <tr>
+        <td>Description</td>
+        <td colSpan={2}>
+
+**Beta.** Refuse a stream whose picture would be copied through CPU memory on this host. With it on, every
+frame must reach a hardware encoder from GPU memory (a DMA-BUF or a CUDA texture). A capture that copies
+frames into system memory, or the software encoder, makes the launch check fail with the reason, and the
+client is told why instead of getting a slower stream. A stream that changes to such a path while it runs
+is ended. A capture route that cannot say where its frames are kept is treated the same as a CPU copy, so
+strict mode only passes on positive evidence.
+
+A client can also ask for strict mode for one launch with the `strictGpuOnly=1` launch or resume
+argument. Hermes runs the launch check for that session even when it would otherwise skip it, and answers
+with `strictGpuOnly` set to 1 in the launch or resume reply, so the client knows this host enforced it.
+A host without this setting does not send that answer.
+
+With it off (the default), nothing changes, and Hermes only logs at the end of each stream how many frames
+came from GPU memory, how many went through CPU memory, and how many came from a route that does not say.
+The last launch check also reports this in the troubleshooting report and its readiness API
+(`pixel_path`: `gpu`, `cpu` or `unknown`).
+
+The check covers the frames handed to the encoder. Compressed video still goes through the CPU to the
+network, as it must.
+
+</td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colSpan={2}>`disabled`</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colSpan={2}>`strict_gpu_only = enabled`</td>
+    </tr>
+  </tbody>
+</table>
+
 ### hevc_mode
 
 <table>
