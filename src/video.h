@@ -498,9 +498,11 @@ namespace video {
     /**
      * @brief Check frames from one capture until one reaches a verdict.
      * @details check returns true for a frame that was still being drawn; it
-     * is released and the next frame of the same capture is checked, until
-     * the deadline. Capture is started once, so a backend that allows one
-     * capture at a time is never asked for a second.
+     * is released and the next frame of the same capture is checked. The
+     * deadline is the budget for starting a check on a new frame: a frame
+     * that arrives after it is not checked, while a check already started
+     * runs to its own limits. Capture is started once, so a backend that
+     * allows one capture at a time is never asked for a second.
      */
     checked_frame_t capture_checked_frame(
       platf::display_t &disp,

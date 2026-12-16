@@ -3841,6 +3841,12 @@ namespace video {
       bool cursor = false;
       seen.status = disp.capture(
         [&](std::shared_ptr<platf::img_t> &&img, bool frame_captured) {
+          // The deadline bounds when a new frame may still be checked; a
+          // frame arriving after it is not started on.
+          if (std::chrono::steady_clock::now() >= deadline) {
+            seen.timed_out = true;
+            return false;
+          }
           if (frame_captured && img) {
             seen.frame_seen = true;
             seen.late = check(*img);
@@ -3850,10 +3856,6 @@ namespace video {
               seen.checked = true;
               return false;
             }
-          }
-          if (std::chrono::steady_clock::now() >= deadline) {
-            seen.timed_out = true;
-            return false;
           }
           return true;
         },

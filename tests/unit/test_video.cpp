@@ -252,3 +252,15 @@ TEST(CapturedFrameCheck, ADisconnectAfterALateFrameReportsTheCaptureError) {
   EXPECT_FALSE(seen.timed_out);
   EXPECT_EQ(seen.status, platf::capture_e::error);
 }
+
+TEST(CapturedFrameCheck, AFrameAfterTheDeadlineIsNotChecked) {
+  scripted_display_t display;
+  int checks = 0;
+  const auto seen = video::detail::capture_checked_frame(display, std::chrono::steady_clock::now() - std::chrono::milliseconds(1), [&](platf::img_t &) {
+    ++checks;
+    return false;
+  });
+  EXPECT_FALSE(seen.checked);
+  EXPECT_TRUE(seen.timed_out);
+  EXPECT_EQ(checks, 0);
+}
