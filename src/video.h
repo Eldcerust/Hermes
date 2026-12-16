@@ -5,6 +5,8 @@
 #pragma once
 
 // standard includes
+#include <chrono>
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -482,6 +484,30 @@ namespace video {
     std::int64_t checked_at {0};  ///< Unix time of the check, in seconds.
     std::string client;  ///< The paired client whose launch ran the check.
   };
+
+  namespace detail {
+    /// What capture_checked_frame() saw.
+    struct checked_frame_t {
+      bool checked {false};  ///< A frame was checked to a verdict.
+      bool frame_seen {false};  ///< Capture delivered at least one real frame.
+      bool late {false};  ///< The last frame offered was still being drawn.
+      bool timed_out {false};  ///< The deadline passed first.
+      platf::capture_e status {platf::capture_e::ok};  ///< What capture returned.
+    };
+
+    /**
+     * @brief Check frames from one capture until one reaches a verdict.
+     * @details check returns true for a frame that was still being drawn; it
+     * is released and the next frame of the same capture is checked, until
+     * the deadline. Capture is started once, so a backend that allows one
+     * capture at a time is never asked for a second.
+     */
+    checked_frame_t capture_checked_frame(
+      platf::display_t &disp,
+      std::chrono::steady_clock::time_point deadline,
+      const std::function<bool(platf::img_t &)> &check
+    );
+  }  // namespace detail
 
   /**
    * @brief The result of the last check_capture_path().

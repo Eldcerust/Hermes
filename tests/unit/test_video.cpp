@@ -175,3 +175,80 @@ TEST(CaptureReadinessMode, SdrClientMustNotEncodeHdrOutputAsSdr) {
 TEST(CaptureReadinessMode, HdrOutputRequiresAnHdrCodec) {
   EXPECT_FALSE(video::choose_capture_readiness_mode(true, true, false, false).has_value());
 }
+
+namespace {
+  /// A display that allows one capture at a time, like private KWin, and
+  /// delivers a scripted series of frames.
+  struct scripted_display_t: platf::display_t {
+    int starts {0};
+    bool active {false};
+    int frames {2};
+    bool disconnect_after_frames {false};
+
+    platf::capture_e capture(const push_captured_image_cb_t &push, const pull_free_image_cb_t &, bool *) override {
+      if (active) {
+        return platf::capture_e::error;  // A second screencast is refused.
+      }
+      active = true;
+      ++starts;
+      for (int i = 0; i < frames; ++i) {
+        auto img = std::make_shared<platf::img_t>();
+        img->frame_timestamp = std::chrono::steady_clock::time_point {} + std::chrono::milliseconds(i);
+        if (!push(std::move(img), true)) {
+          return platf::capture_e::ok;
+        }
+      }
+      if (disconnect_after_frames) {
+        return platf::capture_e::error;
+      }
+      for (;;) {
+        if (!push(nullptr, false)) {
+          return platf::capture_e::ok;
+        }
+      }
+    }
+
+    std::shared_ptr<platf::img_t> alloc_img() override {
+      return std::make_shared<platf::img_t>();
+    }
+
+    int dummy_img(platf::img_t *) override {
+      return 0;
+    }
+  };
+}  // namespace
+
+TEST(CapturedFrameCheck, ALateFirstFrameYieldsToTheNextFrameOfTheSameCapture) {
+  scripted_display_t display;
+  int checks = 0;
+  const auto seen = video::detail::capture_checked_frame(display, std::chrono::steady_clock::now() + std::chrono::seconds(5), [&](platf::img_t &) {
+    return ++checks == 1;  // The first frame is still being drawn.
+  });
+  EXPECT_TRUE(seen.checked);
+  EXPECT_FALSE(seen.late);
+  EXPECT_EQ(checks, 2);
+  EXPECT_EQ(display.starts, 1);
+}
+
+TEST(CapturedFrameCheck, FramesThatStayLateEndAtTheDeadline) {
+  scripted_display_t display;
+  const auto seen = video::detail::capture_checked_frame(display, std::chrono::steady_clock::now() + std::chrono::milliseconds(50), [](platf::img_t &) {
+    return true;
+  });
+  EXPECT_FALSE(seen.checked);
+  EXPECT_TRUE(seen.late);
+  EXPECT_TRUE(seen.timed_out);
+  EXPECT_EQ(display.starts, 1);
+}
+
+TEST(CapturedFrameCheck, ADisconnectAfterALateFrameReportsTheCaptureError) {
+  scripted_display_t display;
+  display.frames = 1;
+  display.disconnect_after_frames = true;
+  const auto seen = video::detail::capture_checked_frame(display, std::chrono::steady_clock::now() + std::chrono::seconds(5), [](platf::img_t &) {
+    return true;
+  });
+  EXPECT_FALSE(seen.checked);
+  EXPECT_FALSE(seen.timed_out);
+  EXPECT_EQ(seen.status, platf::capture_e::error);
+}
