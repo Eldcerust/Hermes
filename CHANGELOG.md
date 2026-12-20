@@ -12,6 +12,8 @@ run `scripts/bump-version.sh <major|minor|patch>` — it moves everything under
 ## [Unreleased]
 
 ### Added
+- Experimental browser sessions can receive media over WebTransport. A
+  separate TLS WebSocket listener can be enabled for browser fallback.
 - RTSP OPTIONS advertises support for opening the next connection early so
   compatible Hestia clients can reduce stream startup time on higher-RTT routes.
 - The client's microphone (`stream_mic`) also works when streaming the host's

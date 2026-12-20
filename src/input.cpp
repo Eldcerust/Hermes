@@ -31,6 +31,9 @@ extern "C" {
 #include "platform/common.h"
 #include "thread_pool.h"
 #include "utility.h"
+#ifdef HERMES_BUILD_WEBTRANSPORT
+  #include "webtransport_listener.h"
+#endif
 
 // Win32 WHEEL_DELTA constant
 #ifndef WHEEL_DELTA
@@ -250,6 +253,9 @@ namespace input {
     bool right_alt_pressed = false;
 
     std::vector<gamepad_t> gamepads;
+#ifdef HERMES_BUILD_WEBTRANSPORT
+    int webtransport_gamepad_id {-1};
+#endif
     std::shared_ptr<gamepad_state_file_t> gamepad_state;
     std::unique_ptr<platf::client_input_t> client_context;
     std::string client_id;
@@ -1353,6 +1359,70 @@ namespace input {
     gamepad.gamepad_state = gamepad_state;
   }
 
+#ifdef HERMES_BUILD_WEBTRANSPORT
+  static void release_webtransport_gamepad(input_t &input) {
+    if (input.webtransport_gamepad_id >= 0) {
+      free_gamepad(*input.platform_input, std::exchange(input.webtransport_gamepad_id, -1));
+    }
+  }
+
+  static void update_webtransport_gamepad(input_t &input, const platf::gamepad_state_t &state) {
+    if (input.webtransport_gamepad_id < 0) {
+      const auto id = alloc_id(gamepadMask);
+      if (id < 0) {
+        return;
+      }
+
+      // Keep the browser device outside the GameStream slots, including
+      // the slots an isolated seat can retain across a reconnect.
+      constexpr auto browser_slot = static_cast<std::uint8_t>(MAX_GAMEPADS);
+      // Use the platform identity for the allocated global index. Two
+      // browser launches from the same paired device can be active at once.
+      if (platf::alloc_gamepad(*input.platform_input, {id, browser_slot}, {}, {})) {
+        free_id(gamepadMask, id);
+        return;
+      }
+      input.webtransport_gamepad_id = id;
+    }
+    platf::gamepad_update(*input.platform_input, input.webtransport_gamepad_id, state);
+  }
+
+  static void poll_webtransport_gamepad(std::shared_ptr<input_t> input, std::shared_ptr<webtransport::media_offer_t> offer,
+                                       std::function<bool()> permitted) {
+    using event = webtransport::media_offer_t::gamepad_event;
+    // Keep one pending task per stream and yield after one queue's worth
+    // of updates so other input gets serviced under sustained traffic.
+    for (int i = 0; i < 32; ++i) {
+      if (!config::input.controller || !permitted()) {
+        release_webtransport_gamepad(*input);
+        offer->close_gamepad();
+        return;
+      }
+
+      platf::gamepad_state_t state {};
+      const auto next = offer->poll_gamepad(state);
+      if (next == event::idle) {
+        break;
+      }
+      if (next == event::state) {
+        update_webtransport_gamepad(*input, state);
+      } else {
+        release_webtransport_gamepad(*input);
+        if (next == event::ended) {
+          offer->close_gamepad();
+          return;
+        }
+      }
+    }
+    task_pool.pushDelayed(poll_webtransport_gamepad, 4ms, std::move(input), std::move(offer), std::move(permitted));
+  }
+
+  void start_webtransport_gamepad(std::shared_ptr<input_t> input, std::shared_ptr<webtransport::media_offer_t> offer,
+                                 std::function<bool()> permitted) {
+    task_pool.push(poll_webtransport_gamepad, std::move(input), std::move(offer), std::move(permitted));
+  }
+#endif
+
   enum class batch_result_e {
     batched,  ///< This entry was batched with the source entry
     not_batchable,  ///< Not eligible to batch but continue attempts to batch
@@ -1888,6 +1958,9 @@ namespace input {
 
     // Ensure input is synchronous, by using the task_pool
     task_pool.push([input]() {
+#ifdef HERMES_BUILD_WEBTRANSPORT
+      release_webtransport_gamepad(*input);
+#endif
       for (int x = 0; x < input->mouse_press.size(); ++x) {
         if (input->mouse_press[x]) {
           platf::button_mouse(*input->platform_input, x, true);

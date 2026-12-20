@@ -10,6 +10,7 @@
 #include "utility.h"
 
 #include <bitset>
+#include <chrono>
 #include <memory>
 #include <optional>
 #include <string>
@@ -95,7 +96,11 @@ namespace audio {
   };
 
   using buffer_t = util::buffer_t<std::uint8_t>;
-  using packet_t = std::pair<void *, buffer_t>;
+  struct packet_t {
+    void *channel_data;
+    buffer_t data;
+    std::chrono::steady_clock::time_point source_timestamp;
+  };
   using audio_ctx_ref_t = safe::shared_t<audio_ctx_t>::ptr_t;
 
   void capture(safe::mail_t mail, config_t config, void *channel_data);

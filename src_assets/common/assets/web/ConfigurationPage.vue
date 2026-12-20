@@ -158,6 +158,12 @@ export default defineComponent({
           name: "Network",
           options: {
             "hestia_webtransport_port": 0,
+            "hestia_browser_webtransport_port": 0,
+            "hestia_browser_webtransport_origin": "",
+            "hestia_browser_webtransport_keys": "[]",
+            "hestia_browser_websocket_url": "",
+            "hestia_browser_websocket_certificate": "",
+            "hestia_browser_websocket_private_key": "",
             "upnp": "disabled",
             // Must match the server default in config.cpp. The save handler
             // drops any value equal to the default here, so a mismatch makes
