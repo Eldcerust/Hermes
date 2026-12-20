@@ -2121,16 +2121,112 @@ fullscreen game, move onto the virtual display.
 
 ### hestia_webtransport_port
 
-The UDP port for the experimental Hestia WebTransport status endpoint. The
+The UDP port for the experimental Hestia WebTransport endpoint. The
 default is 0, which disables the endpoint. This setting needs a
 [WebTransport-enabled build](building.md#experimental-hestia-webtransport).
 The host uses its configured address family and checks the current paired
-certificate and direct Internet permission before allowing control requests.
+certificate and direct Internet permission before allowing control requests
+or an explicitly requested media mirror.
 
 Only paired HTTPS capability requests on a permitted route receive the bound
 port. The GameStream ports keep serving existing clients. Hermes does not add
 this experimental port to its UPnP mappings.
 
+
+### hestia_browser_webtransport_port
+
+Set a separate UDP port for the experimental browser status listener. It
+requires a [WebTransport-enabled build](building.md#experimental-hestia-webtransport)
+and defaults to 0, which disables the listener. Browser requests must also
+meet the `origin_web_ui_allowed` network policy.
+
+### hestia_browser_webtransport_origin
+
+The browser application's exact serialized origin, for example
+`https://client.example` without a trailing slash.
+
+### hestia_browser_webtransport_keys
+
+A bracketed, comma-separated list of approved uncompressed P-256 public
+keys in hex. Each key has 130 hexadecimal characters and begins with
+`04`. Restart Hermes to apply edits to the approved keys.
+
+Hermes generates a dedicated 24-hour P-256 certificate in memory and renews
+it after 12 hours. Renewal stops the existing browser listener and rebinds
+the configured port with a fresh certificate. Native paired connections use
+their existing listener.
+
+An authenticated web UI session can GET `/api/hestia/v1/browser/endpoint`
+to obtain the active UDP port, path and SHA-256 certificate pin. Use the
+Hermes host address for the WebTransport connection and fetch the current
+pin again after certificate renewal or a host restart.
+
+An authorized paired client may add `hestiaBrowserWebTransportKey` with one
+enrolled public key to `/launch` or `/resume`. On a successful offer the
+paired HTTPS reply includes `hestiaBrowserWebTransportPort`,
+`hestiaBrowserWebTransportTicket`, and `hestiaBrowserWebTransportCertificateSha256`.
+A running fallback adds `hestiaBrowserWebSocketUrl` to the same offer.
+The paired client delivers the ticket and pin to the intended browser. The
+browser claims the single-use ticket on `/hestia/browser/control` with that
+key. The offer expires after ten seconds and mirrors the encoded stream from
+the paired client's launch. Request a 60 fps H.264 SDR stereo stream for the
+current browser validation path. Use one mirror recipient per launch. A request
+including both browser and native mirror options still runs the GameStream
+launch and omits the mirror offer.
+
+An authenticated paired launch can also request browser controller input with
+the `hestiaBrowserWebTransportInput=1` launch or resume parameter. The associated
+browser key must already be approved. Hermes requires controller input to be
+enabled and the paired device to have controller permission. The browser
+controller uses a separate virtual gamepad on the stream's own seat. Hermes
+releases it on controller disconnect, permission revocation or stream end.
+
+Claiming a native or browser mirror asks the encoder for a keyframe. The
+claimed media session can also request a keyframe after loss. Hermes checks
+current permission and limits encoder requests from that mirror to one every
+250 ms. The request is consumed through the same encoder event as the
+GameStream keyframe request.
+
+When a mirrored stream ends, Hermes logs sender statistics for video and
+Opus under the launch session ID. The logs count queue rejections and
+measure queue residence and submission time in microseconds for complete
+units handed to Quinn. The snapshot can include queued units that are
+still being submitted when the GameStream session ends.
+
+### hestia_browser_websocket_url
+
+Optional WebSocket fallback for an enabled browser WebTransport listener.
+It requires a Hestia adapter built with the `browser-websocket` feature.
+The URL supplies the hostname advertised to the browser and the TCP port
+Hermes binds. Include the browser control path in the URL and use a
+certificate chain the browser already trusts for that hostname.
+
+~~~ini
+hestia_browser_websocket_url = wss://stream.example.net:8443/hestia/browser/control
+hestia_browser_websocket_certificate = /path/to/fullchain.pem
+hestia_browser_websocket_private_key = /path/to/privkey.pem
+~~~
+
+### hestia_browser_websocket_certificate
+
+The PEM certificate chain trusted by the browser for the WebSocket hostname.
+Hermes reads it at listener startup and renewal.
+
+### hestia_browser_websocket_private_key
+
+The PEM private key matching the WebSocket chain. Hermes reads it at listener
+startup and renewal.
+
+The web UI's authenticated browser endpoint response
+includes `websocket_url` after the bind succeeds. The browser uses the
+same approved origin, key, and single-use launch ticket over either
+transport. The fallback carries reliable H.264 and Opus media. Browser
+controller input uses WebTransport in this release stage.
+
+If the URL is empty, Hermes only starts browser WebTransport. If the
+WebSocket identity, configuration, or bind fails, the browser endpoint
+continues serving over WebTransport. Hermes leaves TCP port mapping to
+the host administrator.
 
 ### upnp
 

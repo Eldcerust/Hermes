@@ -280,6 +280,128 @@ jobs:
           bun run typecheck
           bun run test
 
+      - name: Detect Hestia WebTransport host changes
+        id: webtransport-build
+        shell: bash
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          enabled=true
+          if [[ "$BASE" =~ ^[0-9a-f]{40}$ ]] &&
+             git diff --quiet "$BASE" HEAD -- \
+               .github/workflows/build.yml mcpp/host \
+               scripts/tests/hestia-webtransport-host.sh \
+               'scripts/prepare-mcpp-*.sh' 'src/*webtransport*' \
+               src/config.cpp src/config.h src/confighttp.cpp src/nvhttp.cpp \
+               src/stream.cpp src/video.cpp src/audio.cpp; then
+            enabled=false
+          fi
+          echo "enabled=$enabled" >> "$GITHUB_OUTPUT"
+
+      - name: Check out the pinned Hestia transport adapter
+        if: steps.webtransport-build.outputs.enabled == 'true'
+        uses: actions/checkout@v7.0.1
+        with:
+          repository: Open-Pantheon/hestia
+          # Merged browser transport adapter from Open-Pantheon/hestia#147.
+          ref: f8af72d11f1883f594c92d16484d0b4d86904629
+          path: .ci-cache/hestia-webtransport
+          persist-credentials: false
+
+      - name: Install the Hestia Rust toolchain
+        if: steps.webtransport-build.outputs.enabled == 'true'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: '1.95.0'
+
+      - name: Build and link the WebTransport-enabled host
+        id: webtransport-host
+        if: steps.webtransport-build.outputs.enabled == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          adapter="$GITHUB_WORKSPACE/.ci-cache/hestia-webtransport/crates/hestia-webtransport"
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/hestia-webtransport-target"
+          cargo rustc --locked --release --manifest-path "$adapter/Cargo.toml" \
+            --features hermes-abi,browser-websocket --lib --crate-type staticlib
+
+          export HERMES_MCPP_WEBTRANSPORT_ARCHIVE="$CARGO_TARGET_DIR/release/libhestia_webtransport.a"
+          export HERMES_MCPP_WEBTRANSPORT_HEADERS="$adapter/include"
+          test -s "$HERMES_MCPP_WEBTRANSPORT_ARCHIVE"
+          mcpp build --offline --release -p hermes-host --features web-assets,webtransport
+
+          result="$(jq -er '.data.result | strings | select(length > 0)' target/.last-result.json)"
+          host="$(jq -er '[.data.artifacts[] | select(.kind == "bin" and .name == "hermes") | .path] |
+            if length == 1 then .[0] else error("expected exactly one Hermes executable") end' "$result")"
+          test -x "$host"
+          config="$(mktemp -d)"
+          trap 'rm -rf -- "$config"' EXIT
+          XDG_CONFIG_HOME="$config" timeout 15s "$host" --version | tee "$RUNNER_TEMP/hermes-webtransport-version.log"
+          grep -F "version:" "$RUNNER_TEMP/hermes-webtransport-version.log" >/dev/null
+          printf 'binary=%s\n' "$(realpath "$host")" >> "$GITHUB_OUTPUT"
+
+      - name: Check out the pinned Chromium pairing probe
+        if: steps.webtransport-build.outputs.enabled == 'true'
+        uses: actions/checkout@v7.0.1
+        with:
+          repository: PunkUnity/hestia-rs
+          # Browser acceptance and direct WSS verification from fork PR #5.
+          ref: ea6c4eddcc64093514a7c57a828962cc1e1c686f
+          path: .ci-cache/hestia-browser-probe
+          persist-credentials: false
+
+      - name: Check out the pinned native decoder probe
+        if: steps.webtransport-build.outputs.enabled == 'true'
+        uses: actions/checkout@v7.0.1
+        with:
+          repository: PunkUnity/hestia-rs
+          # Native H.264 and Opus verification from fork PR #7.
+          ref: 1de4bdf6a2c59e3fee3de991bffba1916893f23e
+          path: .ci-cache/hestia-native-probe
+          persist-credentials: false
+
+      - name: Build the Chromium probe bindings
+        if: steps.webtransport-build.outputs.enabled == 'true'
+        shell: bash
+        env:
+          CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS: --cfg=web_sys_unstable_apis
+        run: |
+          set -euo pipefail
+          pacman -S --needed --noconfirm chromium nasm nss pulseaudio python
+          rustup target add wasm32-unknown-unknown --toolchain 1.95.0
+          probe="$GITHUB_WORKSPACE/.ci-cache/hestia-browser-probe/tools/webtransport-control-spike"
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/hestia-webtransport-target"
+          cargo build --locked --release --manifest-path "$probe/Cargo.toml" --target wasm32-unknown-unknown --lib
+
+          bindgen="$RUNNER_TEMP/hestia-wasm-bindgen"
+          archive="$bindgen/wasm-bindgen.tar.gz"
+          mkdir -p "$bindgen"
+          curl --fail --location --silent --show-error --retry 3 --max-time 90 \
+            https://github.com/wasm-bindgen/wasm-bindgen/releases/download/0.2.130/wasm-bindgen-0.2.130-x86_64-unknown-linux-musl.tar.gz \
+            --output "$archive"
+          printf '%s  %s\n' '9687f3bb551b9f66f37ed32a40d7913a00f7962db653054e56857bc306c3227f' "$archive" | sha256sum --check -
+          tar -xzf "$archive" -C "$bindgen" --strip-components=1
+          "$bindgen/wasm-bindgen" --target web --out-dir "$RUNNER_TEMP/hestia-browser-bindings" \
+            "$CARGO_TARGET_DIR/wasm32-unknown-unknown/release/webtransport_control_spike.wasm"
+
+      - name: Exercise paired status and live QUIC, WSS, and GameStream media
+        if: steps.webtransport-build.outputs.enabled == 'true'
+        shell: bash
+        env:
+          HERMES_TEST_HOST: ${{ steps.webtransport-host.outputs.binary }}
+          HERMES_TEST_NATIVE_DECODE: '1'
+        run: |
+          set -euo pipefail
+          status_probe="$GITHUB_WORKSPACE/.ci-cache/hestia-webtransport/tools/webtransport-control-spike"
+          native_probe="$GITHUB_WORKSPACE/.ci-cache/hestia-native-probe/tools/webtransport-control-spike"
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/hestia-webtransport-target"
+          cargo build --locked --release --manifest-path "$status_probe/Cargo.toml" --bin paired-status
+          cargo build --locked --release --manifest-path "$native_probe/Cargo.toml" --features software-decode --bin paired-media
+          bash scripts/tests/hestia-webtransport-host.sh "$HERMES_TEST_HOST" \
+            "$CARGO_TARGET_DIR/release/paired-status" "$CARGO_TARGET_DIR/release/paired-media" \
+            "$GITHUB_WORKSPACE/.ci-cache/hestia-browser-probe/tools/webtransport-control-spike/browser/paired.py" \
+            "$RUNNER_TEMP/hestia-browser-bindings"
+
       - name: Compile the full Linux test suite
         shell: bash
         env:

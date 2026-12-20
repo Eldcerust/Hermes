@@ -181,6 +181,12 @@ namespace config {
 
     std::string external_ip;
     int webtransport_port {0};
+    int browser_webtransport_port {0};
+    std::string browser_webtransport_origin {};
+    std::vector<std::string> browser_webtransport_keys {};
+    std::string browser_websocket_url {};
+    std::string browser_websocket_certificate {};
+    std::string browser_websocket_private_key {};
   };
 
   struct input_t {

@@ -182,7 +182,7 @@ default = ["wayland"]
 
 [features.webtransport]
 defines = ["HERMES_BUILD_WEBTRANSPORT"]
-sources = ["../../src/webtransport_listener.cpp"]
+sources = ["../../src/webtransport_listener.cpp", "../../src/browser_webtransport_listener.cpp"]
 
 [features.xtest]
 

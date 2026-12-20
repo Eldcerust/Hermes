@@ -48,6 +48,7 @@
 #include "video.h"
 #include "zwpad.h"
 #ifdef HERMES_BUILD_WEBTRANSPORT
+  #include "browser_webtransport_listener.h"
   #include "webtransport_listener.h"
 #endif
 
@@ -1814,6 +1815,49 @@ namespace nvhttp {
     return readiness;
   }
 
+#ifdef HERMES_BUILD_WEBTRANSPORT
+  static void prepare_webtransport_media(rtsp_stream::launch_session_t &session, const args_t &args, const req_https_t &request) {
+    if (session.input_only) {
+      return;
+    }
+    const auto browser = args.find("hestiaBrowserWebTransportKey");
+    const bool native = get_arg(args, "hestiaWebTransportMedia", "0") == "1";
+    try {
+      if (browser == args.end()) {
+        if (native) {
+          session.media_offer = webtransport::prepare_media(session.paired_client, request->remote_endpoint().address());
+        }
+        return;
+      }
+      if (!native && args.count("hestiaBrowserWebTransportKey") == 1 && browser->second.size() == 130) {
+        session.media_offer = webtransport::prepare_browser_media(browser->second);
+        if (session.media_offer && config::input.controller && (session.perm & crypto::PERM::input_controller) != crypto::PERM {} &&
+            args.count("hestiaBrowserWebTransportInput") == 1 && get_arg(args, "hestiaBrowserWebTransportInput", "0") == "1") {
+          session.media_offer->enable_gamepad();
+        }
+      }
+    } catch (const std::bad_alloc &) {
+      BOOST_LOG(warning) << "Could not allocate the optional Hestia WebTransport media offer";
+    }
+  }
+
+  static void write_webtransport_media_offer(pt::ptree &tree, const std::shared_ptr<webtransport::media_offer_t> &offer) {
+    if (offer) {
+      if (offer->browser_certificate_sha256().empty()) {
+        tree.put("root.hestiaWebTransportPort", offer->port());
+        tree.put("root.hestiaWebTransportTicket", offer->ticket());
+      } else {
+        tree.put("root.hestiaBrowserWebTransportPort", offer->port());
+        tree.put("root.hestiaBrowserWebTransportTicket", offer->ticket());
+        tree.put("root.hestiaBrowserWebTransportCertificateSha256", offer->browser_certificate_sha256());
+        if (!offer->browser_websocket_url().empty()) {
+          tree.put("root.hestiaBrowserWebSocketUrl", offer->browser_websocket_url());
+        }
+      }
+    }
+  }
+#endif
+
   void launch(bool &host_audio, resp_https_t response, req_https_t request) {
     std::lock_guard encoder_launch_lock {encoder_launch_mutex};
     print_req<SunshineHTTPS>(request);
@@ -2254,6 +2298,9 @@ namespace nvhttp {
       video::forget_capture_readiness(named_cert_p->uuid);
     }
 
+#ifdef HERMES_BUILD_WEBTRANSPORT
+    prepare_webtransport_media(*launch_session, args, request);
+#endif
     if (!rtsp_stream::launch_session_raise(launch_session)) {
       tree.put("root.<xmlattr>.status_code", 503);
       tree.put("root.<xmlattr>.status_message", "Another client is still completing its RTSP handshake. Please retry.");
@@ -2263,6 +2310,9 @@ namespace nvhttp {
 
     tree.put("root.<xmlattr>.status_code", 200);
     tree.put("root.ServerCodecModeSupport", server_codec_mode_flags());
+#ifdef HERMES_BUILD_WEBTRANSPORT
+    write_webtransport_media_offer(tree, launch_session->media_offer);
+#endif
     tree.put(
       "root.sessionUrl0",
       std::format(
@@ -2510,6 +2560,9 @@ namespace nvhttp {
       }
     }
 
+#ifdef HERMES_BUILD_WEBTRANSPORT
+    prepare_webtransport_media(*launch_session, args, request);
+#endif
     if (!rtsp_stream::launch_session_raise(launch_session)) {
       tree.put("root.resume", 0);
       tree.put("root.<xmlattr>.status_code", 503);
@@ -2519,6 +2572,9 @@ namespace nvhttp {
 
     tree.put("root.<xmlattr>.status_code", 200);
     tree.put("root.ServerCodecModeSupport", server_codec_mode_flags());
+#ifdef HERMES_BUILD_WEBTRANSPORT
+    write_webtransport_media_offer(tree, launch_session->media_offer);
+#endif
     tree.put(
       "root.sessionUrl0",
       std::format(
@@ -2920,9 +2976,33 @@ namespace nvhttp {
       BOOST_LOG(warning) << "Could not start Hestia WebTransport on UDP " << config::nvhttp.webtransport_port
                          << " (status " << webtransport_listener.status() << ')';
     }
+    webtransport::browser_listener_t browser_listener {
+      net::af_to_any_address_string(address_family),
+      static_cast<std::uint16_t>(config::nvhttp.browser_webtransport_port),
+      config::nvhttp.browser_webtransport_origin, config::nvhttp.browser_webtransport_keys,
+      net::from_enum_string(config::nvhttp.origin_web_ui_allowed),
+      {config::nvhttp.browser_websocket_url, config::nvhttp.browser_websocket_certificate, config::nvhttp.browser_websocket_private_key}
+    };
+    browser_listener.refresh();
+    if (const auto port = browser_listener.port()) {
+      BOOST_LOG(info) << "Hestia browser WebTransport status listening on UDP " << port;
+      if (!config::nvhttp.browser_websocket_url.empty()) {
+        if (const auto endpoint = webtransport::advertised_browser_endpoint(); endpoint && !endpoint->websocket_url.empty()) {
+          BOOST_LOG(info) << "Hestia browser WebSocket fallback is available";
+        } else {
+          BOOST_LOG(warning) << "Hestia browser WebSocket fallback could not start (status " << browser_listener.websocket_status() << ')';
+        }
+      }
+    } else if (config::nvhttp.browser_webtransport_port != 0) {
+      BOOST_LOG(warning) << "Could not start Hestia browser WebTransport on UDP " << config::nvhttp.browser_webtransport_port
+                         << " (status " << browser_listener.status() << ')';
+    }
 #else
     if (config::nvhttp.webtransport_port != 0) {
       BOOST_LOG(warning) << "hestia_webtransport_port requires a Hermes build with WebTransport enabled";
+    }
+    if (config::nvhttp.browser_webtransport_port != 0 || !config::nvhttp.browser_websocket_url.empty()) {
+      BOOST_LOG(warning) << "Hestia browser transport requires a Hermes build with WebTransport enabled";
     }
 #endif
 
@@ -2930,6 +3010,9 @@ namespace nvhttp {
     // revocation it held reaches the state file once the file is writable again.
     while (!shutdown_event->view(30s)) {
       retry_pending_state_save();
+#ifdef HERMES_BUILD_WEBTRANSPORT
+      browser_listener.refresh();
+#endif
     }
 
     {
@@ -2939,6 +3022,7 @@ namespace nvhttp {
     }
 
 #ifdef HERMES_BUILD_WEBTRANSPORT
+    browser_listener.stop();
     webtransport_listener.stop();
 #endif
     https_server.stop();

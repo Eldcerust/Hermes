@@ -60,6 +60,7 @@
 #include "network.h"
 #include "nvhttp.h"
 #ifdef HERMES_BUILD_WEBTRANSPORT
+  #include "browser_webtransport_listener.h"
   #include "webtransport_listener.h"
 #endif
 #include "paired_client_registry.h"
@@ -1906,6 +1907,25 @@ namespace confighttp {
     }
 #endif
     send_response(response, capabilities);
+  }
+
+  void getHestiaBrowserEndpoint(resp_https_t response, req_https_t request) {
+    if (!authenticate(response, request)) {
+      return;
+    }
+    nlohmann::json endpoint {{"ok", true}, {"enabled", false}};
+#ifdef HERMES_BUILD_WEBTRANSPORT
+    if (const auto current = webtransport::advertised_browser_endpoint()) {
+      endpoint["enabled"] = true;
+      endpoint["port"] = current->port;
+      endpoint["path"] = webtransport::browser_control_path;
+      endpoint["certificate_sha256"] = current->certificate_sha256;
+      if (!current->websocket_url.empty()) {
+        endpoint["websocket_url"] = current->websocket_url;
+      }
+    }
+#endif
+    send_response(response, endpoint, {{"Cache-Control", "no-store"}});
   }
 
   nlohmann::json hestia_capabilities_json() {
@@ -4818,6 +4838,7 @@ fi')CLIP";
     server.resource["^/api/clipboard/install$"]["POST"] = installClipboard;
     server.resource["^/api/hestia/v1/?$"]["GET"] = getHestiaCapabilities;
     server.resource["^/api/hestia/v1/capabilities$"]["GET"] = getHestiaCapabilities;
+    server.resource["^/api/hestia/v1/browser/endpoint$"]["GET"] = getHestiaBrowserEndpoint;
     server.resource["^/api/hestia/v1/session/prepare$"]["POST"] = prepare_hestia_session;
     server.resource["^/api/hestia/v1/stream/probe$"]["POST"] = start_hestia_media_probe;
     server.resource["^/api/hestia/v1/session/stop$"]["POST"] = stop_hestia_session;

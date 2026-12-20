@@ -23,6 +23,48 @@ const effectivePort = computed(() => Number(config.value.port ?? defaultPort))
       <div class="form-text">{{ $t('config.hestia_webtransport_port_desc') }}</div>
     </div>
 
+    <div class="mb-3">
+      <label for="hestia_browser_webtransport_port" class="form-label">{{ $t('config.hestia_browser_webtransport_port') }}</label>
+      <input id="hestia_browser_webtransport_port" type="number" min="0" max="65535" step="1" placeholder="0"
+             class="form-control" v-model="config.hestia_browser_webtransport_port" />
+      <div class="form-text">{{ $t('config.hestia_browser_webtransport_port_desc') }}</div>
+    </div>
+
+    <div class="mb-3">
+      <label for="hestia_browser_webtransport_origin" class="form-label">{{ $t('config.hestia_browser_webtransport_origin') }}</label>
+      <input id="hestia_browser_webtransport_origin" type="text"
+             class="form-control" v-model="config.hestia_browser_webtransport_origin" />
+      <div class="form-text">{{ $t('config.hestia_browser_webtransport_origin_desc') }}</div>
+    </div>
+
+    <div class="mb-3">
+      <label for="hestia_browser_webtransport_keys" class="form-label">{{ $t('config.hestia_browser_webtransport_keys') }}</label>
+      <input id="hestia_browser_webtransport_keys" type="text"
+             class="form-control" v-model="config.hestia_browser_webtransport_keys" />
+      <div class="form-text">{{ $t('config.hestia_browser_webtransport_keys_desc') }}</div>
+    </div>
+
+    <div class="mb-3">
+      <label for="hestia_browser_websocket_url" class="form-label">{{ $t('config.hestia_browser_websocket_url') }}</label>
+      <input id="hestia_browser_websocket_url" type="text"
+             class="form-control" v-model="config.hestia_browser_websocket_url" />
+      <div class="form-text">{{ $t('config.hestia_browser_websocket_url_desc') }}</div>
+    </div>
+
+    <div class="mb-3">
+      <label for="hestia_browser_websocket_certificate" class="form-label">{{ $t('config.hestia_browser_websocket_certificate') }}</label>
+      <input id="hestia_browser_websocket_certificate" type="text"
+             class="form-control" v-model="config.hestia_browser_websocket_certificate" />
+      <div class="form-text">{{ $t('config.hestia_browser_websocket_certificate_desc') }}</div>
+    </div>
+
+    <div class="mb-3">
+      <label for="hestia_browser_websocket_private_key" class="form-label">{{ $t('config.hestia_browser_websocket_private_key') }}</label>
+      <input id="hestia_browser_websocket_private_key" type="text"
+             class="form-control" v-model="config.hestia_browser_websocket_private_key" />
+      <div class="form-text">{{ $t('config.hestia_browser_websocket_private_key_desc') }}</div>
+    </div>
+
     <!-- UPnP -->
     <Checkbox class="mb-3"
               id="upnp"

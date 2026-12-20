@@ -989,6 +989,12 @@ namespace config {
 
     string_f(vars, "external_ip", nvhttp.external_ip);
     int_between_f(vars, "hestia_webtransport_port", nvhttp.webtransport_port, {0, 65535});
+    int_between_f(vars, "hestia_browser_webtransport_port", nvhttp.browser_webtransport_port, {0, 65535});
+    string_f(vars, "hestia_browser_webtransport_origin", nvhttp.browser_webtransport_origin);
+    list_string_f(vars, "hestia_browser_webtransport_keys", nvhttp.browser_webtransport_keys);
+    string_f(vars, "hestia_browser_websocket_url", nvhttp.browser_websocket_url);
+    string_f(vars, "hestia_browser_websocket_certificate", nvhttp.browser_websocket_certificate);
+    string_f(vars, "hestia_browser_websocket_private_key", nvhttp.browser_websocket_private_key);
     list_prep_cmd_f(vars, "global_prep_cmd", config::sunshine.prep_cmds);
     list_prep_cmd_f(vars, "global_state_cmd", config::sunshine.state_cmds);
     list_server_cmd_f(vars, "server_cmd", config::sunshine.server_cmds);
