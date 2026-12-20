@@ -12,6 +12,8 @@ run `scripts/bump-version.sh <major|minor|patch>` — it moves everything under
 ## [Unreleased]
 
 ### Added
+- The Hestia documentation now includes the transport Research and QUIC
+  validation pages.
 - Experimental browser sessions can receive media over WebTransport. A
   separate TLS WebSocket listener can be enabled for browser fallback.
 - RTSP OPTIONS advertises support for opening the next connection early so
