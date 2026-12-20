@@ -350,13 +350,23 @@ jobs:
           path: .ci-cache/hestia-browser-probe
           persist-credentials: false
 
+      - name: Check out the pinned Chromium video repair probe
+        if: steps.webtransport-build.outputs.enabled == 'true'
+        uses: actions/checkout@v7.0.1
+        with:
+          repository: PunkUnity/hestia-rs
+          # Chromium repair verification from fork PR #21.
+          ref: 913faac7d6af2c1fd8f52b61d0fac3073e114432
+          path: .ci-cache/hestia-browser-repair-probe
+          persist-credentials: false
+
       - name: Check out the pinned native decoder probe
         if: steps.webtransport-build.outputs.enabled == 'true'
         uses: actions/checkout@v7.0.1
         with:
           repository: PunkUnity/hestia-rs
-          # Native H.264 and Opus verification from fork PR #7.
-          ref: 1de4bdf6a2c59e3fee3de991bffba1916893f23e
+          # Native media, loopback failover, and peer-port rebinding from fork PR #19.
+          ref: 3d31a25bb6bee6784eb26689d95b7c21e064d497
           path: .ci-cache/hestia-native-probe
           persist-credentials: false
 
@@ -367,11 +377,9 @@ jobs:
           CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS: --cfg=web_sys_unstable_apis
         run: |
           set -euo pipefail
-          pacman -S --needed --noconfirm chromium nasm nss pulseaudio python
+          pacman -S --needed --noconfirm chromium nasm nss pulseaudio python xorg-xsetroot
           rustup target add wasm32-unknown-unknown --toolchain 1.95.0
-          probe="$GITHUB_WORKSPACE/.ci-cache/hestia-browser-probe/tools/webtransport-control-spike"
           export CARGO_TARGET_DIR="$RUNNER_TEMP/hestia-webtransport-target"
-          cargo build --locked --release --manifest-path "$probe/Cargo.toml" --target wasm32-unknown-unknown --lib
 
           bindgen="$RUNNER_TEMP/hestia-wasm-bindgen"
           archive="$bindgen/wasm-bindgen.tar.gz"
@@ -381,8 +389,12 @@ jobs:
             --output "$archive"
           printf '%s  %s\n' '9687f3bb551b9f66f37ed32a40d7913a00f7962db653054e56857bc306c3227f' "$archive" | sha256sum --check -
           tar -xzf "$archive" -C "$bindgen" --strip-components=1
-          "$bindgen/wasm-bindgen" --target web --out-dir "$RUNNER_TEMP/hestia-browser-bindings" \
-            "$CARGO_TARGET_DIR/wasm32-unknown-unknown/release/webtransport_control_spike.wasm"
+          for fixture in browser browser-repair; do
+            probe="$GITHUB_WORKSPACE/.ci-cache/hestia-$fixture-probe/tools/webtransport-control-spike"
+            cargo build --locked --release --manifest-path "$probe/Cargo.toml" --target wasm32-unknown-unknown --lib
+            "$bindgen/wasm-bindgen" --target web --out-dir "$RUNNER_TEMP/hestia-$fixture-bindings" \
+              "$CARGO_TARGET_DIR/wasm32-unknown-unknown/release/webtransport_control_spike.wasm"
+          done
 
       - name: Exercise paired status and live QUIC, WSS, and GameStream media
         if: steps.webtransport-build.outputs.enabled == 'true'
@@ -390,6 +402,7 @@ jobs:
         env:
           HERMES_TEST_HOST: ${{ steps.webtransport-host.outputs.binary }}
           HERMES_TEST_NATIVE_DECODE: '1'
+          HERMES_TEST_NATIVE_FAILOVER: '1'
         run: |
           set -euo pipefail
           status_probe="$GITHUB_WORKSPACE/.ci-cache/hestia-webtransport/tools/webtransport-control-spike"
@@ -400,7 +413,9 @@ jobs:
           bash scripts/tests/hestia-webtransport-host.sh "$HERMES_TEST_HOST" \
             "$CARGO_TARGET_DIR/release/paired-status" "$CARGO_TARGET_DIR/release/paired-media" \
             "$GITHUB_WORKSPACE/.ci-cache/hestia-browser-probe/tools/webtransport-control-spike/browser/paired.py" \
-            "$RUNNER_TEMP/hestia-browser-bindings"
+            "$RUNNER_TEMP/hestia-browser-bindings" \
+            "$GITHUB_WORKSPACE/.ci-cache/hestia-browser-repair-probe/tools/webtransport-control-spike/browser/paired.py" \
+            "$RUNNER_TEMP/hestia-browser-repair-bindings"
 
       - name: Compile the full Linux test suite
         shell: bash

@@ -3,8 +3,8 @@
 set -euo pipefail
 umask 077
 
-if [[ $# -ne 2 && $# -ne 3 && $# -ne 5 ]]; then
-    printf 'Usage: %s HERMES PAIRED_STATUS [PAIRED_MEDIA [BROWSER_PROBE WASM_BINDINGS]]\n' "$0" >&2
+if [[ $# -ne 2 && $# -ne 3 && $# -ne 5 && $# -ne 7 ]]; then
+    printf 'Usage: %s HERMES PAIRED_STATUS [PAIRED_MEDIA [BROWSER_PROBE WASM_BINDINGS [REPAIR_PROBE REPAIR_BINDINGS]]]\n' "$0" >&2
     exit 2
 fi
 host_binary=$(realpath "$1")
@@ -14,15 +14,24 @@ test -x "$paired_status"
 paired_media=
 browser_probe=
 browser_bindings=
+repair_probe=
+repair_bindings=
 if [[ $# -ge 3 ]]; then
     paired_media=$(realpath "$3")
     test -x "$paired_media"
 fi
-if [[ $# -eq 5 ]]; then
+if [[ $# -ge 5 ]]; then
     browser_probe=$(realpath "$4")
     browser_bindings=$(realpath "$5")
     test -f "$browser_probe"
     test -f "$browser_bindings/webtransport_control_spike_bg.wasm"
+fi
+
+if [[ $# -eq 7 ]]; then
+    repair_probe=$(realpath "$6")
+    repair_bindings=$(realpath "$7")
+    test -f "$repair_probe"
+    test -f "$repair_bindings/webtransport_control_spike_bg.wasm"
 fi
 
 fixture=$(mktemp -d)
@@ -207,6 +216,81 @@ run_media() {
     fi
 }
 
+run_interrupted_media() {
+    local app_id
+    local report
+    app_id=$(find_app_id)
+    report=$(timeout 25s "$paired_media" "$client" "$host_id" "$app_id" 6 \
+        --failover --interrupt-webtransport-ms 1200 | tee "$fixture/media-interrupted.log")
+    printf '%s\n' "$report"
+    grep -Fxq 'launch_resumed=false' <<< "$report"
+    grep -Fxq 'webtransport_status=attached' <<< "$report"
+    grep -Fxq 'gamestream_closed_early=false' <<< "$report"
+    grep -Fxq 'playback_video_decoder_errors=0' <<< "$report"
+    grep -Fxq 'playback_opus_decode_errors=0' <<< "$report"
+    grep -Eq '^playback_video_switch_gap_ms=[0-9]+[.][0-9]+$' <<< "$report"
+    grep -Eq '^playback_opus_switch_gap_ms=[0-9]+[.][0-9]+$' <<< "$report"
+    # Counts beyond the WebTransport inputs prove decoder output after the switch.
+    awk -F= '
+        { metric[$1] = $2 }
+        END {
+            if (metric["interruption_dropped_host_packets"] + 0 > 0 &&
+                metric["interruption_forwarded_after"] + 0 > 0 &&
+                metric["playback_gamestream_video_units"] ~ /^[1-9][0-9]*$/ &&
+                metric["playback_gamestream_opus_units"] ~ /^[1-9][0-9]*$/ &&
+                metric["playback_webtransport_video_units"] + 0 > 0 &&
+                metric["playback_webtransport_opus_units"] + 0 > 0 &&
+                metric["playback_video_decoded_pictures"] + 0 > metric["playback_webtransport_video_units"] + 0 &&
+                metric["playback_opus_nonquiet_packets"] + 0 > metric["playback_webtransport_opus_units"] + 0)
+                exit 0
+            print "Expected a UDP interruption and H.264 and nonquiet Opus decode after the switch" > "/dev/stderr"
+            exit 1
+        }
+    ' <<< "$report"
+}
+
+
+check_rebound_media() {
+    local report=$1
+    grep -Fxq 'launch_resumed=false' <<< "$report" || return 1
+    grep -Fxq 'webtransport_status=attached' <<< "$report" || return 1
+    grep -Fxq 'webtransport_closed_early=false' <<< "$report" || return 1
+    grep -Fxq 'gamestream_closed_early=false' <<< "$report" || return 1
+    grep -Fxq 'playback_video_decoder_errors=0' <<< "$report" || return 1
+    grep -Fxq 'playback_opus_decode_errors=0' <<< "$report" || return 1
+    awk -F= '
+        { metric[$1] = $2 }
+        END {
+            previous_port = metric["rebind_previous_peer_port"] + 0
+            new_port = metric["rebind_new_peer_port"] + 0
+            previous_video = metric["rebind_previous_video_units"] + 0
+            previous_opus = metric["rebind_previous_opus_units"] + 0
+            if (previous_port > 0 && new_port > 0 && previous_port != new_port &&
+                metric["rebind_new_path_host_packets"] + 0 > 0 &&
+                previous_video > 0 && previous_opus > 0 &&
+                metric["rebind_new_path_video_units"] + 0 > 0 &&
+                metric["rebind_new_path_opus_units"] + 0 > 0 &&
+                metric["playback_gamestream_video_units"] ~ /^[0-9]+$/ &&
+                metric["playback_gamestream_opus_units"] ~ /^[0-9]+$/ &&
+                metric["playback_video_decoded_pictures"] - metric["playback_gamestream_video_units"] > previous_video &&
+                metric["playback_opus_nonquiet_packets"] - metric["playback_gamestream_opus_units"] > previous_opus)
+                exit 0
+            print "Expected both tracks to decode on the established WebTransport route after its peer port changed" > "/dev/stderr"
+            exit 1
+        }
+    ' <<< "$report"
+}
+
+run_rebound_media() {
+    local app_id
+    local report
+    app_id=$(find_app_id)
+    report=$(timeout 25s "$paired_media" "$client" "$host_id" "$app_id" 4 \
+        --failover --rebind-webtransport | tee "$fixture/media-rebound.log")
+    printf '%s\n' "$report"
+    check_rebound_media "$report"
+}
+
 start_host() {
     local name=$1
     local port=$2
@@ -226,7 +310,7 @@ file_state = $state/hermes_state.json
 file_apps = $state/apps.json
 hestia_webtransport_port = $port
 EOF
-    if [[ $name == quic || $name == websocket ]]; then
+    if [[ $name == quic || $name == websocket || $name == repair ]]; then
         cat >> "$config" <<EOF
 hestia_browser_webtransport_port = $browser_port
 hestia_browser_webtransport_origin = $browser_origin
@@ -281,7 +365,11 @@ run_status() {
     if [[ $port -eq 0 ]]; then
         grep -Fq 'Hermes did not advertise a supported WebTransport endpoint' <<< "$report"
     fi
-    if [[ -n $paired_media ]]; then
+    if [[ $name == interrupted ]]; then
+        run_interrupted_media
+    elif [[ $name == rebound ]]; then
+        run_rebound_media
+    elif [[ -n $paired_media ]]; then
         run_media "$port"
     fi
     stop_host
@@ -310,12 +398,54 @@ EOF
     certutil -A -d "sql:$nss" -n 'Hestia isolated WSS fixture CA' -t 'C,,' -i "$fixture/wss-ca.pem"
 }
 
+prepare_browser_repair_picture() {
+    # Set a deterministic X11 pattern so the software encoder fragments an IDR.
+    python3 - "$fixture/browser-repair.xbm" <<'PY'
+from pathlib import Path
+import random
+import sys
+
+size = 512
+cell = 16
+rng = random.Random(33)
+pixels = bytearray()
+for y in range(0, size, cell):
+    row = bytes(rng.choice((0x00, 0xff)) for x in range(0, size, cell))
+    doubled = b"".join(bytes((value,)) * (cell // 8) for value in row)
+    pixels.extend(doubled * cell)
+
+with Path(sys.argv[1]).open("w") as bitmap:
+    bitmap.write(f"#define pattern_width {size}\n#define pattern_height {size}\n")
+    bitmap.write("static unsigned char pattern_bits[] = {\n")
+    for offset in range(0, len(pixels), 12):
+        bitmap.write(", ".join(f"0x{value:02x}" for value in pixels[offset:offset + 12]) + ",\n")
+    bitmap.write("};\n")
+PY
+    xsetroot -bitmap "$fixture/browser-repair.xbm" -fg '#25365a' -bg '#d3bf78'
+}
+
+check_browser_repair() {
+    jq -e '
+        .browser_media_status == "attached"
+        and (.video_repair.erased_sequence | type == "number")
+        and .video_repair.recovered == true
+        and .playout.videoDecode.frames > 0
+        and .playout.audioDecoded > 0
+    ' "$1" >/dev/null
+}
+
 run_browser() {
     local transport=$1
     local app_id
     local report="$fixture/browser-$transport.log"
-    local browser_flags=()
-    if [[ $transport == websocket ]]; then
+    local probe=$browser_probe
+    local bindings=$browser_bindings
+    local browser_flags=(--expect-transport "$transport")
+    if [[ $transport == repair ]]; then
+        probe=$repair_probe
+        bindings=$repair_bindings
+        browser_flags=(--verify-video-repair)
+    elif [[ $transport == websocket ]]; then
         browser_flags+=(--websocket-only)
     fi
 
@@ -325,16 +455,19 @@ run_browser() {
         wait_for_listener "$fixture/host-$transport.log" "Hestia browser WebSocket fallback is available"
     fi
     app_id=$(find_app_id)
-    timeout 45s python3 "$browser_probe" sample --profile "$fixture/chromium-profile" \
-        --port "$browser_http_port" --probe "$paired_media" --bindings "$browser_bindings" \
+    timeout 45s python3 "$probe" sample --profile "$fixture/chromium-profile" \
+        --port "$browser_http_port" --probe "$paired_media" --bindings "$bindings" \
         --data-dir "$client" --host-id "$host_id" --app-id "$app_id" --seconds 5 \
-        --playout --expect-transport "$transport" \
+        --playout \
         --browser-arg=--no-sandbox --browser-arg=--disable-dev-shm-usage \
         --browser-arg=--disable-crash-reporter --browser-arg=--no-proxy-server \
         "${browser_flags[@]}" > "$report"
     jq -e '(.gamestream.gamestream_video_sample_units | tonumber > 0) and
            (.gamestream.gamestream_opus_sample_units | tonumber > 0)' "$report" >/dev/null
-    jq '{browser_transport,attach_ms,video:.video.units,opus:.opus.units,
+    if [[ $transport == repair ]]; then
+        check_browser_repair "$report"
+    fi
+    jq '{browser_transport,video_repair,attach_ms,video:.video.units,opus:.opus.units,
         decoded_video:.playout.videoDecode.frames,decoded_opus:.playout.audioDecoded,
         gamestream_video:.gamestream.gamestream_video_sample_units,
         gamestream_opus:.gamestream.gamestream_opus_sample_units}' "$report"
@@ -343,6 +476,11 @@ run_browser() {
 
 run_status enabled "$status_port" 'Paired WebTransport status ready'
 run_status disabled 0 'Paired GameStream status ready'
+if [[ ${HERMES_TEST_NATIVE_FAILOVER:-0} == 1 ]]; then
+    test -x "$paired_media"
+    run_status interrupted "$status_port" 'Paired WebTransport status ready'
+    run_status rebound "$status_port" 'Paired WebTransport status ready'
+fi
 
 if [[ -n $browser_probe ]]; then
     prepare_browser_trust
@@ -355,4 +493,8 @@ if [[ -n $browser_probe ]]; then
         '.origin | select(. == $expected)' "$fixture/browser-key.json")
     run_browser quic
     run_browser websocket
+    if [[ -n $repair_probe ]]; then
+        prepare_browser_repair_picture
+        run_browser repair
+    fi
 fi
