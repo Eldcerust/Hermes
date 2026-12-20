@@ -7508,6 +7508,15 @@ namespace VDISPLAY {
       }
       evdi.disconnect(vdinfo.handle);
       evdi.close(vdinfo.handle);
+      // evdi_close() frees the handle, but this entry stays in
+      // virtual_displays while the lock is released below for the compositor
+      // to restore its layout. Left set, the event pump keeps using the freed
+      // handle in that window, and once its 1 s re-request interval passes it
+      // calls evdi_request_update() on it: libevdi logs EBADF and writes into
+      // freed memory, which is the crash in #249. The pump, the watchdog and
+      // changeDisplaySettings() all test these fields before using the handle.
+      vdinfo.handle = nullptr;
+      vdinfo.evdi_buffer_id = 0;
     }
     if (vdinfo.using_hermes_kms && vdinfo.drm_fd >= 0) {
       // Cut every consumer loose before the output goes down. Disabling ends

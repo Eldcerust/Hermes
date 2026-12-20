@@ -19,6 +19,10 @@ run `scripts/bump-version.sh <major|minor|patch>` — it moves everything under
   previous picture is sent again. Only a compositor that stays stalled for
   two seconds ends the stream. The launch check also waits for a finished
   frame instead of failing on one that is still being drawn.
+- Hermes no longer crashes (SIGSEGV) when a client quits a session on an
+  EVDI virtual display whose removal takes the compositor more than a second:
+  the EVDI event pump kept using the display's handle after it was closed
+  ([#249](https://github.com/Open-Pantheon/Hermes/issues/249)).
 
 ## [0.8.1] - 2026-12-16
 
