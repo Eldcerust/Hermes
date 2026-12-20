@@ -229,7 +229,24 @@ wireplumber.profiles = {
           return;
         }
 
-        stream = pw_stream_new(core, "Client microphone", pw_properties_new(PW_KEY_MEDIA_TYPE, "Audio", PW_KEY_MEDIA_CLASS, "Audio/Source", PW_KEY_NODE_NAME, name.c_str(), PW_KEY_NODE_DESCRIPTION, "Client microphone", PW_KEY_NODE_LATENCY, "480/48000", nullptr));
+        // WirePlumber 0.5.13 also ranks the sink monitor as an input. Give
+        // the mic priority so the monitor cannot win a tie at startup.
+        auto *properties = pw_properties_new(
+          PW_KEY_MEDIA_TYPE,
+          "Audio",
+          PW_KEY_MEDIA_CLASS,
+          "Audio/Source",
+          PW_KEY_NODE_NAME,
+          name.c_str(),
+          PW_KEY_NODE_DESCRIPTION,
+          "Client microphone",
+          PW_KEY_PRIORITY_SESSION,
+          "2000",
+          PW_KEY_NODE_LATENCY,
+          "480/48000",
+          nullptr
+        );
+        stream = pw_stream_new(core, "Client microphone", properties);
         static const pw_stream_events events {.version = PW_VERSION_STREAM_EVENTS, .process = process};
         pw_stream_add_listener(stream, &listener, &events, this);
 
