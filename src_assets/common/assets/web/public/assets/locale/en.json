@@ -615,7 +615,7 @@
         "stream_audio": "Stream Audio",
         "stream_audio_desc": "Whether to stream audio or not. Disabling this can be useful for streaming headless displays as second monitors.",
         "stream_mic": "Stream the client's microphone",
-        "stream_mic_desc": "Experimental. Offer clients microphone passthrough (Apollo's protocol). The microphone reaches independent client sessions only, as the only source of the session's own audio server, never the host's desktop.",
+        "stream_mic_desc": "Experimental. Offer clients microphone passthrough (Apollo's protocol). While such a client streams, its microphone is the host's default input, and the previous one comes back afterwards. In an independent client session it is heard in that session only. Needs PipeWire.",
         "sunshine_name": "Server Name",
         "sunshine_name_desc": "The name shown by Hestia and other compatible clients. If left blank, Hermes uses the PC's hostname.",
         "sw_preset": "SW Presets",

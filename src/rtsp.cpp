@@ -24,12 +24,14 @@ extern "C" {
 #include <boost/bind.hpp>
 
 // local includes
+#include "client_mic_router.h"
 #include "config.h"
 #include "globals.h"
 #include "input.h"
 #include "logging.h"
 #include "network.h"
 #include "nvhttp.h"
+#include "platform/linux/session_audio.h"
 #include "process.h"
 #include "rtsp.h"
 #include "stream.h"
@@ -67,6 +69,17 @@ namespace rtsp_stream {
     return session.game_hdr_mapping && !session.input_only && supports_kms_hevc_hdr(session);
   }
 #endif
+
+  /// The source the client's microphone may play into; empty for none.
+  static std::string mic_source(const launch_session_t &session) {
+    const bool host = config::audio.stream_mic && !session.input_only && platf::session_audio::host_mic_available();
+    return audio::client_mic_source(
+      session.isolated_session || session.isolated_runtime_owner_id,
+      proc::proc.isolated_mic_source(session.isolated_runtime_owner_id ? session.isolated_runtime_owner_id : session.id),
+      host ? platf::session_audio::host_mic_source : ""sv,
+      session.perm
+    );
+  }
 
   static void release_pending_virtual_display(launch_session_t &session) {
     if (session.isolated_session &&
@@ -1081,11 +1094,9 @@ namespace rtsp_stream {
     uint32_t encryption_flags_supported = SS_ENC_CONTROL_V2 | SS_ENC_AUDIO;
     uint32_t encryption_flags_requested = SS_ENC_CONTROL_V2;
 
-    // A client microphone is offered where a session mic exists, and always
-    // encrypted: it is heard by the session's applications.
-    const bool mic = !proc::proc.isolated_mic_source(
-                        session.isolated_runtime_owner_id ? session.isolated_runtime_owner_id : session.id
-    ).empty();
+    // A client microphone is offered where applications can hear it, and
+    // always encrypted.
+    const bool mic = !mic_source(session).empty();
     if (mic) {
       encryption_flags_supported |= SS_ENC_MICROPHONE;
       encryption_flags_requested |= SS_ENC_MICROPHONE;
@@ -1548,9 +1559,7 @@ namespace rtsp_stream {
 
     if (session.enable_mic) {
       if (config.encryptionFlagsEnabled & SS_ENC_MICROPHONE) {
-        config.mic_source = proc::proc.isolated_mic_source(
-          session.isolated_runtime_owner_id ? session.isolated_runtime_owner_id : session.id
-        );
+        config.mic_source = mic_source(session);
       } else {
         BOOST_LOG(warning) << "Ignoring the microphone of ["sv << session.device_name << "]: it is not encrypted"sv;
       }

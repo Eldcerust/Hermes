@@ -3,6 +3,8 @@
  * @brief Real private PipeWire graphs, independent of a GPU or desktop server.
  */
   #include <algorithm>
+  #include <array>
+  #include <atomic>
   #include <chrono>
   #include <filesystem>
   #include <fstream>
@@ -10,9 +12,11 @@
   #include <gtest/gtest.h>
   #include <map>
   #include <optional>
+  #include <pulse/simple.h>
   #include <src/platform/linux/clipboard_process.h>
   #include <src/platform/linux/session_audio.h>
   #include <sys/stat.h>
+  #include <thread>
 
 namespace {
   namespace fs = std::filesystem;
@@ -96,6 +100,60 @@ namespace {
       }));
     }
 
+    static std::string output_of(const char *program, const std::vector<const char *> &arguments) {
+      std::vector<const char *> terminated {program};
+      terminated.insert(terminated.end(), arguments.begin(), arguments.end());
+      terminated.push_back(nullptr);
+      platf::clipboard::pipe_t pipe(program, terminated.data(), false);
+      if (!pipe.get()) {
+        return {};
+      }
+      std::string text;
+      char buffer[4096];
+      while (const auto bytes = fread(buffer, 1, sizeof(buffer), pipe.get())) {
+        text.append(buffer, bytes);
+      }
+      EXPECT_TRUE(pipe.finish()) << text;
+      return text;
+    }
+
+    // A stand-in for the host's own server, with one microphone. It knows no
+    // real device, so the test never touches the desktop's sound.
+    std::unique_ptr<audio::server_t> start_host() {
+      const auto path = directory("host");
+      auto host = audio::start(path.string(), "sink-host", 2, "source-host");
+      if (host) {
+        setenv("XDG_RUNTIME_DIR", path.c_str(), 1);
+        setenv("PIPEWIRE_REMOTE", host->pipewire_remote().c_str(), 1);
+        // A real session manager would have to pick among several.
+        output_of("/usr/bin/pactl", {"--server", host->pulse_server().c_str(), "load-module", "module-null-sink", "media.class=Audio/Source/Virtual", "sink_name=source-other", "channel_map=mono"});
+      }
+      return host;
+    }
+
+    void choose_input(const audio::server_t &server, const char *source) {
+      output_of("/usr/bin/pactl", {"--server", server.pulse_server().c_str(), "set-default-source", source});
+    }
+
+    // What the user chose, which is not always the input in use.
+    static std::string chosen_input() {
+      const auto text = output_of("/usr/bin/pw-metadata", {"-n", "default", "0", "default.configured.audio.source"});
+      const auto value = text.find("value:'");
+      return value == std::string::npos ? "" : text.substr(value + 7, text.find('\'', value + 7) - value - 7);
+    }
+
+    // The session manager follows a choice a moment later.
+    std::string input_becomes(const audio::server_t &server, const std::string &source) {
+      std::string current;
+      for (const auto deadline = std::chrono::steady_clock::now() + 3s; std::chrono::steady_clock::now() < deadline; std::this_thread::sleep_for(20ms)) {
+        current = query(server, "info").value("default_source_name", "");
+        if (current == source) {
+          break;
+        }
+      }
+      return current;
+    }
+
     fs::path root;
     std::map<std::string, std::optional<std::string>> environment;
   };
@@ -175,5 +233,124 @@ namespace {
     auto server = audio::start(session_path.string(), "sink-session-failed", 2, "source-session-failed");
     EXPECT_FALSE(server);
     EXPECT_FALSE(audio::open_mic("source-session-failed"));
+  }
+
+  const std::string client_mic {audio::host_mic_source};
+
+  TEST_F(SessionAudioLiveTest, AHostProgramHearsTheClientWhileItsMicrophoneIsOpen) {
+    auto host = start_host();
+    ASSERT_TRUE(host);
+    choose_input(*host, "source-host");
+    ASSERT_EQ(input_becomes(*host, "source-host"), "source-host");
+
+    // Already recording the default input when the stream starts.
+    constexpr pa_sample_spec format {.format = PA_SAMPLE_S16LE, .rate = 48000, .channels = 1};
+    constexpr pa_buffer_attr latency {.maxlength = UINT32_MAX, .tlength = UINT32_MAX, .prebuf = UINT32_MAX, .minreq = UINT32_MAX, .fragsize = 960};
+    std::unique_ptr<pa_simple, decltype(&pa_simple_free)> recorder {
+      pa_simple_new(host->pulse_server().c_str(), "game", PA_STREAM_RECORD, nullptr, "voice chat", &format, nullptr, &latency, nullptr),
+      pa_simple_free
+    };
+    ASSERT_TRUE(recorder);
+    const auto hears = [&](bool sound) {
+      std::array<std::int16_t, 480> samples;
+      int matching = 0;
+      for (const auto deadline = std::chrono::steady_clock::now() + 4s; matching < 20 && std::chrono::steady_clock::now() < deadline;) {
+        if (pa_simple_read(recorder.get(), samples.data(), sizeof samples, nullptr) < 0) {
+          return false;
+        }
+        const bool heard = std::ranges::any_of(samples, [](int sample) {
+          return std::abs(sample) > 1000;
+        });
+        matching = heard == sound ? matching + 1 : 0;
+      }
+      return matching == 20;
+    };
+    EXPECT_TRUE(hears(false));
+
+    auto mic = audio::open_mic(client_mic);
+    ASSERT_TRUE(mic);
+    std::atomic_bool speaking {true};
+    std::thread client {[&] {
+      std::array<std::int16_t, 960> voice;
+      for (std::size_t i = 0; i < voice.size(); ++i) {
+        voice[i] = i / 24 % 2 ? 8000 : -8000;  // 1 kHz
+      }
+      for (auto next = std::chrono::steady_clock::now(); speaking; std::this_thread::sleep_until(next += 20ms)) {
+        mic->write(voice.data(), voice.size());
+      }
+    }};
+    EXPECT_TRUE(hears(true));
+    speaking = false;
+    client.join();
+    mic.reset();
+
+    EXPECT_EQ(input_becomes(*host, "source-host"), "source-host");
+    EXPECT_TRUE(hears(false));
+  }
+
+  TEST_F(SessionAudioLiveTest, TheHostsChoiceOfInputComesBackAfterTheStream) {
+    auto host = start_host();
+    ASSERT_TRUE(host);
+    for (const std::string choice : {"source-host", "source-other"}) {
+      choose_input(*host, choice.c_str());
+      ASSERT_EQ(input_becomes(*host, choice), choice);
+      const auto chosen = chosen_input();
+      auto mic = audio::open_mic(client_mic);
+      ASSERT_TRUE(mic);
+      EXPECT_EQ(input_becomes(*host, client_mic), client_mic);
+      mic.reset();
+      EXPECT_EQ(input_becomes(*host, choice), choice);
+      EXPECT_EQ(chosen_input(), chosen);
+    }
+
+    // Picked by hand during the stream: it is not Hermes' to change any more.
+    auto mic = audio::open_mic(client_mic);
+    ASSERT_TRUE(mic);
+    ASSERT_EQ(input_becomes(*host, client_mic), client_mic);
+    choose_input(*host, "source-host");
+    ASSERT_EQ(input_becomes(*host, "source-host"), "source-host");
+    mic.reset();
+    EXPECT_EQ(input_becomes(*host, "source-host"), "source-host");
+    EXPECT_NE(chosen_input().find("source-host"), std::string::npos);
+  }
+
+  TEST_F(SessionAudioLiveTest, AHostWhoseInputWasNeverChosenHasNoChoiceAfterTheStream) {
+    auto host = start_host();
+    ASSERT_TRUE(host);
+    ASSERT_EQ(chosen_input(), "");
+    const auto before = query(*host, "info").value("default_source_name", "");
+    auto mic = audio::open_mic(client_mic);
+    ASSERT_TRUE(mic);
+    EXPECT_EQ(input_becomes(*host, client_mic), client_mic);
+    mic.reset();
+    EXPECT_EQ(chosen_input(), "");
+    EXPECT_EQ(input_becomes(*host, before), before);
+  }
+
+  TEST_F(SessionAudioLiveTest, SeveralClientsShareTheHostInEitherOrderOfLeaving) {
+    auto host = start_host();
+    ASSERT_TRUE(host);
+    choose_input(*host, "source-other");
+    ASSERT_EQ(input_becomes(*host, "source-other"), "source-other");
+    for (const bool first_leaves_first : {true, false}) {
+      auto first = audio::open_mic(client_mic);
+      auto second = audio::open_mic(client_mic);
+      ASSERT_TRUE(first);
+      ASSERT_TRUE(second);
+      EXPECT_EQ(input_becomes(*host, client_mic + "-2"), client_mic + "-2");
+      (first_leaves_first ? first : second).reset();
+      const auto left = first_leaves_first ? client_mic + "-2" : client_mic;
+      EXPECT_EQ(input_becomes(*host, left), left);
+      (first_leaves_first ? second : first).reset();
+      EXPECT_EQ(input_becomes(*host, "source-other"), "source-other");
+    }
+  }
+
+  TEST_F(SessionAudioLiveTest, AHostWithoutPipeWireOffersNoMicrophone) {
+    EXPECT_FALSE(audio::host_mic_available());
+    EXPECT_FALSE(audio::open_mic(client_mic));
+    auto host = start_host();
+    ASSERT_TRUE(host);
+    EXPECT_TRUE(audio::host_mic_available());
   }
 }  // namespace

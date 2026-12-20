@@ -11,6 +11,12 @@ run `scripts/bump-version.sh <major|minor|patch>` — it moves everything under
 
 ## [Unreleased]
 
+### Added
+- The client's microphone (`stream_mic`) also works when streaming the host's
+  desktop, not only in independent client sessions. It is the host's default
+  input during the stream, and the input chosen before comes back afterwards.
+  Clients without any input permission are not heard.
+
 ### Fixed
 - Vulkan Video (beta) on a detached desktop encodes on the GPU KWin renders
   on, so a host with two GPUs no longer needs the adapter set by hand.

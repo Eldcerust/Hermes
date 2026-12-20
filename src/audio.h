@@ -116,7 +116,7 @@ namespace audio {
    */
   void remove_session_sink(const std::string &name);
 
-  /// Decodes a client's Opus microphone packets into a session mic.
+  /// Decodes a client's Opus microphone packets into a mic on the host.
   class client_mic_t {
   public:
     client_mic_t(std::unique_ptr<platf::mic_writer_t> writer);
@@ -130,7 +130,7 @@ namespace audio {
     std::optional<std::uint16_t> last_sequence;
   };
 
-  /// nullptr if the session mic cannot be opened.
+  /// nullptr if the mic cannot be opened.
   std::unique_ptr<client_mic_t> open_client_mic(const std::string &source);
 
   /**

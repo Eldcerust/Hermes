@@ -1,12 +1,14 @@
 /**
  * @file src/platform/linux/session_audio.h
- * @brief An isolated session's own PipeWire server.
+ * @brief An isolated session's own PipeWire server, and the clients'
+ *        microphones on it or on the host's.
  */
 #pragma once
 
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <string_view>
 
 #include "src/platform/common.h"
 
@@ -41,6 +43,15 @@ namespace platf::session_audio {
   /// Record sink's monitor on the server at pulse_server.
   std::unique_ptr<mic_t> microphone(const std::string &pulse_server, const std::string &sink, const std::uint8_t *mapping, int channels, std::uint32_t sample_rate, std::uint32_t frame_size);
 
-  /// Open a session mic for writing 48 kHz mono samples, or nullptr.
+  /// The mic of clients that stream the host's own desktop: an input of the
+  /// host's server, its default while open. Further ones open at once get a
+  /// number after the name.
+  inline constexpr std::string_view host_mic_source = "hermes-client-microphone";
+
+  /// Whether the host's PipeWire server, which host_mic_source needs, is running.
+  bool host_mic_available();
+
+  /// Open a session mic, or host_mic_source, for writing 48 kHz mono samples,
+  /// or nullptr.
   std::unique_ptr<mic_writer_t> open_mic(const std::string &mic);
 }  // namespace platf::session_audio

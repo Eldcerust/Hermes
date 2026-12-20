@@ -1255,13 +1255,19 @@ pactl info | grep Sink
         <td colSpan={2}>
 
 Offer clients microphone passthrough (Apollo's protocol; Moonlight forks such as Artemis
-builds that support it). The microphone reaches an independent client session only, as
-the only source of that session's private audio server; it never reaches the host's
-desktop. Experimental.
+builds that support it). The microphone is always encrypted. Experimental.
+
+While a client streams the host's desktop with its microphone on, the host has one more
+input, "Client microphone", and it is the default one. The input chosen before it comes
+back when the stream ends, and a different one picked during the stream stays. Only
+clients with an input permission are heard.
+
+In an independent client session (hermes_kms_isolated_sessions) the microphone is the only
+source of that session's private audio server and never reaches the host's desktop.
 
 :::note
 
-Applies to Linux independent client sessions (hermes_kms_isolated_sessions).
+Needs PipeWire on the host.
 
 :::
 
