@@ -16,6 +16,13 @@ const effectivePort = computed(() => Number(config.value.port ?? defaultPort))
 
 <template>
   <div id="network" class="config-page">
+    <div class="mb-3">
+      <label for="hestia_webtransport_port" class="form-label">{{ $t('config.hestia_webtransport_port') }}</label>
+      <input id="hestia_webtransport_port" type="number" min="0" max="65535" step="1"
+             class="form-control" placeholder="0" v-model="config.hestia_webtransport_port" />
+      <div class="form-text">{{ $t('config.hestia_webtransport_port_desc') }}</div>
+    </div>
+
     <!-- UPnP -->
     <Checkbox class="mb-3"
               id="upnp"

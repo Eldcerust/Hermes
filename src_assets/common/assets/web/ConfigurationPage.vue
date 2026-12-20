@@ -157,6 +157,7 @@ export default defineComponent({
           id: "network",
           name: "Network",
           options: {
+            "hestia_webtransport_port": 0,
             "upnp": "disabled",
             // Must match the server default in config.cpp. The save handler
             // drops any value equal to the default here, so a mismatch makes

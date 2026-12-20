@@ -471,6 +471,8 @@
         "global_state_cmd_desc": "Configure a list of commands to be executed when resuming(first client connects when no clients are connected) or pausing(all clients disconnect) any application.\nDo commands for resume and Undo command for pause.\nPlease make sure to clean up any side effects of the commands in the preparation undo commands.\nPlease note that pause command will not be executed when the session terminates.",
         "headless_mode": "Headless Mode",
         "headless_mode_desc": "Start Hermes in headless mode. When enabled, all apps will start in virtual display.",
+        "hestia_webtransport_port": "Hestia WebTransport UDP Port",
+        "hestia_webtransport_port_desc": "Use 0 to disable the experimental status listener. A WebTransport-enabled Hermes build is required.",
         "hevc_mode": "HEVC Support",
         "hevc_mode_0": "Hermes will advertise support for HEVC based on encoder capabilities (recommended)",
         "hevc_mode_1": "Hermes will not advertise support for HEVC",
