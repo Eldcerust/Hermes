@@ -1673,6 +1673,10 @@ namespace stream {
         std::vector<session_t *> sessions;
         std::vector<audio::mic_candidate_t> candidates;
         for (auto *session : *ctx.control_server._sessions) {
+          // The permission to be heard on the desktop can go during the stream.
+          if (!session->isolated_session && !(session->permission.get() & crypto::PERM::_all_inputs)) {
+            continue;
+          }
           if (!session->audio.mic || session->audio.peer.address() != peer.address() || (session->audio.mic_peer.port() != 0 && session->audio.mic_peer != peer) || session->state.load(std::memory_order_relaxed) != session::state_e::RUNNING) {
             continue;
           }

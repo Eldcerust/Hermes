@@ -16,6 +16,7 @@
 #include <map>
 #include <mutex>
 #include <thread>
+#include <vector>
 
 // platform includes
 #include <sys/socket.h>
@@ -29,6 +30,7 @@
 #include <boost/process/v1/handles.hpp>
 #include <boost/process/v1/io.hpp>
 #include <boost/process/v1/search_path.hpp>
+#include <pipewire/extensions/metadata.h>
 #include <pipewire/pipewire.h>
 #include <spa/param/audio/format-utils.h>
 #include <pulse/pulseaudio.h>
@@ -260,6 +262,14 @@ wireplumber.profiles = {
       }
 
       bool connected {};
+
+      pw_thread_loop *thread_loop() const {
+        return loop;
+      }
+
+      pw_core *connection() const {
+        return core;
+      }
 
     private:
       static void process(void *data) {
@@ -507,9 +517,226 @@ wireplumber.profiles = {
     private:
       std::shared_ptr<mic_buffer_t> buffer;
     };
+
+    // The default input of a PipeWire server as its user chose it, which the
+    // session manager keeps as JSON in the "default" metadata. PulseAudio's
+    // API only tells the device in use, which is another one while the chosen
+    // one is unplugged, and is not a choice where the user never made one.
+    class default_input_t {
+    public:
+      explicit default_input_t(const mic_stream_t &stream):
+          loop {stream.thread_loop()},
+          core {stream.connection()} {
+        static const pw_core_events core_events {.version = PW_VERSION_CORE_EVENTS, .done = done};
+        static const pw_registry_events registry_events {.version = PW_VERSION_REGISTRY_EVENTS, .global = global, .global_remove = global_remove};
+        pw_thread_loop_lock(loop);
+        pw_core_add_listener(core, &core_listener, &core_events, this);
+        registry = pw_core_get_registry(core, PW_VERSION_REGISTRY, 0);
+        pw_registry_add_listener(registry, &registry_listener, &registry_events, this);
+        // The metadata is known after the first reply, its content after the second.
+        ready = roundtrip() && roundtrip() && metadata;
+        pw_thread_loop_unlock(loop);
+      }
+
+      ~default_input_t() {
+        pw_thread_loop_lock(loop);
+        release();
+        spa_hook_remove(&registry_listener);
+        pw_proxy_destroy(reinterpret_cast<pw_proxy *>(registry));
+        spa_hook_remove(&core_listener);
+        pw_thread_loop_unlock(loop);
+      }
+
+      default_input_t(const default_input_t &) = delete;
+      default_input_t &operator=(const default_input_t &) = delete;
+
+      /// Empty where the user never chose one.
+      std::string get() const {
+        pw_thread_loop_lock(loop);
+        auto result = value;
+        pw_thread_loop_unlock(loop);
+        return result;
+      }
+
+      void set(const std::string &choice) {
+        pw_thread_loop_lock(loop);
+        if (metadata) {
+          pw_metadata_set_property(metadata, PW_ID_CORE, key, choice.empty() ? nullptr : "Spa:String:JSON", choice.empty() ? nullptr : choice.c_str());
+          // Sent before this connection may close.
+          roundtrip();
+        }
+        pw_thread_loop_unlock(loop);
+      }
+
+      bool ready {};
+
+    private:
+      static constexpr auto key = "default.configured.audio.source";
+
+      // With the loop locked. False if the server does not answer.
+      bool roundtrip() {
+        const int sent = pw_core_sync(core, PW_ID_CORE, 0);
+        while (answered != sent) {
+          if (pw_thread_loop_timed_wait(loop, 2) != 0) {
+            return false;
+          }
+        }
+        return true;
+      }
+
+      void release() {
+        if (metadata) {
+          spa_hook_remove(&metadata_listener);
+          pw_proxy_destroy(reinterpret_cast<pw_proxy *>(metadata));
+          metadata = nullptr;
+          value.clear();
+        }
+      }
+
+      static void done(void *data, std::uint32_t id, int seq) {
+        auto *self = static_cast<default_input_t *>(data);
+        if (id == PW_ID_CORE) {
+          self->answered = seq;
+          pw_thread_loop_signal(self->loop, false);
+        }
+      }
+
+      static void global(void *data, std::uint32_t id, std::uint32_t, const char *type, std::uint32_t, const spa_dict *props) {
+        auto *self = static_cast<default_input_t *>(data);
+        const char *name = props ? spa_dict_lookup(props, "metadata.name") : nullptr;
+        if (self->metadata || !name || name != "default"sv || type != std::string_view {PW_TYPE_INTERFACE_Metadata}) {
+          return;
+        }
+        self->metadata = static_cast<pw_metadata *>(pw_registry_bind(self->registry, id, type, PW_VERSION_METADATA, 0));
+        self->metadata_id = id;
+        static const pw_metadata_events events {.version = PW_VERSION_METADATA_EVENTS, .property = property};
+        pw_metadata_add_listener(self->metadata, &self->metadata_listener, &events, self);
+      }
+
+      // A session manager that restarts brings its metadata, and the choice, back.
+      static void global_remove(void *data, std::uint32_t id) {
+        auto *self = static_cast<default_input_t *>(data);
+        if (self->metadata && self->metadata_id == id) {
+          self->release();
+        }
+      }
+
+      // A null name means every property of the subject is gone, a null value this one.
+      static int property(void *data, std::uint32_t subject, const char *name, const char *, const char *content) {
+        if (subject == PW_ID_CORE && (!name || name == std::string_view {key})) {
+          static_cast<default_input_t *>(data)->value = name && content ? content : "";
+        }
+        return 0;
+      }
+
+      pw_thread_loop *loop;
+      pw_core *core;
+      pw_registry *registry {};
+      pw_metadata *metadata {};
+      std::uint32_t metadata_id {};
+      spa_hook core_listener {};
+      spa_hook registry_listener {};
+      spa_hook metadata_listener {};
+      int answered {-1};
+      std::string value;
+    };
+
+    // The client microphones on the host's server, the newest last, and the
+    // default input the user had chosen before they took its place.
+    struct {
+      std::mutex mutex;
+      std::vector<std::string> mics;
+      std::string chosen;
+    } host_inputs;
+
+    std::string host_pipewire_remote() {
+      const char *runtime_dir = std::getenv("XDG_RUNTIME_DIR");
+      return runtime_dir && *runtime_dir ? std::string {runtime_dir} + "/pipewire-0" : "";
+    }
+
+    // A client's microphone on the host's own server, as its default input
+    // while the client streams. If Hermes dies the source goes with it, and
+    // the session manager returns to the devices chosen before it.
+    class host_mic_t: public mic_writer_t {
+    public:
+      host_mic_t() {
+        std::lock_guard lock {host_inputs.mutex};
+        // Reused names: a program set to use this microphone finds it again in
+        // the next stream, and the session manager remembers only a few.
+        name = host_mic_source;
+        for (int i = 2; std::ranges::find(host_inputs.mics, name) != host_inputs.mics.end(); ++i) {
+          name = std::string {host_mic_source} + '-' + std::to_string(i);
+        }
+        stream = std::make_unique<mic_stream_t>(host_pipewire_remote(), name, buffer);
+        if (!stream->connected) {
+          return;
+        }
+        input = std::make_unique<default_input_t>(*stream);
+        if (!input->ready) {
+          BOOST_LOG(warning) << "Couldn't make the client microphone the default input; choose ["sv << name << "] in the program that records"sv;
+        }
+        const auto current = input->get();
+        if (std::ranges::none_of(host_inputs.mics, [&](const auto &mic) {
+              return names(current, mic);
+            })) {
+          host_inputs.chosen = current;
+        }
+        host_inputs.mics.push_back(name);
+        input->set(choice(name));
+      }
+
+      ~host_mic_t() override {
+        std::lock_guard lock {host_inputs.mutex};
+        std::erase(host_inputs.mics, name);
+        // Another default picked during the stream stays.
+        if (input && names(input->get(), name)) {
+          input->set(host_inputs.mics.empty() ? host_inputs.chosen : choice(host_inputs.mics.back()));
+        }
+      }
+
+      bool connected() const {
+        return stream->connected;
+      }
+
+      void write(const std::int16_t *samples, int count) override {
+        buffer->write(samples, count);
+      }
+
+    private:
+      static std::string choice(const std::string &mic) {
+        return R"({"name":")" + mic + R"("})";
+      }
+
+      static bool names(const std::string &choice, const std::string &mic) {
+        return choice.find('"' + mic + '"') != std::string::npos;
+      }
+
+      std::string name;
+      std::shared_ptr<mic_buffer_t> buffer = std::make_shared<mic_buffer_t>();
+      std::unique_ptr<mic_stream_t> stream;
+      std::unique_ptr<default_input_t> input;
+    };
   }  // namespace
 
+  bool host_mic_available() {
+    const int fd = connect_socket(host_pipewire_remote());
+    if (fd < 0) {
+      return false;
+    }
+    ::close(fd);
+    return true;
+  }
+
   std::unique_ptr<mic_writer_t> open_mic(const std::string &mic) {
+    if (mic == host_mic_source) {
+      auto host = std::make_unique<host_mic_t>();
+      if (!host->connected()) {
+        BOOST_LOG(warning) << "Couldn't add the client microphone to the host's PipeWire server"sv;
+        return nullptr;
+      }
+      return host;
+    }
+
     std::lock_guard lock {mics_mutex};
     const auto it = mics.find(mic);
     auto buffer = it == mics.end() ? nullptr : it->second.lock();

@@ -398,7 +398,7 @@ const validateFallbackMode = (event: Event) => {
               default="true"
     ></Checkbox>
 
-    <!-- Client microphone into independent sessions -->
+    <!-- Client microphone into the stream's applications -->
     <Checkbox v-if="platform === 'linux'"
               class="mb-3"
               id="stream_mic"
