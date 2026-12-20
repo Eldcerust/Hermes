@@ -2113,6 +2113,19 @@ fullscreen game, move onto the virtual display.
 
 ## Network
 
+### hestia_webtransport_port
+
+The UDP port for the experimental Hestia WebTransport status endpoint. The
+default is 0, which disables the endpoint. This setting needs a
+[WebTransport-enabled build](building.md#experimental-hestia-webtransport).
+The host uses its configured address family and checks the current paired
+certificate and direct Internet permission before allowing control requests.
+
+Only paired HTTPS capability requests on a permitted route receive the bound
+port. The GameStream ports keep serving existing clients. Hermes does not add
+this experimental port to its UPnP mappings.
+
+
 ### upnp
 
 <table>

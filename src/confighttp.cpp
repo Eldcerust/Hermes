@@ -59,6 +59,9 @@
 #include "logging.h"
 #include "network.h"
 #include "nvhttp.h"
+#ifdef HERMES_BUILD_WEBTRANSPORT
+  #include "webtransport_listener.h"
+#endif
 #include "paired_client_registry.h"
 #include "platform/common.h"
 #include "process.h"
@@ -1884,14 +1887,25 @@ namespace confighttp {
   /**
    * @brief Return the static Hestia extension capabilities.
    *
-   * This endpoint is deliberately read-only and unauthenticated so clients can
-   * detect Hermes before an extension authentication flow is available. It does
-   * not expose host state or permit any host-control operation.
+   * Unauthenticated requests get the static feature list so clients can
+   * detect Hermes before pairing. The WebTransport endpoint is advertised only
+   * to an authenticated paired client allowed on its current route.
    */
   void getHestiaCapabilities(resp_https_t response, req_https_t request) {
     print_req(request);
 
-    send_response(response, hestia_capabilities_json());
+    auto capabilities = hestia_capabilities_json();
+#ifdef HERMES_BUILD_WEBTRANSPORT
+    const auto port = webtransport::advertised_port(nvhttp::request_client(request->userp), request->remote_endpoint().address());
+    if (port != 0) {
+      capabilities["features"]["webtransport_control"] = {
+        {"port", port},
+        {"path", webtransport::control_path},
+        {"auth", "paired-client-certificate"},
+      };
+    }
+#endif
+    send_response(response, capabilities);
   }
 
   nlohmann::json hestia_capabilities_json() {

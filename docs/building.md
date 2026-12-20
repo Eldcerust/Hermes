@@ -42,6 +42,34 @@ follow the [mcpp interop instructions](modularization/mcpp-migration.md#build-an
 The [Rust workspace guide](../rust/README.md) covers Cargo, code checks, and
 browser-targeted WebAssembly.
 
+### Experimental Hestia WebTransport
+
+The Linux host's optional WebTransport feature links the Hestia Rust adapter.
+From a Hestia checkout containing the Hermes WebTransport ABI, build the
+archive using the control spike's lockfile.
+
+~~~bash
+hestia_src="$(realpath /path/to/Hestia)"
+cargo rustc --locked --release \
+  --manifest-path "$hestia_src/tools/webtransport-control-spike/Cargo.toml" \
+  -p hestia-webtransport --lib --crate-type staticlib
+~~~
+
+From Hermes, use the local toolchain from the standard build. If Cargo uses a
+custom target directory, point the archive variable at that directory's
+release archive.
+
+~~~bash
+MCPP_HOME="$PWD/.mcpp/local-home" MCPP_TOOLCHAIN="path:$PWD/.toolchain" \
+  HERMES_MCPP_WEBTRANSPORT_ARCHIVE="$hestia_src/tools/webtransport-control-spike/target/release/libhestia_webtransport.a" \
+  HERMES_MCPP_WEBTRANSPORT_HEADERS="$hestia_src/crates/hestia-webtransport/include" \
+  mcpp build --offline --release -p hermes-host --features web-assets,webtransport
+~~~
+
+Set [hestia_webtransport_port](configuration.md#hestia_webtransport_port)
+to enable the read-only control listener at runtime. The host advertises
+the port over paired HTTPS only after binding UDP successfully.
+
 ## Packages
 
 The [Linux package staging instructions](modularization/mcpp-migration.md#stage-a-fedora-package-payload)
