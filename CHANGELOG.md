@@ -12,6 +12,8 @@ run `scripts/bump-version.sh <major|minor|patch>` — it moves everything under
 ## [Unreleased]
 
 ### Added
+- RTSP OPTIONS advertises support for opening the next connection early so
+  compatible Hestia clients can reduce stream startup time on higher-RTT routes.
 - The client's microphone (`stream_mic`) also works when streaming the host's
   desktop, not only in independent client sessions. It is the host's default
   input during the stream, and the input chosen before comes back afterwards.

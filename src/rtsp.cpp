@@ -1037,6 +1037,12 @@ namespace rtsp_stream {
     auto seqn_str = std::to_string(req->sequenceNumber);
     option.content = const_cast<char *>(seqn_str.c_str());
 
+    // The listener can accept the next socket while this response is in flight.
+    OPTION_ITEM preconnect {};
+    preconnect.option = const_cast<char *>("X-Hestia-RTSP-Preconnect");
+    preconnect.content = const_cast<char *>("1");
+    option.next = &preconnect;
+
     respond(sock, session, &option, 200, "OK", req->sequenceNumber, {});
   }
 
