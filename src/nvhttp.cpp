@@ -12,6 +12,7 @@
 #include <fstream>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <unordered_map>
 #include <utility>
@@ -1487,6 +1488,29 @@ namespace nvhttp {
     return codec_mode_flags;
   }
 
+  // Called only from successful reads behind the paired-client handlers.
+  static void write_paired_read(const resp_https_t &response, const req_https_t &request,
+                                std::string_view body, SimpleWeb::CaseInsensitiveMultimap headers = {}) {
+    const auto &fields = request->header;
+    const auto agent = fields.find("User-Agent");
+    const bool hestia_http11 = request->http_version == "1.1" &&
+                               agent != fields.end() && fields.count("User-Agent") == 1 &&
+                               agent->second.starts_with("hestia-rs/");
+    if (hestia_http11) {
+      // Advertise on the first read even when the client is closing this connection.
+      headers.emplace("X-Hestia-Read-Keep-Alive", "1");
+    }
+    const auto connection = fields.find("Connection");
+    const bool keep_alive = hestia_http11 && connection != fields.end() && fields.count("Connection") == 1 &&
+                            SimpleWeb::case_insensitive_equal(connection->second, "keep-alive");
+    if (keep_alive) {
+      headers.emplace("Connection", "keep-alive");
+    }
+    response->write(body, headers);
+    // Setting this before write() suppresses Simple-Web-Server's Content-Length.
+    response->close_connection_after_response = !keep_alive;
+  }
+
   template<class T>
   void serverinfo(std::shared_ptr<typename SimpleWeb::ServerBase<T>::Response> response, std::shared_ptr<typename SimpleWeb::ServerBase<T>::Request> request) {
     print_req<T>(request);
@@ -1602,8 +1626,12 @@ namespace nvhttp {
     std::ostringstream data;
 
     pt::write_xml(data, tree);
-    response->write(data.str());
-    response->close_connection_after_response = true;
+    if constexpr (std::is_same_v<SunshineHTTPS, T>) {
+      write_paired_read(response, request, data.str());
+    } else {
+      response->write(data.str());
+      response->close_connection_after_response = true;
+    }
   }
 
   nlohmann::json get_all_clients() {
@@ -1667,12 +1695,17 @@ namespace nvhttp {
 
     pt::ptree tree;
 
+    bool listed_apps = false;
     auto g = util::fail_guard([&]() {
       std::ostringstream data;
 
       pt::write_xml(data, tree);
-      response->write(data.str());
-      response->close_connection_after_response = true;
+      if (listed_apps) {
+        write_paired_read(response, request, data.str());
+      } else {
+        response->write(data.str());
+        response->close_connection_after_response = true;
+      }
     });
 
     auto &apps = tree.add_child("root", pt::ptree {});
@@ -1731,6 +1764,7 @@ namespace nvhttp {
 
         apps.push_back(std::make_pair("App", std::move(app_node)));
       }
+      listed_apps = true;
     } else {
       BOOST_LOG(debug) << "Permission ListApp denied for [" << named_cert_p->name << "] (" << (uint32_t)named_cert_p->perm << ")";
 
@@ -2575,18 +2609,13 @@ namespace nvhttp {
     auto asset = read_app_asset(app_image);
     fg.disable();
 
-    // Keep this after write(): Simple-Web-Server omits Content-Length once the flag is set.
-    auto close_connection = util::fail_guard([&response]() {
-      response->close_connection_after_response = true;
-    });
-
     if (asset.status != SimpleWeb::StatusCode::success_ok) {
       BOOST_LOG(warning) << "Couldn't serve app image ["sv << app_image << "]: "sv << SimpleWeb::status_code(asset.status);
       response->write(asset.status);
+      response->close_connection_after_response = true;
       return;
     }
-
-    response->write(asset.status, asset.image, {{"Content-Type", "image/png"}});
+    write_paired_read(response, request, asset.image, {{"Content-Type", "image/png"}});
   }
 
   app_asset_t read_app_asset(const std::string &path) {
