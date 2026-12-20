@@ -180,6 +180,10 @@ default = ["wayland"]
 
 [features.package-assets]
 
+[features.webtransport]
+defines = ["HERMES_BUILD_WEBTRANSPORT"]
+sources = ["../../src/webtransport_listener.cpp"]
+
 [features.xtest]
 
 [features.wayland]

@@ -180,6 +180,7 @@ namespace config {
     std::string file_state;
 
     std::string external_ip;
+    int webtransport_port {0};
   };
 
   struct input_t {

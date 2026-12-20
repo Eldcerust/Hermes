@@ -47,6 +47,9 @@
 #include "uuid.h"
 #include "video.h"
 #include "zwpad.h"
+#ifdef HERMES_BUILD_WEBTRANSPORT
+  #include "webtransport_listener.h"
+#endif
 
 
 using namespace std::literals;
@@ -2906,6 +2909,23 @@ namespace nvhttp {
     std::thread ssl {accept_and_run, &https_server};
     std::thread tcp {accept_and_run, &http_server};
 
+#ifdef HERMES_BUILD_WEBTRANSPORT
+    webtransport::listener_t webtransport_listener {
+      net::af_to_any_address_string(address_family).data(),
+      static_cast<std::uint16_t>(config::nvhttp.webtransport_port), cert, pkey
+    };
+    if (const auto port = webtransport_listener.port()) {
+      BOOST_LOG(info) << "Hestia WebTransport status listening on UDP " << port;
+    } else if (config::nvhttp.webtransport_port != 0) {
+      BOOST_LOG(warning) << "Could not start Hestia WebTransport on UDP " << config::nvhttp.webtransport_port
+                         << " (status " << webtransport_listener.status() << ')';
+    }
+#else
+    if (config::nvhttp.webtransport_port != 0) {
+      BOOST_LOG(warning) << "hestia_webtransport_port requires a Hermes build with WebTransport enabled";
+    }
+#endif
+
     // Wait for any event. Meanwhile, keep retrying a save that failed, so a
     // revocation it held reaches the state file once the file is writable again.
     while (!shutdown_event->view(30s)) {
@@ -2918,6 +2938,9 @@ namespace nvhttp {
       map_id_sess.clear();
     }
 
+#ifdef HERMES_BUILD_WEBTRANSPORT
+    webtransport_listener.stop();
+#endif
     https_server.stop();
     http_server.stop();
 
