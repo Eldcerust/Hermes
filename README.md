@@ -39,6 +39,8 @@ The installer is tested on:
 | Arch Linux / CachyOS | x86_64 |
 | Ubuntu 24.04 / 26.04 | x86_64 |
 | Fedora 43 / 44 / 45 | x86_64 |
+| PikaOS 4 | x86_64 |
+| Debian testing / unstable | x86_64 |
 
 On other systems that use apt, dnf or pacman it says that the system is untested, asks whether to continue, then tries the published package that fits. If it cannot set Hermes up there, that does not mean Hermes is incompatible with your distribution: [open an issue](https://github.com/Open-Pantheon/Hermes/issues/new?template=04-install-build.yml) so support can be added.
 

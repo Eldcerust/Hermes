@@ -22,12 +22,15 @@ run `scripts/bump-version.sh <major|minor|patch>` — it moves everything under
   desktop, not only in independent client sessions. It is the host's default
   input during the stream, and the input chosen before comes back afterwards.
   Clients without any input permission are not heard.
-- The install script runs on distributions it does not know, such as PikaOS,
-  Linux Mint or Ubuntu 26.10. It finds the package manager that owns the
+- The install script supports PikaOS 4 and Debian testing/unstable, with the
+  Ubuntu 26.04 package.
+- The install script runs on distributions it does not know, such as Linux
+  Mint, Nobara or Ubuntu 26.10. It finds the package manager that owns the
   system (apt, dnf or pacman), warns that the system is untested, asks whether
   to continue even with `--yes`, and installs the published package whose
-  dependencies fit, never removing others on apt systems. When it cannot, it says that this does not make Hermes incompatible
-  and asks for an issue with the details to include.
+  dependencies fit, never removing others on apt systems. When it cannot, it
+  says that this does not make Hermes incompatible and asks for an issue with
+  the details to include.
 
 ### Fixed
 - The install script no longer stops without a word, before enabling the

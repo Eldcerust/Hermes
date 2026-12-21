@@ -149,9 +149,10 @@ Usage: install.sh [options]
 
 Installs or updates Hermes and its existing ecosystem components.
 
-Tested on Arch, CachyOS, Ubuntu 24.04/26.04 and Fedora 43/44/45. Elsewhere it
-looks for apt, dnf or pacman, says that the system is untested, and only
-installs a package whose dependencies the system can satisfy.
+Tested on Arch, CachyOS, Ubuntu 24.04/26.04, Fedora 43/44/45, PikaOS 4 and
+Debian testing/unstable. Elsewhere it looks for apt, dnf or pacman, says that
+the system is untested, and only installs a package whose dependencies the
+system can satisfy.
 
 Options:
   --update    update installed Hermes and existing components only
@@ -177,15 +178,18 @@ EOF
 # release of the packages to use from it.
 distro=""
 distro_version=""
-# 1 on the systems listed in detect_distro, where the packages are known to
-# fit. Anywhere else the installer says so and checks more before it acts.
+# 1 on the systems listed in detect_distro. Anywhere else the installer says
+# that the system is untested, and asks before it goes on.
 distro_tested=1
+# 1 where Hermes publishes a package built for that very release. Elsewhere one
+# built for another system is used, so the installer checks first that it fits.
+distro_packaged=1
 distro_checked=0
 distro_label=""
 distro_ids=""
-# Package releases to try on an untested system, best guess first.
+# Package releases to try where none is built for the system, best guess first.
 release_candidates=()
-# Extra apt-get options for an untested system.
+# Extra apt-get options where the package was built for another system.
 apt_guard=()
 
 os_release_file() {
@@ -243,7 +247,7 @@ package_manager_name() {
 
 # How to call this system in a message.
 system_name() {
-  if [ "$distro_tested" = 1 ]; then
+  if [ "$distro_packaged" = 1 ]; then
     echo "${distro} ${distro_version}"
   else
     echo "$distro_label"
@@ -283,10 +287,17 @@ detect_distro() {
   case "${ID}:${distro_version}" in
     arch:* | cachyos:* | ubuntu:24.04 | ubuntu:26.04 | fedora:43 | fedora:44 | fedora:45)
       distro_tested=1
+      distro_packaged=1
       return 0
       ;;
+    # The newest Ubuntu package installs on these, until a library it needs
+    # changes there. Debian's stable releases have a VERSION_ID and older
+    # libraries; testing and unstable have none. PikaOS follows unstable since
+    # version 4.
+    pika:4 | debian:) distro_tested=1 ;;
+    *) distro_tested=0 ;;
   esac
-  distro_tested=0
+  distro_packaged=0
   if [ -z "$distro" ]; then
     others=$(other_package_managers)
     if [ -n "$others" ]; then
@@ -323,8 +334,8 @@ EOF
   fi
 }
 
-# Shown whenever a run ends early on a system the installer does not know.
-explain_untested_failure() {
+# Shown whenever a run ends early on a system Hermes has no package of its own for.
+explain_unpackaged_failure() {
   cat <<EOF
 
     This does not mean that Hermes is incompatible with ${distro_label}. It only
@@ -367,7 +378,7 @@ install_local_package() {
 # headers of Debian's own kernel, which a derivative with another kernel does
 # not run, and DKMS would build for it. The right headers are in place by now.
 install_driver_package() {
-  if [ "$distro" = ubuntu ] && [ "$distro_tested" = 0 ]; then
+  if [ "$distro" = ubuntu ] && [ "$distro_packaged" = 0 ]; then
     apt_install --no-install-recommends "$@"
   else
     install_local_package "$@"
@@ -398,11 +409,11 @@ package_releases() {
   esac | sort -Vru
 }
 
-# On an untested system, line up the package releases worth trying: the base
+# Without a package for this system, line up the releases worth trying: the base
 # it names, if there is a package for it, and then the others, newest first.
 order_package_releases() {
   local assets=$1 release named=$distro_version
-  [ "$distro_tested" = 0 ] && [ "$distro" != arch ] || return 0
+  [ "$distro_packaged" = 0 ] && [ "$distro" != arch ] || return 0
   release_candidates=()
   while IFS= read -r release; do
     [ -n "$release" ] || continue
@@ -417,8 +428,8 @@ order_package_releases() {
   fi
 }
 
-# Download the Hermes package to hermes_file. On an untested system, that is
-# the first candidate the package manager can install.
+# Download the Hermes package to hermes_file. Without a package for this system,
+# that is the first candidate the package manager can install.
 hermes_file=""
 fetch_hermes_package() {
   local assets=$1 url release
@@ -460,7 +471,7 @@ on_exit() {
     printf '\n%serror:%s the installer stopped during "%s".\n' "$red" "$reset" "$current_step" >&2
     [ -z "$last_command" ] || printf '    The last command it ran was: %s\n' "$last_command" >&2
   fi
-  [ "$distro_tested" = 1 ] || explain_untested_failure >&2
+  [ "$distro_packaged" = 1 ] || explain_unpackaged_failure >&2
 }
 trap on_exit EXIT
 

@@ -23,6 +23,8 @@ os_release() {
     cachyos) printf 'NAME="CachyOS Linux"\nID=cachyos\nID_LIKE=arch\nPRETTY_NAME="CachyOS"\n' ;;
     ubuntu-*) printf 'NAME="Ubuntu"\nID=ubuntu\nVERSION_ID=%s\nPRETTY_NAME="Ubuntu %s"\n' "${1#ubuntu-}" "${1#ubuntu-}" ;;
     pikaos) printf 'NAME="PikaOS"\nID=pika\nID_LIKE=debian\nVERSION_ID="4"\nVERSION_CODENAME=nest\nDEBIAN_CODENAME=sid\nPRETTY_NAME="PikaOS 4"\n' ;;
+    debian-testing) printf 'NAME="Debian GNU/Linux"\nID=debian\nVERSION_CODENAME=forky\nPRETTY_NAME="Debian GNU/Linux forky/sid"\n' ;;
+    debian-*) printf 'NAME="Debian GNU/Linux"\nID=debian\nVERSION_ID="%s"\nPRETTY_NAME="Debian GNU/Linux %s"\n' "${1#debian-}" "${1#debian-}" ;;
     mint) printf 'NAME="Linux Mint"\nID=linuxmint\nID_LIKE="ubuntu debian"\nVERSION_ID="22.2"\nUBUNTU_CODENAME=noble\nPRETTY_NAME="Linux Mint 22.2"\n' ;;
     nobara) printf 'NAME="Nobara Linux"\nID=nobara\nID_LIKE="rhel centos fedora"\nVERSION_ID=44\nPRETTY_NAME="Nobara Linux 44"\n' ;;
     fedora-*) printf 'NAME="Fedora Linux"\nID=fedora\nVERSION_ID=%s\nPRETTY_NAME="Fedora Linux %s"\n' "${1#fedora-}" "${1#fedora-}" ;;
@@ -73,9 +75,14 @@ check fedora-43 "" 'dnf install -y .*/hermes-[0-9][^ ]*[.]fc43[.]x86_64[.]rpm' "
 check fedora-44 "" 'dnf install -y .*/hermes-[0-9][^ ]*[.]fc44[.]x86_64[.]rpm' "dnf install -y .*/${kms_core}-0[.]4[.]1-[^ ]*[.]fc44[.]noarch[.]rpm"
 check fedora-45 "--nightly" 'dnf install -y .*/hermes-[0-9][^ ]*[.]fc45[.]x86_64[.]rpm' "dnf install -y .*/${kms_core}-0[.]4[.]1-[^ ]*[.]noarch[.]rpm"
 
-# Untested systems: a warning, the closest base first, and no removals. PikaOS
-# is recognized by the package database of the Ubuntu host this runs on.
-check pikaos "" 'has not been tested on PikaOS 4' 'would ask whether to continue' 'apt-get install -y --no-remove .*/hermes_[0-9][^ ]*_ubuntu26[.]04_amd64[.]deb'
+# Tested systems that use the Ubuntu package: no question, but no removals and
+# a check that it fits. Debian and PikaOS are recognized by the package database
+# of the Ubuntu host this runs on.
+for distro in pikaos debian-testing; do
+  check "$distro" "" '!has not been tested' 'would use the first of these Ubuntu packages that fits: 26[.]04' 'apt-get install -y --no-remove .*/hermes_[0-9][^ ]*_ubuntu26[.]04_amd64[.]deb'
+done
+# Untested systems: a warning, the closest base first, and no removals.
+check debian-13 "" 'has not been tested on Debian GNU/Linux 13' 'would ask whether to continue'
 check mint "" 'has not been tested on Linux Mint' 'apt-get install -y --no-remove .*/hermes_[0-9][^ ]*_ubuntu24[.]04_amd64[.]deb'
 check nobara "" 'has not been tested on Nobara' 'dnf install -y .*/hermes-[0-9][^ ]*[.]fc44[.]x86_64[.]rpm'
 check ubuntu-26.04 "" '!has not been tested' '!--no-remove'

@@ -393,9 +393,10 @@ module is built and how the package is installed.
 | Distribution | Status | Notes |
 | --- | --- | --- |
 | CachyOS / Arch | Verified | Development target. In-tree PKGBUILDs. |
-| Debian / Ubuntu | Expected to work | One `.deb` per supported LTS (24.04, 26.04), built in CI; not exercised as a desktop. Match the `ubuntuNN.NN` in the filename to your release. |
+| Ubuntu | Expected to work | One `.deb` per supported LTS (24.04, 26.04), built in CI; not exercised as a desktop. Match the `ubuntuNN.NN` in the filename to your release. |
+| PikaOS 4, Debian testing / unstable | Expected to work | They use the Ubuntu 26.04 `.deb`; the installer checks that it still fits. Installation checked, not exercised as a desktop. Debian 13 and older cannot install the published packages: their libraries are too old. |
 | Fedora | Expected to work | One `.rpm` per supported release (43, 44), built in CI; not exercised as a desktop. Match the `.fcNN` in the filename to your release. |
-| Other apt, dnf or pacman systems (PikaOS, Mint, Nobara, ...) | Untested | The installer warns, then tries the Ubuntu, Fedora or Arch package that fits. See [Other distributions](getting_started.md#other-distributions). |
+| Other apt, dnf or pacman systems (Mint, Nobara, ...) | Untested | The installer warns, then tries the Ubuntu, Fedora or Arch package that fits. See [Other distributions](getting_started.md#other-distributions). |
 | Bazzite / Silverblue / SteamOS | Partial | See below. |
 
 ### Image-based distributions

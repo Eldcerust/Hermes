@@ -24,7 +24,8 @@ curl -fsSL https://raw.githubusercontent.com/Open-Pantheon/Hermes/main/scripts/i
 ```
 
 The official script is tested on **x86_64 Arch/CachyOS, Ubuntu 24.04 or 26.04,
-and Fedora 43, 44 or 45** on systems with systemd. It also runs on
+Fedora 43, 44 or 45, PikaOS 4, and Debian testing or unstable** on systems with
+systemd. It also runs on
 [other distributions](#other-distributions), with a warning. It needs `curl`, `sudo`, and
 `sha256sum`. Use the [image-based instructions](#image-based-distributions-bazzite-silverblue-steamos)
 for Bazzite, Silverblue, or SteamOS. You can
@@ -33,7 +34,12 @@ or [preview the commands](#update-preview-or-inspect) before installing.
 
 ### Other distributions
 
-On a distribution that is not in the list above, such as PikaOS, Linux Mint or
+PikaOS 4 and Debian testing or unstable use the Ubuntu 26.04 package. The script
+asks nothing extra there, but these systems change all the time, so it checks
+each time that the package still fits. Debian 13 and older cannot install the
+published packages, because their libraries are too old.
+
+On a distribution that is not in the list above, such as Linux Mint or
 Nobara, the script says that it has not been tested there and may fail, and
 asks whether to continue. It asks even with `--yes`, and stops without changing
 anything when there is no terminal to ask in. It then:

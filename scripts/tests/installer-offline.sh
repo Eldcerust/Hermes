@@ -1022,7 +1022,8 @@ done
   [ "$did_broker" = 1 ]
 )
 
-# Which systems count as tested, and the package family and release of others.
+# Which systems count as tested, which have a package of their own, and the
+# package family and release of the others.
 detect() {
   local release=$1 family=${2:-}
   printf '%b' "$release" >"$workdir/os-release"
@@ -1032,20 +1033,24 @@ detect() {
     # Not from the host this test runs on.
     rpm() { :; }
     detect_distro
-    printf '%s|%s|%s|%s\n' "$distro" "$distro_version" "$distro_tested" "${apt_guard[*]-}"
+    printf '%s|%s|%s|%s|%s\n' "$distro" "$distro_version" "$distro_tested" "$distro_packaged" "${apt_guard[*]-}"
   )
 }
-[ "$(detect 'ID=arch\n')" = 'arch||1|' ]
-[ "$(detect 'ID=cachyos\nID_LIKE=arch\n')" = 'arch||1|' ]
-[ "$(detect 'ID=ubuntu\nVERSION_ID="26.04"\n')" = 'ubuntu|26.04|1|' ]
-[ "$(detect 'ID=fedora\nVERSION_ID=45\n')" = 'fedora|45|1|' ]
-[ "$(detect 'ID=ubuntu\nVERSION_ID="26.10"\n')" = 'ubuntu|26.10|0|--no-remove' ]
-[ "$(detect 'ID=linuxmint\nID_LIKE="ubuntu debian"\nVERSION_ID="22.2"\nUBUNTU_CODENAME=noble\n')" = 'ubuntu|24.04|0|--no-remove' ]
-[ "$(detect 'ID=nobara\nID_LIKE="rhel centos fedora"\nVERSION_ID=44\n')" = 'fedora|44|0|--no-remove' ]
-[ "$(detect 'ID=pika\nID_LIKE=debian\nVERSION_ID="4"\n' ubuntu)" = 'ubuntu|4|0|--no-remove' ]
-[ "$(detect 'ID=somethingnew\n' arch)" = 'arch||0|--no-remove' ]
+[ "$(detect 'ID=arch\n')" = 'arch||1|1|' ]
+[ "$(detect 'ID=cachyos\nID_LIKE=arch\n')" = 'arch||1|1|' ]
+[ "$(detect 'ID=ubuntu\nVERSION_ID="26.04"\n')" = 'ubuntu|26.04|1|1|' ]
+[ "$(detect 'ID=fedora\nVERSION_ID=45\n')" = 'fedora|45|1|1|' ]
+[ "$(detect 'ID=ubuntu\nVERSION_ID="26.10"\n')" = 'ubuntu|26.10|0|0|--no-remove' ]
+[ "$(detect 'ID=linuxmint\nID_LIKE="ubuntu debian"\nVERSION_ID="22.2"\nUBUNTU_CODENAME=noble\n')" = 'ubuntu|24.04|0|0|--no-remove' ]
+[ "$(detect 'ID=nobara\nID_LIKE="rhel centos fedora"\nVERSION_ID=44\n')" = 'fedora|44|0|0|--no-remove' ]
+# These need no question, but the package was built for Ubuntu: it is checked.
+[ "$(detect 'ID=pika\nID_LIKE=debian\nVERSION_ID="4"\n' ubuntu)" = 'ubuntu|4|1|0|--no-remove' ]
+[ "$(detect 'ID=debian\nVERSION_CODENAME=forky\n' ubuntu)" = 'ubuntu||1|0|--no-remove' ]
+# Debian's releases have libraries older than the packages need.
+[ "$(detect 'ID=debian\nVERSION_ID="13"\n' ubuntu)" = 'ubuntu|13|0|0|--no-remove' ]
+[ "$(detect 'ID=somethingnew\n' arch)" = 'arch||0|0|--no-remove' ]
 # Values in the caller's environment are not taken for the system's.
-[ "$(ID=arch VERSION_ID=1 detect 'NAME=x\n' ubuntu)" = 'ubuntu||0|--no-remove' ]
+[ "$(ID=arch VERSION_ID=1 detect 'NAME=x\n' ubuntu)" = 'ubuntu||0|0|--no-remove' ]
 
 # An untested system is confirmed by a person: --yes does not answer, and
 # without a terminal nothing is changed and no issue is asked for.
@@ -1104,7 +1109,7 @@ https://example.invalid/hermes-debuginfo-0.9.0-1.fc46.x86_64.rpm
 https://example.invalid/hermes-0.9.0-1.fc44.x86_64.rpm
 https://example.invalid/hermes-0.9.0-1.fc45.x86_64.rpm'
 (
-  distro_tested=0
+  distro_packaged=0
   distro=ubuntu
   distro_version=4
   order_package_releases "$hermes_assets"
@@ -1116,8 +1121,8 @@ https://example.invalid/hermes-0.9.0-1.fc45.x86_64.rpm'
   distro_version=10
   order_package_releases "$hermes_assets"
   [ "${release_candidates[*]}" = '45 44' ]
-  # A tested system only ever gets its own package.
-  distro_tested=1
+  # A system with a package of its own never gets another.
+  distro_packaged=1
   release_candidates=()
   distro=ubuntu
   distro_version=26.04
@@ -1131,7 +1136,7 @@ for fitting in 26.04 none; do
     trap on_exit EXIT
     distro=ubuntu
     distro_version=4
-    distro_tested=0
+    distro_packaged=0
     distro_checked=1
     distro_label="Some OS"
     apt_guard=(--no-remove)
