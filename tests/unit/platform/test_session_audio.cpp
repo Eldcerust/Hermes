@@ -187,10 +187,16 @@ namespace {
     EXPECT_EQ(first_info.at("default_source_name"), "source-session-one");
     const auto sources = query(*first, "list", "sources");
     ASSERT_TRUE(sources.is_array());
+    // WirePlumber 0.5.13 considers the sink monitor for default input too.
+    // Check the ranking even on newer versions that skip monitors.
+    std::map<std::string, int> priorities;
     for (const auto &source : sources) {
       const auto name = source.at("name").get<std::string>();
-      EXPECT_TRUE(name == "source-session-one" || name == "sink-session-one.monitor") << name;
+      const auto &props = source.at("properties");
+      priorities[name] = std::stoi(props.value("priority.session", props.value("priority.driver", "0")));
     }
+    ASSERT_EQ(priorities.size(), 2);
+    EXPECT_GT(priorities.at("source-session-one"), priorities.at("sink-session-one.monitor"));
     first.reset();
     EXPECT_EQ(query(*second, "info").at("default_sink_name"), "sink-session-two");
     const auto after = query(*host, "info");
