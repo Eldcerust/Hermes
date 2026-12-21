@@ -395,6 +395,7 @@ module is built and how the package is installed.
 | CachyOS / Arch | Verified | Development target. In-tree PKGBUILDs. |
 | Debian / Ubuntu | Expected to work | One `.deb` per supported LTS (24.04, 26.04), built in CI; not exercised as a desktop. Match the `ubuntuNN.NN` in the filename to your release. |
 | Fedora | Expected to work | One `.rpm` per supported release (43, 44), built in CI; not exercised as a desktop. Match the `.fcNN` in the filename to your release. |
+| Other apt, dnf or pacman systems (PikaOS, Mint, Nobara, ...) | Untested | The installer warns, then tries the Ubuntu, Fedora or Arch package that fits. See [Other distributions](getting_started.md#other-distributions). |
 | Bazzite / Silverblue / SteamOS | Partial | See below. |
 
 ### Image-based distributions

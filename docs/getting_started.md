@@ -23,12 +23,34 @@ it needs to install packages or change system settings.
 curl -fsSL https://raw.githubusercontent.com/Open-Pantheon/Hermes/main/scripts/install.sh | bash
 ```
 
-The official script supports **x86_64 Arch/CachyOS, Ubuntu 24.04 or 26.04,
-and Fedora 43, 44 or 45** on systems with systemd. It needs `curl`, `sudo`, and
+The official script is tested on **x86_64 Arch/CachyOS, Ubuntu 24.04 or 26.04,
+and Fedora 43, 44 or 45** on systems with systemd. It also runs on
+[other distributions](#other-distributions), with a warning. It needs `curl`, `sudo`, and
 `sha256sum`. Use the [image-based instructions](#image-based-distributions-bazzite-silverblue-steamos)
 for Bazzite, Silverblue, or SteamOS. You can
 [read the script on GitHub](https://github.com/Open-Pantheon/Hermes/blob/main/scripts/install.sh)
 or [preview the commands](#update-preview-or-inspect) before installing.
+
+### Other distributions
+
+On a distribution that is not in the list above, such as PikaOS, Linux Mint or
+Nobara, the script says that it has not been tested there and may fail, and
+asks whether to continue. It asks even with `--yes`, and stops without changing
+anything when there is no terminal to ask in. It then:
+
+- finds the package manager that owns the system: apt, dnf or pacman. The name
+  in `/etc/os-release` does not have to be a known one;
+- on apt and dnf systems, asks the package manager which of the published
+  Ubuntu or Fedora packages can be installed, and uses the first that can. On
+  apt systems it also refuses a package that would remove others;
+- goes on without an optional part, such as the display driver, that cannot be
+  installed, and lists it in the summary.
+
+If it finds no such package manager, or no package can be installed, it stops
+and says so. That means only that the script could not set Hermes up
+automatically, not that Hermes is incompatible with your distribution. Please
+[open an issue](https://github.com/Open-Pantheon/Hermes/issues/new?template=04-install-build.yml)
+with the lines the script prints, and try [building from source](building.md).
 
 ### What the installer does
 
@@ -117,7 +139,8 @@ curl -fsSL https://raw.githubusercontent.com/Open-Pantheon/Hermes/main/scripts/i
   pinned unless you separately choose a development build during interactive
   installation.
 - Use `--yes` to take the default answer to every prompt. A run without a
-  terminal also uses defaults. The release Hermes-KMS install prompt defaults
+  terminal also uses defaults. The one exception is the confirmation on a
+  [distribution that was not tested](#other-distributions). The release Hermes-KMS install prompt defaults
   to yes. Development builds, independent sessions, and pre-login setup
   default to no.
 - Use `--update --dry-run` to preview an update. Update mode considers existing
