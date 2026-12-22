@@ -49,7 +49,7 @@ jobs:
           shellcheck --severity=error scripts/install.sh scripts/tests/installer-offline.sh scripts/tests/installer-dry-run.sh
 
   # Resolves every supported distribution's packages from the real releases
-  # (Hermes stable and nightly, Hermes-KMS v0.4.1) through a full --dry-run.
+  # (Hermes stable and nightly, the latest Hermes-KMS) through a full --dry-run.
   # It depends on the published releases, so it is kept apart from the
   # offline checks above.
   dry-run:

@@ -16,7 +16,6 @@ set -euo pipefail
 
 HERMES_REPO="Open-Pantheon/Hermes"
 KMS_REPO="Open-Pantheon/Hermes-KMS"
-KMS_RELEASE="v0.4.1"  # Stable release matching Hermes 0.8.1 and current nightlies / UAPI 14
 KMS_DEVELOPMENT_BRANCH="main"
 GAMESCOPE_REPO="Open-Pantheon/hermescope"
 GAMESCOPE_BRANCH="hermes"
@@ -52,7 +51,10 @@ updated_gamescope=0
 updated_evdi=0
 kms_source_dir=""
 kms_fedora_broker_rpm=""
-kms_expected_version="${KMS_RELEASE#v}"
+# The newest Hermes-KMS release and its files, once find_kms_release looked it up.
+KMS_RELEASE=""
+kms_release_assets=""
+kms_expected_version=""
 notes=()
 
 # What the exit handler needs to explain a run that stopped early.
@@ -160,7 +162,7 @@ Options:
               grant this account read access to the existing Hermes-KMS host
               render node for pre-login streaming
   --nightly   install the rolling nightly build of main instead of the
-              latest release (the default Hermes-KMS release is ${KMS_RELEASE})
+              latest release (Hermes-KMS always comes from its latest one)
   --yes       take the default answer to every question (optional pieces
               that default to no stay off); a system the installer was not
               tested on still has to be confirmed in a terminal
@@ -667,27 +669,47 @@ release_asset_url() {
   printf '%s\n' "$assets" | grep -E "$pattern" | head -n1 || true
 }
 
-# The native Hermes-KMS package of the pinned release: core (the DKMS module)
-# or broker (the private-seat helper). Fedora's are noarch DKMS packages that
-# only depend on dkms, acl, kmod, make and gcc, so when the release has no
-# build for this Fedora release, another Fedora build of the same version is
-# the same package; dnf still resolves its dependencies before installing.
+# Looks up the newest Hermes-KMS release, once per run. When GitHub does not
+# answer, KMS_RELEASE stays empty and the next caller tries again.
+find_kms_release() {
+  local assets tag
+  [ -z "$KMS_RELEASE" ] || return 0
+  assets=$(release_assets "$KMS_REPO" latest) || return 1
+  tag=${assets%%$'\n'*}
+  tag=${tag#*/releases/download/}
+  tag=${tag%%/*}
+  if ! [[ "$tag" =~ ^v[0-9]+[.][0-9]+[.][0-9]+$ ]]; then
+    warn "Could not tell the version of the latest Hermes-KMS release."
+    return 1
+  fi
+  KMS_RELEASE=$tag
+  kms_release_assets=$assets
+  kms_expected_version=${tag#v}
+}
+
+# The native Hermes-KMS package of a release: core (the DKMS module), broker
+# (the private-seat helper) or compositor (GPU rendering for KWin). Fedora's
+# core and broker are noarch packages that only depend on dkms, acl, kmod, make
+# and gcc, so when the release has no build for this Fedora release, another
+# Fedora build of the same version is the same package; dnf still resolves its
+# dependencies before installing.
 kms_package_url() {
-  local assets=$1 kind=$2 name url
+  local assets=$1 kind=$2 name url arch=any deb=all rpm=noarch
   case "$kind" in
     core) name=hermes-kms-dkms ;;
     broker) name=hermes-kms-seatd ;;
+    compositor) name=hermes-kms-compositor arch=x86_64 deb=amd64 rpm=x86_64 ;;
     *) return 1 ;;
   esac
   case "$distro" in
-    arch) release_asset_url "$assets" "/${name}-git-[0-9][^/]*-any[.]pkg[.]tar[.]zst$" ;;
-    ubuntu) release_asset_url "$assets" "/${name}_[0-9][^/]*_all[.]deb$" ;;
+    arch) release_asset_url "$assets" "/${name}-git-[0-9][^/]*-${arch}[.]pkg[.]tar[.]zst$" ;;
+    ubuntu) release_asset_url "$assets" "/${name}_[0-9][^/]*_${deb}[.]deb$" ;;
     fedora)
-      url=$(release_asset_url "$assets" "/${name}-[0-9][^/]*[.]fc${distro_version}[.]noarch[.]rpm$")
+      url=$(release_asset_url "$assets" "/${name}-[0-9][^/]*[.]fc${distro_version}[.]${rpm}[.]rpm$")
       if [ -z "$url" ]; then
-        url=$(release_asset_url "$assets" "/${name}-[0-9][^/]*[.]fc[0-9]+[.]noarch[.]rpm$")
+        url=$(release_asset_url "$assets" "/${name}-[0-9][^/]*[.]fc[0-9]+[.]${rpm}[.]rpm$")
         if [ -n "$url" ]; then
-          info "No Fedora ${distro_version} build of ${name} ${KMS_RELEASE}; using $(url_basename "$url") (noarch, same release)." >&2
+          info "No Fedora ${distro_version} build of ${name} ${KMS_RELEASE}; using $(url_basename "$url") (same release)." >&2
         fi
       fi
       printf '%s\n' "$url"
@@ -710,9 +732,34 @@ download_checked_kms() {
   ok "Verified ${dest##*/} against the release checksums."
 }
 
+# Installs the driver of the release found, together with the helper packages
+# that are already there: they depend on the driver's exact version.
+install_kms_packages() {
+  local kind name url file files=()
+  for kind in core broker compositor; do
+    case "$kind" in
+      core) name=$(kms_core_package_name) ;;
+      broker) name=$(kms_broker_package_name) ;;
+      compositor) name=$(kms_compositor_package_name) ;;
+    esac
+    if [ "$kind" != core ] && [ -z "$(installed_package_version "$name" || true)" ]; then
+      continue
+    fi
+    url=$(kms_package_url "$kms_release_assets" "$kind")
+    if [ -z "$url" ]; then
+      warn "Hermes-KMS ${KMS_RELEASE} has no ${name} package for this system."
+      return 1
+    fi
+    file="${workdir}/$(url_basename "$url")"
+    download_checked_kms "$kms_release_assets" "$url" "$file"
+    files+=("$file")
+  done
+  install_driver_package "${files[@]}"
+}
+
 # DKMS checks must match the complete version and running kernel.
 has_kms_installed() {
-  [ "$DRY_RUN" = 0 ] || return 1
+  [ "$DRY_RUN" = 0 ] && [ -n "$kms_expected_version" ] || return 1
   command -v dkms >/dev/null 2>&1 || return 1
   dkms status -m hermes-kms 2>/dev/null | awk -F '[/,:]' \
     -v expected_version="$kms_expected_version" -v expected_kernel="$(uname -r)" \
@@ -813,14 +860,16 @@ installer_state_dir() {
 }
 
 installed_package_version() {
-  local pkg=$1
+  local pkg=$1 version
   case "$distro" in
     arch) command -v pacman >/dev/null 2>&1 || return 1
       pacman -Q "$pkg" 2>/dev/null | awk 'NR == 1 { print $2 }' ;;
     ubuntu) command -v dpkg-query >/dev/null 2>&1 || return 1
       dpkg-query -W -f='${Version}' "$pkg" 2>/dev/null ;;
+    # For a missing package rpm says so on stdout, where a version is expected.
     fedora) command -v rpm >/dev/null 2>&1 || return 1
-      rpm -q --qf '%{VERSION}-%{RELEASE}\n' "$pkg" 2>/dev/null ;;
+      version=$(rpm -q --qf '%{VERSION}-%{RELEASE}\n' "$pkg" 2>/dev/null) || return 1
+      printf '%s\n' "$version" ;;
   esac
 }
 
@@ -875,6 +924,9 @@ kms_broker_package_name() {
   case "$distro" in arch) echo hermes-kms-seatd-git ;; *) echo hermes-kms-seatd ;; esac
 }
 
+kms_compositor_package_name() {
+  case "$distro" in arch) echo hermes-kms-compositor-git ;; *) echo hermes-kms-compositor ;; esac
+}
 gamescope_package_name() { echo gamescope-hermes; }
 
 hermes_asset_version() {
@@ -1296,23 +1348,23 @@ install_kms() {
   explain <<EOF
 Hermes-KMS provides virtual displays with zero-copy capture. It is needed for
 independent sessions and streaming the login screen; EVDI is an alternative for
-basic streaming. The published Hermes-KMS ${KMS_RELEASE} release is the default.
+basic streaming. The latest published Hermes-KMS release is the default.
 You can instead build the current ${KMS_DEVELOPMENT_BRANCH} branch with DKMS.
 Development changes may require a newer Hermes and can break compatibility.
 EOF
   if ! ask "Install Hermes-KMS?" y; then
     keep_installed_kms_main && return 0
-    if has_kms_installed; then
+    if find_kms_release && has_kms_installed; then
       kms_ready=1
       info "Using the installed Hermes-KMS module."
     fi
     return 0
   fi
 
-  local assets url file from_main=0
+  local from_main=0
   if ask "Build Hermes-KMS from upstream ${KMS_DEVELOPMENT_BRANCH} (experimental)?" n; then
     if ! can_install_kms_from_source "$KMS_DEVELOPMENT_BRANCH"; then
-      if has_kms_installed; then kms_ready=1; fi
+      if find_kms_release && has_kms_installed; then kms_ready=1; fi
       notes+=("Kept the installed Hermes-KMS packages; the requested development build was skipped.")
       return 0
     fi
@@ -1335,17 +1387,15 @@ EOF
       return 0
     fi
   else
-    if ! assets=$(release_assets "$KMS_REPO" "$KMS_RELEASE"); then
-      notes+=("Hermes-KMS was not installed: its ${KMS_RELEASE} release could not be read from GitHub. Rerun this installer later.")
+    if ! find_kms_release; then
+      notes+=("Hermes-KMS was not installed: its latest release could not be read from GitHub. Rerun this installer later.")
       return 0
     fi
-    url=$(kms_package_url "$assets" core)
-    if [ -n "$url" ]; then
-      file="${workdir}/$(url_basename "$url")"
-      download_checked_kms "$assets" "$url" "$file"
+    info "The latest Hermes-KMS release is ${KMS_RELEASE#v}."
+    if [ -n "$(kms_package_url "$kms_release_assets" core)" ]; then
       # Whether the driver was built is checked below.
-      install_driver_package "$file" ||
-        warn "The package manager reported an error while installing Hermes-KMS."
+      install_kms_packages ||
+        warn "Hermes-KMS ${KMS_RELEASE} could not be installed completely."
     else
       warn "No matching ${KMS_RELEASE} driver package for $(system_name)."
       explain <<'EOF'
@@ -1405,7 +1455,8 @@ install_kms_broker() {
     as_root systemctl daemon-reload
     as_root udevadm control --reload-rules
   else
-    assets=$(release_assets "$KMS_REPO" "$KMS_RELEASE") || die "Cannot read Hermes-KMS broker release."
+    find_kms_release || die "Cannot read Hermes-KMS broker release."
+    assets=$kms_release_assets
     url=$(kms_package_url "$assets" broker)
     if [ -z "$url" ]; then
       warn "No matching private-seat package for $(system_name)."
@@ -2294,22 +2345,29 @@ update_hermes() {
   ok "Hermes updated. Existing user configuration was preserved."
 }
 
-# No KMS package is added during updates. A pinned 0.4.1 is never used to
-# downgrade a newer driver just because Hermes itself was updated.
+# No KMS package is added during updates, and a driver newer than the latest
+# release is never downgraded.
 update_kms() {
   step "Update existing Hermes-KMS"
   keep_installed_kms_main && return 0
-  local current core_version relation assets url broker_url
-  local core_file broker_file broker_version native_version src
+  local current core_version relation native_version src
   current=$(kms_installed_version || true)
   if [ -z "$current" ]; then
     info "Hermes-KMS is not installed; skipping optional driver."
     return 0
   fi
   core_version=$(kms_base_version "$current")
-  relation=$(candidate_relation "$core_version" "${KMS_RELEASE#v}")
+  if find_kms_release; then
+    relation=$(candidate_relation "$core_version" "${KMS_RELEASE#v}")
+  else
+    # Hermes may be updated already, so the run goes on with this driver.
+    warn "Could not look up the latest Hermes-KMS release; keeping $current."
+    notes+=("Hermes-KMS was not checked for updates. Rerun this installer later.")
+    kms_expected_version=$core_version
+    relation=same
+  fi
   if [ "$relation" = older ]; then
-    warn "Hermes-KMS $current is newer than pinned ${KMS_RELEASE#v}; not downgrading."
+    warn "Hermes-KMS $current is newer than the latest release ${KMS_RELEASE#v}; not downgrading."
     return 0
   fi
   if [ "$relation" = same ]; then
@@ -2355,40 +2413,28 @@ update_kms() {
   fi
   ask "Update installed Hermes-KMS $current to ${KMS_RELEASE#v}?" y || return 0
   native_version=$(installed_package_version "$(kms_core_package_name)" || true)
-  broker_version=$(installed_package_version "$(kms_broker_package_name)" || true)
-  assets=$(release_assets "$KMS_REPO" "$KMS_RELEASE") ||
-    die "Cannot fetch pinned Hermes-KMS release metadata; old driver remains."
-  url=$(kms_package_url "$assets" core)
-  if [ -z "$url" ] && [ -n "$native_version" ]; then
+  local packaged=1
+  [ -n "$(kms_package_url "$kms_release_assets" core)" ] || packaged=0
+  if [ "$packaged" = 0 ] && [ -n "$native_version" ]; then
     warn "No matching native KMS package. Refusing to overwrite a package-managed driver with a source install."
     return 0
   fi
-  if [ -z "$url" ]; then
+  if [ "$packaged" = 0 ]; then
     warn "No matching native Hermes-KMS package for this distribution."
-    ask "Replace the existing source-installed DKMS driver from pinned tag?" n || return 0
+    ask "Replace the existing source-installed DKMS driver from the release tag?" n || return 0
   fi
   if ! install_driver_build_tools || { [ "$DRY_RUN" = 0 ] && ! kernel_headers_present; }; then
     warn "Matching headers for $(uname -r) unavailable; not replacing driver."
     return 0
   fi
-  if [ -n "$url" ]; then
-    broker_url=''
-    if [ -n "$broker_version" ]; then
-      broker_url=$(kms_package_url "$assets" broker)
-      if [ -z "$broker_url" ]; then
-        warn "Broker package for this OS missing; cannot safely update just the core."
-        return 0
-      fi
+  if [ "$packaged" = 1 ]; then
+    if ! install_kms_packages; then
+      warn "Hermes-KMS was not updated completely; check the driver before streaming."
+      notes+=("Hermes-KMS update incomplete; inspect dkms status and kernel headers.")
+      return 0
     fi
-    core_file="${workdir}/$(url_basename "$url")"
-    download_checked_kms "$assets" "$url" "$core_file"
-    if [ -n "$broker_url" ]; then
-      broker_file="${workdir}/$(url_basename "$broker_url")"
-      download_checked_kms "$assets" "$broker_url" "$broker_file"
-      install_driver_package "$core_file" "$broker_file"
+    if [ -n "$(installed_package_version "$(kms_broker_package_name)" || true)" ]; then
       did_broker=1
-    else
-      install_driver_package "$core_file"
     fi
   else
     pkg_install git
