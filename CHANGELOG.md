@@ -48,6 +48,10 @@ run `scripts/bump-version.sh <major|minor|patch>` — it moves everything under
   two seconds ends the stream. The launch check also waits for a finished
   frame instead of failing on one that is still being drawn.
 
+### Changed
+- The install script always uses the latest Hermes-KMS release instead of a fixed
+  one, and updates the driver together with its installed helper packages.
+
 ## [0.8.1] - 2026-12-16
 
 ### Security

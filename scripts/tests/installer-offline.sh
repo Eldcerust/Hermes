@@ -39,7 +39,11 @@ if (download_checked_kms "$assets" "$url" "$workdir/downloaded/$filename" >/dev/
   exit 1
 fi
 
+# Nothing here may ask GitHub which Hermes-KMS release is the latest.
+curl() { echo "FAIL: the test went to the network: $*" >&2; exit 1; }
+
 # DKMS must match both the selected version AND the running kernel.
+kms_expected_version=0.4.1
 dkms() {
   printf 'hermes-kms/0.4.1, %s, x86_64: installed\n' "$(uname -r)"
 }
@@ -259,35 +263,99 @@ grep -q 'systemctl --user restart hermes' "$workdir/service-commands"
 )
 [ ! -e "$workdir/unexpected-optional-download" ]
 
-# When KMS + its broker are already installed, both upgrade atomically as
-# one native package manager transaction to avoid broken exact dependencies.
+# The release a driver update uses: the latest one, whatever its version is.
+kms_release_files() {
+  local tag=$1 name
+  shift
+  for name in "$@"; do
+    printf 'https://github.com/Open-Pantheon/Hermes-KMS/releases/download/%s/%s\n' "$tag" "$name"
+  done
+}
 (
-  distro=ubuntu
-  distro_version=24.04
-  DRY_RUN=1
-  kms_installed_version() { echo 0.4.0; }
-  installed_package_version() { echo 0.4.0; }
-  pkg_install() { :; }
-  ask() { return 0; }
   release_assets() {
-    printf '%s\n' \
-      'https://example.invalid/hermes-kms-dkms_0.4.1-1_all.deb' \
-      'https://example.invalid/hermes-kms-seatd_0.4.1-1_all.deb'
+    printf '%s %s\n' "$1" "$2" >> "$workdir/kms-lookups"
+    kms_release_files v1.12.3 hermes-kms-dkms_1.12.3-1_all.deb SHA256SUMS
   }
-  download_checked_kms() { :; }
-  install_local_package() { printf '%s\n' "$#" > "$workdir/kms-atomic-argc"; }
-  update_kms >/dev/null
+  find_kms_release
+  find_kms_release
+  [ "$KMS_RELEASE:$kms_expected_version" = v1.12.3:1.12.3 ]
+  [ "$(cat "$workdir/kms-lookups")" = "Open-Pantheon/Hermes-KMS latest" ]
 )
-[ "$(cat "$workdir/kms-atomic-argc")" = 2 ]
+(
+  release_assets() { kms_release_files nightly hermes-kms-dkms_0.6.0-1_all.deb; }
+  if find_kms_release 2>/dev/null; then
+    echo "FAIL: accepted a release without a version" >&2
+    exit 1
+  fi
+  [ -z "$KMS_RELEASE$kms_expected_version" ] || [ "$kms_expected_version" = 0.4.1 ]
+)
 
-# A fixed release must not be used to replace a newer pinned driver.
+# rpm reports a missing package on stdout; that is not a version.
+(
+  distro=fedora
+  rpm() {
+    case "${*: -1}" in
+      present) echo 0.5.0-1.fc44 ;;
+      *) echo "package ${*: -1} is not installed"; return 1 ;;
+    esac
+  }
+  [ "$(installed_package_version present)" = 0.5.0-1.fc44 ]
+  [ -z "$(installed_package_version missing || true)" ]
+)
+
+# The broker and the compositor package depend on the driver's exact version,
+# so whichever of them is installed upgrades in the same transaction.
+kms_update_with() {
+  local helpers=$1 files=$2
+  rm -f "$workdir/kms-transaction"
+  (
+    distro=ubuntu
+    distro_version=24.04
+    DRY_RUN=1
+    kms_installed_version() { echo 0.4.1; }
+    installed_package_version() {
+      case " hermes-kms-dkms $helpers " in *" $1 "*) echo 0.4.1-1 ;; *) return 1 ;; esac
+    }
+    pkg_install() { :; }
+    ask() { return 0; }
+    # shellcheck disable=SC2086
+    release_assets() { kms_release_files v0.5.0 $files; }
+    download_checked_kms() { :; }
+    install_local_package() { printf '%s\n' "${@##*/}" > "$workdir/kms-transaction"; }
+    update_kms >/dev/null 2>&1
+  )
+  [ ! -e "$workdir/kms-transaction" ] || tr '\n' ' ' < "$workdir/kms-transaction"
+}
+core=hermes-kms-dkms_0.5.0-1_all.deb broker=hermes-kms-seatd_0.5.0-1_all.deb compositor=hermes-kms-compositor_0.5.0-1_amd64.deb
+[ "$(kms_update_with "" "$core $broker $compositor")" = "$core " ]
+[ "$(kms_update_with "hermes-kms-seatd" "$core $broker $compositor")" = "$core $broker " ]
+[ "$(kms_update_with "hermes-kms-seatd hermes-kms-compositor" "$core $broker $compositor")" = "$core $broker $compositor " ]
+# Without one of them in the release, the working driver stays.
+[ -z "$(kms_update_with "hermes-kms-compositor" "$core $broker")" ]
+
+# A driver newer than the latest release must not be replaced.
 (
   distro=ubuntu
-  kms_installed_version() { echo 0.5.0; }
+  kms_installed_version() { echo 0.6.0; }
+  release_assets() { kms_release_files v0.5.0 hermes-kms-dkms_0.5.0-1_all.deb; }
   pkg_install() { touch "$workdir/unexpected-kms-downgrade"; }
-  update_kms >/dev/null
+  update_kms >/dev/null 2>&1
 )
 [ ! -e "$workdir/unexpected-kms-downgrade" ]
+
+# GitHub not answering must not end an update that already replaced Hermes.
+(
+  distro=ubuntu
+  notes=()
+  kms_installed_version() { echo 0.4.1; }
+  dkms() { printf 'hermes-kms/0.4.1, %s, x86_64: installed\n' "$(uname -r)"; }
+  release_assets() { return 1; }
+  install_driver_package() { touch "$workdir/unexpected-kms-install"; }
+  update_kms >/dev/null 2>&1
+  [ "$kms_ready" = 1 ]
+  [[ "${notes[*]}" == *"not checked for updates"* ]]
+)
+[ ! -e "$workdir/unexpected-kms-install" ]
 
 # Gamescope rolling releases can reuse a version string. Compare artifact
 # digests and skip installing when the package is unchanged.
@@ -821,8 +889,9 @@ for scenario in package main tag already-main; do
     pkg_install() { :; }
     release_assets() {
       printf 'release\n' >>"$events"
+      kms_release_files v0.5.0 SHA256SUMS
       if [ "$scenario" = package ]; then
-        printf '%s\n' 'https://example.test/hermes-kms-dkms-0.4.1-1.fc45.noarch.rpm'
+        kms_release_files v0.5.0 hermes-kms-dkms-0.5.0-1.fc45.noarch.rpm
       fi
     }
     download_checked_kms() { printf 'checksum\n' >>"$events"; }
@@ -835,7 +904,7 @@ for scenario in package main tag already-main; do
       package) [ "$(cat "$events")" = $'release\nchecksum\npackage' ] ;;
       main | tag)
         ref=$KMS_DEVELOPMENT_BRANCH
-        if [ "$scenario" = tag ]; then ref=$KMS_RELEASE; fi
+        if [ "$scenario" = tag ]; then ref=v0.5.0; fi
         grep -Fq -- "--branch $ref " "$events"
         grep -Fq 'dkms-install' "$events"
         ! grep -Fxq 'package' "$events"

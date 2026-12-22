@@ -69,8 +69,8 @@ with the lines the script prints, and try [building from source](building.md).
 2. **Offers a virtual display driver.** Choose Hermes-KMS if you want its
    virtual displays or plan to set up independent sessions or pre-login
    streaming. For physical-display capture only, you can skip the driver and
-   any later EVDI offer. The script defaults to the pinned Hermes-KMS release
-   (`v0.4.1` currently), uses a matching native package where available, and
+   any later EVDI offer. The script defaults to the latest Hermes-KMS
+   release, uses a matching native package where available, and
    can offer a DKMS build of that exact release tag if the package is missing.
    It checks that development headers match the running kernel. The prompt to
    make Hermes-KMS your virtual-display backend controls whether Hermes
@@ -141,9 +141,9 @@ curl -fsSL https://raw.githubusercontent.com/Open-Pantheon/Hermes/main/scripts/i
 curl -fsSL https://raw.githubusercontent.com/Open-Pantheon/Hermes/main/scripts/install.sh | bash -s -- --help
 ```
 
-- Use `--nightly` for the rolling Hermes build. The Hermes-KMS release remains
-  pinned unless you separately choose a development build during interactive
-  installation.
+- Use `--nightly` for the rolling Hermes build. Hermes-KMS still comes from its
+  latest release unless you separately choose a development build during
+  interactive installation.
 - Use `--yes` to take the default answer to every prompt. A run without a
   terminal also uses defaults. The one exception is the confirmation on a
   [distribution that was not tested](#other-distributions). The release Hermes-KMS install prompt defaults
@@ -293,7 +293,7 @@ kernel module has to exist on the host. See `packaging/container/README.md`.
 
 ### The virtual display driver
 
-For the current installer and pinned driver release, see
+For the current installer and driver release, see
 [What the installer does](#what-the-installer-does). The manual notes below also
 include compatibility information for Hermes 0.6.0.
 
@@ -654,7 +654,7 @@ All shortcuts start with `Ctrl+Alt+Shift`, just like Moonlight.
 Streaming HDR content is experimental.
 
 For a KDE Plasma Wayland virtual display, select the Hermes-KMS backend during
-host setup and use a driver that advertises HDR10 by default. Turn on HDR in
+host setup, with driver 0.5.0 or newer. Turn on HDR in
 Hestia RS on a compatible display. Hermes enables HDR on the virtual output
 before capture. AMD uses VAAPI and NVIDIA uses NVENC. See [Hermes-KMS HDR10](hermes_kms_hdr.md).
 
