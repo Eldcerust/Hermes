@@ -2,7 +2,8 @@
 # Offline installer helper checks: no downloads, root commands or packages.
 set -euo pipefail
 
-script="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/install.sh"
+repo_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+script="$repo_dir/scripts/install.sh"
 # Load function definitions without executing the final main "$@" entrypoint.
 source <(sed '$d' "$script")
 
@@ -667,7 +668,7 @@ fi
   }
   preflight() { exit 1; }
   as_root() { exit 1; }
-  trap cleanup EXIT
+  trap on_exit EXIT
   main --prelogin-access --dry-run > "$output" 2>&1
   grep -Fq 'read-only access to the Hermes-KMS host render node' "$output"
   [ -f "$workdir/99-hermes-kms-prelogin-access.rules" ]
@@ -1020,5 +1021,192 @@ done
   install_kms_broker >/dev/null
   [ "$did_broker" = 1 ]
 )
+
+# Which systems count as tested, which have a package of their own, and the
+# package family and release of the others.
+detect() {
+  local release=$1 family=${2:-}
+  printf '%b' "$release" >"$workdir/os-release"
+  (
+    os_release_file() { printf '%s\n' "$workdir/os-release"; }
+    package_database_family() { [ -n "$family" ] && printf '%s\n' "$family"; }
+    # Not from the host this test runs on.
+    rpm() { :; }
+    detect_distro
+    printf '%s|%s|%s|%s|%s\n' "$distro" "$distro_version" "$distro_tested" "$distro_packaged" "${apt_guard[*]-}"
+  )
+}
+[ "$(detect 'ID=arch\n')" = 'arch||1|1|' ]
+[ "$(detect 'ID=cachyos\nID_LIKE=arch\n')" = 'arch||1|1|' ]
+[ "$(detect 'ID=ubuntu\nVERSION_ID="26.04"\n')" = 'ubuntu|26.04|1|1|' ]
+[ "$(detect 'ID=fedora\nVERSION_ID=45\n')" = 'fedora|45|1|1|' ]
+[ "$(detect 'ID=ubuntu\nVERSION_ID="26.10"\n')" = 'ubuntu|26.10|0|0|--no-remove' ]
+[ "$(detect 'ID=linuxmint\nID_LIKE="ubuntu debian"\nVERSION_ID="22.2"\nUBUNTU_CODENAME=noble\n')" = 'ubuntu|24.04|0|0|--no-remove' ]
+[ "$(detect 'ID=nobara\nID_LIKE="rhel centos fedora"\nVERSION_ID=44\n')" = 'fedora|44|0|0|--no-remove' ]
+# These need no question, but the package was built for Ubuntu: it is checked.
+[ "$(detect 'ID=pika\nID_LIKE=debian\nVERSION_ID="4"\n' ubuntu)" = 'ubuntu|4|1|0|--no-remove' ]
+[ "$(detect 'ID=debian\nVERSION_CODENAME=forky\n' ubuntu)" = 'ubuntu||1|0|--no-remove' ]
+# Debian's releases have libraries older than the packages need.
+[ "$(detect 'ID=debian\nVERSION_ID="13"\n' ubuntu)" = 'ubuntu|13|0|0|--no-remove' ]
+[ "$(detect 'ID=somethingnew\n' arch)" = 'arch||0|0|--no-remove' ]
+# Values in the caller's environment are not taken for the system's.
+[ "$(ID=arch VERSION_ID=1 detect 'NAME=x\n' ubuntu)" = 'ubuntu||0|0|--no-remove' ]
+
+# An untested system is confirmed by a person: --yes does not answer, and
+# without a terminal nothing is changed and no issue is asked for.
+confirm() (
+  trap on_exit EXIT
+  workdir=""
+  ASSUME_YES=1
+  distro=ubuntu
+  distro_label="Some OS"
+  distro_checked=1
+  distro_tested=${3:-0}
+  terminal=$1
+  has_terminal() { "$terminal"; }
+  ask_terminal() { printf 'asked: %s\n' "$*"; [ "$2" = "$answer" ]; }
+  answer=$2
+  confirm_untested_system
+  echo "went on"
+)
+confirm true y >"$workdir/confirm-yes" 2>&1
+grep -Fxq 'asked: Continue on this untested system? y n' "$workdir/confirm-yes"
+grep -Fxq 'went on' "$workdir/confirm-yes"
+confirm true n >"$workdir/confirm-no" 2>&1
+grep -Fq 'Nothing was changed' "$workdir/confirm-no"
+if grep -Fxq 'went on' "$workdir/confirm-no"; then exit 1; fi
+if confirm false y >"$workdir/confirm-none" 2>&1; then
+  echo "FAIL: an untested system was accepted with nobody to ask" >&2
+  exit 1
+fi
+grep -Fq 'no terminal to ask in' "$workdir/confirm-none"
+if grep -Eq 'asked:|went on|open an issue' "$workdir/confirm-none"; then exit 1; fi
+[ "$(confirm false n 1)" = 'went on' ]
+
+# Without a package manager it knows, the installer stops, names what it
+# found, and does not call Hermes incompatible.
+if (
+  trap on_exit EXIT
+  workdir=""
+  os_release_file() { return 1; }
+  package_database_family() { return 1; }
+  other_package_managers() { echo zypper; }
+  detect_distro
+) >"$workdir/no-manager" 2>&1; then
+  echo "FAIL: a system without apt, dnf or pacman was accepted" >&2
+  exit 1
+fi
+grep -Fq 'found zypper on this distribution' "$workdir/no-manager"
+grep -Fq 'does not mean that Hermes is incompatible' "$workdir/no-manager"
+grep -Fq 'issues/new?template=04-install-build.yml' "$workdir/no-manager"
+[ -f "$repo_dir/.github/ISSUE_TEMPLATE/04-install-build.yml" ]
+
+# The named base comes first when it has a package, then the newest.
+hermes_assets='https://example.invalid/hermes_0.9.0_ubuntu24.04_amd64.deb
+https://example.invalid/hermes_0.9.0_ubuntu28.04_amd64.deb
+https://example.invalid/hermes_0.9.0_ubuntu26.04_amd64.deb
+https://example.invalid/hermes-debuginfo-0.9.0-1.fc46.x86_64.rpm
+https://example.invalid/hermes-0.9.0-1.fc44.x86_64.rpm
+https://example.invalid/hermes-0.9.0-1.fc45.x86_64.rpm'
+(
+  distro_packaged=0
+  distro=ubuntu
+  distro_version=4
+  order_package_releases "$hermes_assets"
+  [ "${release_candidates[*]}:$distro_version" = '28.04 26.04 24.04:28.04' ]
+  distro_version=24.04
+  order_package_releases "$hermes_assets"
+  [ "${release_candidates[*]}:$distro_version" = '24.04 28.04 26.04:24.04' ]
+  distro=fedora
+  distro_version=10
+  order_package_releases "$hermes_assets"
+  [ "${release_candidates[*]}" = '45 44' ]
+  # A system with a package of its own never gets another.
+  distro_packaged=1
+  release_candidates=()
+  distro=ubuntu
+  distro_version=26.04
+  order_package_releases "$hermes_assets"
+  [ "${#release_candidates[@]}:$distro_version" = 0:26.04 ]
+)
+
+# The first package that fits is installed; when none does, nothing is.
+for fitting in 26.04 none; do
+  (
+    trap on_exit EXIT
+    distro=ubuntu
+    distro_version=4
+    distro_packaged=0
+    distro_checked=1
+    distro_label="Some OS"
+    apt_guard=(--no-remove)
+    workdir="$workdir/fit-$fitting"
+    mkdir -p "$workdir"
+    log="$workdir/../fit-$fitting.log"
+    release_assets() { printf '%s\n' "$hermes_assets"; }
+    download() { : >"$2"; }
+    package_fits() { [[ "$1" == *"ubuntu${fitting}_"* ]]; }
+    as_root() { printf '%s\n' "$*" >>"$log"; }
+    install_hermes >/dev/null
+  ) 2>"$workdir/fit-$fitting.err" || [ "$fitting" = none ]
+done
+grep -Eq '^apt-get install -y --no-remove .*/hermes_0[.]9[.]0_ubuntu26[.]04_amd64[.]deb$' "$workdir/fit-26.04.log"
+[ "$(wc -l <"$workdir/fit-26.04.log")" -eq 1 ]
+[ ! -e "$workdir/fit-none.log" ]
+grep -Fq 'nothing was installed' "$workdir/fit-none.err"
+grep -Fq 'does not mean that Hermes is incompatible with Some OS' "$workdir/fit-none.err"
+
+# An error for a recommended package does not undo an installed Hermes.
+(
+  distro=ubuntu
+  notes=()
+  dpkg-query() {
+    case "$*" in
+      *hermes) printf 'installed 0.9.0' ;;
+      *) printf 'installed bash\nhalf-configured evdi-dkms\n' ;;
+    esac
+  }
+  keep_hermes_after_error 0.9.0 2>/dev/null
+  [[ "${notes[0]}" == *'apt-get remove evdi-dkms' ]]
+  if (keep_hermes_after_error 0.9.1) 2>/dev/null; then
+    echo "FAIL: an old Hermes was taken for the new one" >&2
+    exit 1
+  fi
+)
+
+# Missing kernel headers skip the driver; the installation goes on.
+(
+  distro=ubuntu
+  notes=()
+  kms_ready=0
+  ask() { [ "$2" = y ]; }
+  keep_installed_kms_main() { return 1; }
+  kernel_headers_present() { return 1; }
+  pkg_install() { return 100; }
+  release_assets() { exit 95; }
+  install_kms >/dev/null 2>&1
+  [ "$kms_ready" = 0 ]
+  [[ "${notes[0]}" == *'install the headers for kernel'* ]]
+)
+# Headers that are already there do not need their package.
+(
+  distro=ubuntu
+  kernel_headers_present() { return 0; }
+  pkg_install() { [[ "$*" != *linux-headers* ]]; }
+  install_driver_build_tools >/dev/null
+)
+
+# A command that ends the run is named, instead of the output just stopping.
+if (
+  trap on_exit EXIT
+  workdir=""
+  distro_checked=1
+  step "Some step"
+  run false
+) >"$workdir/unexplained" 2>&1; then
+  exit 1
+fi
+grep -Fq 'the installer stopped during "Some step"' "$workdir/unexplained"
+grep -Fq 'last command it ran was: false' "$workdir/unexplained"
 
 echo "Installer offline helper tests passed."

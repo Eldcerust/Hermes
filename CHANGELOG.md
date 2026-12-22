@@ -22,8 +22,24 @@ run `scripts/bump-version.sh <major|minor|patch>` — it moves everything under
   desktop, not only in independent client sessions. It is the host's default
   input during the stream, and the input chosen before comes back afterwards.
   Clients without any input permission are not heard.
+- The install script supports PikaOS 4 and Debian testing/unstable, with the
+  Ubuntu 26.04 package.
+- The install script runs on distributions it does not know, such as Linux
+  Mint, Nobara or Ubuntu 26.10. It finds the package manager that owns the
+  system (apt, dnf or pacman), warns that the system is untested, asks whether
+  to continue even with `--yes`, and installs the published package whose
+  dependencies fit, never removing others on apt systems. When it cannot, it
+  says that this does not make Hermes incompatible and asks for an issue with
+  the details to include.
 
 ### Fixed
+- The install script no longer stops without a word, before enabling the
+  Hermes service, when the kernel headers, the Hermes-KMS release or a
+  recommended package such as EVDI cannot be installed. It goes on without
+  that part and lists it in the summary. Any other early stop now names the
+  step and the last command.
+- The issue forms list the installed packages on Debian and Ubuntu too, and
+  KWin's version everywhere.
 - Vulkan Video (beta) on a detached desktop encodes on the GPU KWin renders
   on, so a host with two GPUs no longer needs the adapter set by hand.
 - A detached-desktop stream no longer ends when KWin sends a cursor-only
