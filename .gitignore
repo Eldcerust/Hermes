@@ -76,7 +76,8 @@ write_file_test_*.txt
 /target/
 /mcpp/*/target/
 /tests/display_restore/target/
-/.mcpp/
+//bin/
+.mcpp/
 /.toolchain/
 
 # Docusaurus and generated C++ reference

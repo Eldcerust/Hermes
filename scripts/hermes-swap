@@ -1,0 +1,198 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-only
+# Swap cleanly between stock /usr/bin/hermes and the local hermes-rubylight fork
+# via a systemd --user drop-in, without modifying /usr/bin/hermes or hermes.conf.
+set -euo pipefail
+
+REPO="/home/alvin/Documents/Random/hermes-rubylight"
+FORK_BIN="$REPO/bin/hermes-fork"
+STOCK_BIN="/usr/bin/hermes"
+STOCK_CONF="$HOME/.config/hermes/hermes.conf"
+FORK_CONF="$HOME/.config/hermes/hermes-fork.conf"
+DROPIN_DIR="$HOME/.config/systemd/user/hermes.service.d"
+DROPIN_FILE="$DROPIN_DIR/99-hermes-swap.conf"
+REQUIRED_CAPS="cap_sys_chroot,cap_sys_admin,cap_mknod=p"
+
+usage() {
+  cat <<'EOF'
+Usage: hermes-swap <command> [--force]
+
+Commands:
+  status                 Show active mode (stock or hermes-fork), PID, config, and caps
+  fork | hermes-fork     Switch hermes.service to the local hermes-rubylight fork
+  stock | hermes         Switch hermes.service back to stock /usr/bin/hermes
+  toggle                 Swap between stock and hermes-fork
+  rebuild                Rebuild hermes-host and update bin/hermes-fork
+  init-config            Create ~/.config/hermes/hermes-fork.conf from hermes.conf (if missing)
+
+Options:
+  --force                Swap even if a streaming session appears active
+EOF
+}
+
+active_mode() {
+  if [[ -f "$DROPIN_FILE" ]]; then
+    echo "hermes-fork"
+  else
+    echo "stock"
+  fi
+}
+
+check_active_stream() {
+  local force="${1:-0}"
+  if [[ "$force" == "1" ]]; then
+    return 0
+  fi
+  local state_file="$HOME/.config/hermes/hermes_state.json.streams.json"
+  if [[ -f "$state_file" ]] && python3 - "$state_file" <<'PY' 2>/dev/null; then
+import json, sys
+try:
+    data = json.load(open(sys.argv[1]))
+    sessions = data.get("sessions") if isinstance(data, dict) else data
+    sys.exit(0 if sessions else 1)
+except Exception:
+    sys.exit(1)
+PY
+    echo "Active Hermes stream detected. Re-run with --force to restart mid-stream." >&2
+    exit 1
+  fi
+}
+
+init_fork_conf() {
+  if [[ -f "$FORK_CONF" ]]; then
+    return 0
+  fi
+  mkdir -p "$(dirname "$FORK_CONF")"
+  if [[ -f "$STOCK_CONF" ]]; then
+    cp "$STOCK_CONF" "$FORK_CONF"
+  else
+    : > "$FORK_CONF"
+  fi
+  cat >> "$FORK_CONF" <<'EOF'
+
+# --- hermes-rubylight fork options ---
+rubylight_pacing = enabled
+rubylight_pacing_kbps = 0
+rubylight_wifi_pacing = disabled
+amd_encoder_focus = off
+amd_scene_cut_guard = enabled
+vulkan_intra_refresh = disabled
+EOF
+  echo "Created $FORK_CONF"
+}
+
+check_caps() {
+  local caps
+  caps="$(getcap "$FORK_BIN" 2>/dev/null || true)"
+  if [[ "$caps" != *"cap_sys_admin"* ]]; then
+    cat >&2 <<EOF
+Warning: $FORK_BIN does not have the required KMS/DRM capabilities yet.
+Run once to match stock /usr/bin/hermes:
+  sudo setcap '$REQUIRED_CAPS' '$FORK_BIN'
+EOF
+    return 1
+  fi
+  return 0
+}
+
+cmd_status() {
+  local mode pid exe active caps
+  mode="$(active_mode)"
+  active="$(systemctl --user show hermes -p ActiveState --value 2>/dev/null || echo unknown)"
+  pid="$(systemctl --user show hermes -p MainPID --value 2>/dev/null || echo 0)"
+  exe="none"
+  if [[ "$pid" =~ ^[0-9]+$ ]] && (( pid > 0 )) && [[ -L "/proc/$pid/exe" ]]; then
+    exe="$(readlink -f "/proc/$pid/exe" 2>/dev/null || echo unknown)"
+  fi
+  caps="$(getcap "$FORK_BIN" 2>/dev/null || echo 'missing')"
+
+  echo "Mode:       $mode"
+  echo "Service:    $active (PID $pid)"
+  echo "Running:    $exe"
+  echo "Stock bin:  $STOCK_BIN ($(getcap "$STOCK_BIN" 2>/dev/null | awk '{print $2}' || echo none))"
+  echo "Fork bin:   $FORK_BIN (${caps#"$FORK_BIN "})"
+  echo "Stock conf: $STOCK_CONF"
+  echo "Fork conf:  $FORK_CONF"
+  echo "Drop-in:    $( [[ -f "$DROPIN_FILE" ]] && echo "$DROPIN_FILE (present)" || echo "none (stock)" )"
+}
+
+cmd_fork() {
+  local force="${1:-0}"
+  if [[ ! -x "$FORK_BIN" ]]; then
+    echo "Fork binary not found at $FORK_BIN. Run 'hermes-swap rebuild' first." >&2
+    exit 1
+  fi
+  check_active_stream "$force"
+  init_fork_conf
+  check_caps || true
+
+  mkdir -p "$DROPIN_DIR"
+  cat > "$DROPIN_FILE" <<EOF
+# Managed by hermes-swap. Remove with 'hermes-swap stock'.
+[Service]
+ExecStart=
+ExecStart=$FORK_BIN $FORK_CONF
+EOF
+  systemctl --user daemon-reload
+  systemctl --user restart hermes.service
+  echo "Switched to hermes-fork ($FORK_BIN)"
+  cmd_status
+}
+
+cmd_stock() {
+  local force="${1:-0}"
+  check_active_stream "$force"
+  rm -f "$DROPIN_FILE"
+  systemctl --user daemon-reload
+  systemctl --user restart hermes.service
+  echo "Switched to stock hermes ($STOCK_BIN)"
+  cmd_status
+}
+
+cmd_rebuild() {
+  (
+    cd "$REPO"
+    export MCPP_HOME="$PWD/.mcpp/arch-package"
+    export MCPP_TOOLCHAIN="path:$PWD/.toolchain/arch-compiler"
+    export PATH="$PWD/.mcpp/arch-package/bin:$PATH"
+    export BRANCH=local
+    export BUILD_VERSION=0.8.1-rubylight
+    export COMMIT="$(git rev-parse HEAD)"
+    mcpp build --offline --profile arch-package -p hermes-host --features wayland,xtest
+    local built
+    built="$(find target -maxdepth 6 -type f -name hermes -executable | head -1)"
+    if [[ -z "$built" ]]; then
+      echo "Could not locate built hermes binary under $REPO/target" >&2
+      exit 1
+    fi
+    mkdir -p "$REPO/bin"
+    cp -f "$built" "$FORK_BIN.tmp"
+    mv -f "$FORK_BIN.tmp" "$FORK_BIN"
+    chmod 755 "$FORK_BIN"
+  )
+  echo "Updated $FORK_BIN"
+  check_caps || true
+}
+
+CMD="${1:-status}"
+FORCE=0
+for arg in "${@:2}"; do
+  [[ "$arg" == "--force" ]] && FORCE=1
+done
+
+case "$CMD" in
+  status) cmd_status ;;
+  fork|hermes-fork) cmd_fork "$FORCE" ;;
+  stock|hermes) cmd_stock "$FORCE" ;;
+  toggle)
+    if [[ "$(active_mode)" == "stock" ]]; then
+      cmd_fork "$FORCE"
+    else
+      cmd_stock "$FORCE"
+    fi
+    ;;
+  rebuild) cmd_rebuild ;;
+  init-config) init_fork_conf ;;
+  -h|--help|help) usage ;;
+  *) usage >&2; exit 2 ;;
+esac
