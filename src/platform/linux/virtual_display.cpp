@@ -3390,10 +3390,11 @@ namespace VDISPLAY {
         return true;
       }
 
-      // Promote the virtual output to primary and disable the physical ones in
-      // a single atomic kscreen-doctor call so the session never lands on a
-      // transient no-primary layout.
-      std::string command = "kscreen-doctor output." + it->second.virtual_output + ".priority.1";
+      // Promote the virtual output to primary at origin 0,0 and disable the
+      // physical ones in a single atomic kscreen-doctor call so the session
+      // never lands on a transient no-primary or off-origin layout (which
+      // breaks KDE Plasma panels and KRunner/Spotlight positioning).
+      std::string command = "kscreen-doctor output." + it->second.virtual_output + ".priority.1 output." + it->second.virtual_output + ".position.0,0";
       for (const auto &[output, priority] : targets) {
         command += " output." + output + ".disable";
       }
