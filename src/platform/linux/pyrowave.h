@@ -86,7 +86,10 @@ namespace pyrowave {
    */
   std::unique_ptr<platf::avcodec_encode_device_t> make_ram_encode_device(int width, int height, file_t &&render_device, std::uint32_t fourcc = 0);
 
-  /** As above, on the render node the configured adapter names (or the first one). */
+  /**
+   * As above, on the GPU the configured adapter names. When none is set, on
+   * the first GPU that works, trying graphics cards before built-in GPUs.
+   */
   std::unique_ptr<platf::avcodec_encode_device_t> make_ram_encode_device(int width, int height, std::uint32_t fourcc = 0);
 
 }  // namespace pyrowave

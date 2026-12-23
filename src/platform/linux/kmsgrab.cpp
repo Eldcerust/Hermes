@@ -2972,8 +2972,8 @@ namespace platf {
       std::unique_ptr<avcodec_encode_device_t> make_pyrowave_encode_device() override {
         // The route NVIDIA hosts take: their EGL import of Hermes-KMS buffers
         // is unreliable, so the frame arrives here by CPU copy and is
-        // uploaded to the real GPU for conversion.
-        return pyrowave::make_ram_encode_device(width, height, file_t {open_encode_render_node()}, source_fourcc);
+        // uploaded to a real GPU for conversion.
+        return pyrowave::make_ram_encode_device(width, height, source_fourcc);
       }
 #endif
 
