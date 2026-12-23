@@ -29,6 +29,7 @@ extern "C" {
 
 // local includes
 #include "adaptive_fec.h"
+#include "rubylight_pacing.h"
 #include "client_mic_router.h"
 #include "config.h"
 #include "crypto.h"
@@ -508,6 +509,10 @@ namespace stream {
     video_loss_monitor_t video_loss;
     /// Parity percentage for the next frame, from what the client reported losing.
     adaptive_fec_t adaptive_fec;
+    /// Rubylight-derived adaptive packet pacing and loss-guard controller.
+    rubylight_pacing_t rubylight_pacing;
+    /// Last logged throttle state for rubylight_pacing (video thread only).
+    bool rubylight_pacing_throttled_logged {false};
   };
 
   // A client on a bad link can go silent every second; past this many the
@@ -1212,6 +1217,12 @@ namespace stream {
       if (report->lost()) {
         const auto now = std::chrono::steady_clock::now().time_since_epoch();
         session->video.last_loss_ms.store(std::chrono::duration_cast<std::chrono::milliseconds>(now).count(), std::memory_order_relaxed);
+        if (session->rubylight_pacing) {
+          const auto fps = std::max(1, session->config.monitor.framerate);
+          const auto period_ns = 1'000'000'000ULL / static_cast<std::uint64_t>(fps);
+          const auto now_ns = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now).count());
+          session->rubylight_pacing.on_frame_loss(static_cast<std::uint32_t>(report->frame_index), period_ns, now_ns);
+        }
       }
     });
 
@@ -1859,11 +1870,37 @@ namespace stream {
         // Generic Segmentation Offload on Linux can't do more than 64.
         send_batch_size = std::min<size_t>(64, send_batch_size);
 
+        const bool use_rubylight_pacing = config::stream.rubylight_pacing && static_cast<bool>(session->rubylight_pacing);
+        pacing_decision_t pacing_decision {};
+        if (use_rubylight_pacing) {
+          const auto now_ns = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()
+          );
+          const bool is_ipv6 = session->video.peer.address().is_v6();
+          pacing_decision = session->rubylight_pacing.on_frame_send(
+            static_cast<std::uint32_t>(packet->frame_index()),
+            packet->is_idr(),
+            now_ns,
+            static_cast<std::uint32_t>(std::max(0, fecPercentage)),
+            static_cast<std::uint32_t>(blocksize),
+            is_ipv6
+          );
+          send_batch_size = std::min<size_t>(send_batch_size, std::max<std::uint32_t>(1, pacing_decision.batch_packets));
+          if (pacing_decision.throttled != session->rubylight_pacing_throttled_logged) {
+            session->rubylight_pacing_throttled_logged = pacing_decision.throttled;
+            BOOST_LOG(info) << "Rubylight pacing for ["sv << session->device_name << "] "sv
+                            << (pacing_decision.throttled ? "engaged loss guard: "sv : "released loss guard: "sv)
+                            << (pacing_decision.rate_bps / 1'000'000ULL) << " Mbps, max "sv
+                            << send_batch_size << " packets/batch"sv;
+          }
+        }
+
         // Don't ignore the last ratecontrol group of the previous frame
         auto ratecontrol_frame_start = std::max(ratecontrol_next_frame_start, std::chrono::steady_clock::now());
 
         size_t ratecontrol_frame_packets_sent = 0;
         size_t ratecontrol_group_packets_sent = 0;
+        std::uint64_t ratecontrol_frame_bytes_sent = 0;
 
         auto blockIndex = 0;
         bool sent_frame = false;
@@ -1962,8 +1999,17 @@ namespace stream {
               // Do pacing within the frame.
               // Also trigger pacing before the first send_batch() of the frame
               // to account for the last send_batch() of the previous frame.
-              if (ratecontrol_group_packets_sent >= ratecontrol_packets_in_1ms ||
-                  ratecontrol_frame_packets_sent == 0) {
+              if (use_rubylight_pacing) {
+                const auto offset = std::chrono::nanoseconds {
+                  rubylight_pacing_t::offset_ns(ratecontrol_frame_bytes_sent, pacing_decision.rate_bps)
+                };
+                const auto due = ratecontrol_frame_start + offset;
+                const auto now = std::chrono::steady_clock::now();
+                if (now < due) {
+                  timer->sleep_for(due - now);
+                }
+              } else if (ratecontrol_group_packets_sent >= ratecontrol_packets_in_1ms ||
+                         ratecontrol_frame_packets_sent == 0) {
                 auto due = ratecontrol_frame_start +
                            std::chrono::duration_cast<std::chrono::nanoseconds>(1ms) *
                              ratecontrol_frame_packets_sent / ratecontrol_packets_in_1ms;
@@ -2014,14 +2060,21 @@ namespace stream {
 
               ratecontrol_group_packets_sent += current_batch_size;
               ratecontrol_frame_packets_sent += current_batch_size;
+              ratecontrol_frame_bytes_sent += std::uint64_t {current_batch_size} * (shards.prefixsize + shards.blocksize);
               next_shard_to_send = x + 1;
             }
           }
 
           // remember this in case the next frame comes immediately
-          ratecontrol_next_frame_start = ratecontrol_frame_start +
-                                         std::chrono::duration_cast<std::chrono::nanoseconds>(1ms) *
-                                           ratecontrol_frame_packets_sent / ratecontrol_packets_in_1ms;
+          if (use_rubylight_pacing) {
+            ratecontrol_next_frame_start = ratecontrol_frame_start + std::chrono::nanoseconds {
+              rubylight_pacing_t::offset_ns(ratecontrol_frame_bytes_sent, pacing_decision.rate_bps)
+            };
+          } else {
+            ratecontrol_next_frame_start = ratecontrol_frame_start +
+                                           std::chrono::duration_cast<std::chrono::nanoseconds>(1ms) *
+                                             ratecontrol_frame_packets_sent / ratecontrol_packets_in_1ms;
+          }
 
           frame_network_latency_logger.second_point_now_and_log();
 
@@ -2900,6 +2953,15 @@ namespace stream {
       session->undo_cmds = std::move(launch_session.client_undo_cmds);
 
       session->config = config;
+      if (config::stream.rubylight_pacing) {
+        session->rubylight_pacing.reset(
+          static_cast<std::uint32_t>(std::max(0, config::stream.rubylight_pacing_kbps)),
+          static_cast<std::uint32_t>(std::max(0, config.monitor.bitrate)),
+          1'000'000'000ULL,
+          config::stream.rubylight_wifi_pacing || session->internet_route,
+          0ULL
+        );
+      }
       session->config.monitor.display_name = launch_session.display_name;
       session->config.monitor.kwin_wayland_socket = launch_session.kwin_wayland_socket;
       session->config.monitor.kwin_pipewire_socket = launch_session.kwin_pipewire_socket;

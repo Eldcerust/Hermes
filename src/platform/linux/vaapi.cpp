@@ -261,6 +261,17 @@ namespace va {
         ctx->slices = slice_attr.value;
       }
 
+      VAConfigAttrib amd_caps[2] = {
+        {VAConfigAttribEncQualityRange},
+        {VAConfigAttribEncROI},
+      };
+      if (vaGetConfigAttributes(va_display, va_profile, va_entrypoint, amd_caps, 2) == VA_STATUS_SUCCESS) {
+        const auto quality_levels = amd_caps[0].value == VA_ATTRIB_NOT_SUPPORTED ? 0u : amd_caps[0].value;
+        const auto roi_regions = amd_caps[1].value == VA_ATTRIB_NOT_SUPPORTED ? 0u : (amd_caps[1].value & 0xFFu);
+        BOOST_LOG(info) << "VA-API encoder capabilities: quality_levels="sv << quality_levels
+                        << ", roi_regions="sv << roi_regions;
+      }
+
       // Use VBR with a single frame VBV when the user forces it and for known good cases:
       // - Intel GPUs
       // - AV1

@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/interop", "crates/rtp"]
+members = ["crates/interop", "crates/rtp", "crates/rubylight-pacing"]
 resolver = "3"
 
 [workspace.package]

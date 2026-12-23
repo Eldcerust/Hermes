@@ -31,6 +31,7 @@ extern "C" {
 
 // local includes
 #include "process.h"
+#include "amd_encoder_focus.h"
 #include "annexb_filler.h"
 #include "cbs.h"
 #include "config.h"
@@ -602,6 +603,10 @@ namespace video {
     bool next_after_invalidation {false};
     /// The last frame of the loss being recovered; requests up to it are repeats.
     int64_t recovering_until {-1};
+    /// AMD VA-API ROI focus settle-frame tracker.
+    amd_opt::focus_state_t amd_focus_state;
+    bool amd_focus_logged {false};
+    std::uint64_t oversize_scene_cuts {0};
   };
 
   class nvenc_encode_session_t: public encode_session_t {
@@ -1724,6 +1729,31 @@ namespace video {
       capture_to_encode_ms = cap_to_enc >= 0.0 ? cap_to_enc : 0.0;
     }
 
+    // Attach optional AMD VA-API center-focus ROI side data (skipped on IDR + 30 settle frames).
+    av_frame_remove_side_data(frame, AV_FRAME_DATA_REGIONS_OF_INTEREST);
+    if (ctx->pix_fmt == AV_PIX_FMT_VAAPI &&
+        amd_opt::parse_focus_mode(config::video.vaapi.amd_encoder_focus) == amd_opt::focus_mode_e::centre) {
+      const bool keyframe_req = (frame->flags & AV_FRAME_FLAG_KEY) != 0 || frame->pict_type == AV_PICTURE_TYPE_I;
+      if (session.amd_focus_state.allow_roi(keyframe_req) && frame->width >= 64 && frame->height >= 64) {
+        if (auto *sd = av_frame_new_side_data(frame, AV_FRAME_DATA_REGIONS_OF_INTEREST, sizeof(AVRegionOfInterest))) {
+          const auto rect = amd_opt::centre_roi_rect(frame->width, frame->height);
+          auto *roi = reinterpret_cast<AVRegionOfInterest *>(sd->data);
+          roi->self_size = sizeof(AVRegionOfInterest);
+          roi->top = rect.top;
+          roi->bottom = rect.bottom;
+          roi->left = rect.left;
+          roi->right = rect.right;
+          roi->qoffset = {rect.qoffset_num, rect.qoffset_den};
+          if (!session.amd_focus_logged) {
+            session.amd_focus_logged = true;
+            BOOST_LOG(info) << "AMD VA-API encoder focus (centre ROI) active: ["sv
+                            << rect.left << ',' << rect.top << " -> "sv << rect.right << ',' << rect.bottom
+                            << "] qoffset="sv << rect.qoffset_num << '/' << rect.qoffset_den;
+          }
+        }
+      }
+    }
+
     // send the frame to the encoder
     auto ret = avcodec_send_frame(ctx.get(), frame);
     if (ret < 0) {
@@ -1779,6 +1809,27 @@ namespace video {
             session.filler_stripped = true;
           }
           av_shrink_packet(av_packet, static_cast<int>(stripped));
+        }
+      }
+
+      if (config::video.vaapi.amd_scene_cut_guard && av_packet->size > 0) {
+        const bool is_key = (av_packet->flags & AV_PKT_FLAG_KEY) != 0;
+        const int fps = ctx->framerate.den > 0 ? std::max(1, ctx->framerate.num / ctx->framerate.den) : 60;
+        if (is_key) {
+          session.amd_focus_state.on_keyframe();
+        } else if (amd_opt::is_oversize_scene_cut(
+                     static_cast<std::size_t>(av_packet->size),
+                     false,
+                     static_cast<std::uint64_t>(std::max<int64_t>(0, ctx->bit_rate)),
+                     fps
+                   )) {
+          ++session.oversize_scene_cuts;
+          session.amd_focus_state.on_keyframe();
+          if (session.oversize_scene_cuts == 1 || (session.oversize_scene_cuts % 25) == 0) {
+            BOOST_LOG(info) << "AMD scene-cut guard: oversize P-frame #"sv << session.oversize_scene_cuts
+                            << " ("sv << av_packet->size << " bytes at "sv << (ctx->bit_rate / 1000)
+                            << " kbps/"sv << fps << " fps); resetting ROI settle window"sv;
+          }
         }
       }
 
@@ -2385,6 +2436,8 @@ namespace video {
       // without a key frame (see invalidate_ref_frames()). It needs an
       // FFmpeg whose VAAPI encoders have the option; others ignore it.
       if (encoder.name == "vaapi"sv && vaapi_intra_refresh_requested()) {
+        av_dict_set_int(&options, "intra_refresh", std::max(1, config.framerate / 2), 0);
+      } else if (vulkan_encoder && config::video.vaapi.vulkan_intra_refresh) {
         av_dict_set_int(&options, "intra_refresh", std::max(1, config.framerate / 2), 0);
       }
 

@@ -2,6 +2,9 @@
 
 use std::mem::{MaybeUninit, size_of};
 use std::slice;
+use std::sync::Mutex;
+
+use rubylight_pacing::PacingSession;
 
 const OK: u32 = 0;
 const INVALID_BUFFER: u32 = 1;
@@ -88,6 +91,129 @@ pub unsafe extern "C" fn hermes_rust_rtp_timestamp_distances(
         output.write(distance);
     }
     OK
+}
+
+/// Opaque thread-safe handle to a per-session Rubylight pacing controller.
+pub struct HermesPacingSession {
+    inner: Mutex<PacingSession>,
+}
+
+/// C-compatible pacing decision returned for one video frame.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HermesPacingDecision {
+    pub rate_bps: u64,
+    pub batch_packets: u32,
+    pub throttled: u8,
+}
+
+/// Create a per-session pacing controller. Free with [`hermes_rust_pacing_destroy`].
+// SAFETY: This crate owns the unique `hermes_rust_pacing_create` symbol.
+#[unsafe(no_mangle)]
+pub extern "C" fn hermes_rust_pacing_create(
+    configured_kbps: u32,
+    stream_bitrate_kbps: u32,
+    host_link_bps: u64,
+    wifi_hint: u8,
+    client_link_bps: u64,
+) -> *mut HermesPacingSession {
+    let session = PacingSession::new(
+        configured_kbps,
+        stream_bitrate_kbps,
+        host_link_bps,
+        wifi_hint != 0,
+        client_link_bps,
+    );
+    Box::into_raw(Box::new(HermesPacingSession {
+        inner: Mutex::new(session),
+    }))
+}
+
+/// Destroy a pacing controller created by [`hermes_rust_pacing_create`].
+///
+/// # Safety
+/// `session` must be either null or a pointer returned by [`hermes_rust_pacing_create`]
+/// that has not already been destroyed and is no longer accessed concurrently.
+// SAFETY: This crate owns the unique `hermes_rust_pacing_destroy` symbol.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hermes_rust_pacing_destroy(session: *mut HermesPacingSession) {
+    if !session.is_null() {
+        // SAFETY: Caller guarantees unique ownership of a live handle from `Box::into_raw`.
+        unsafe {
+            drop(Box::from_raw(session));
+        }
+    }
+}
+
+/// Notify the controller of an unrecoverable frame loss reported by the client.
+///
+/// # Safety
+/// `session` must be null or a live pointer from [`hermes_rust_pacing_create`].
+// SAFETY: This crate owns the unique `hermes_rust_pacing_on_frame_loss` symbol.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hermes_rust_pacing_on_frame_loss(
+    session: *mut HermesPacingSession,
+    frame_index: u32,
+    frame_period_ns: u64,
+    now_ns: u64,
+) {
+    let Some(handle) = (unsafe { session.as_ref() }) else {
+        return;
+    };
+    if let Ok(mut guard) = handle.inner.lock() {
+        guard.on_frame_loss(frame_index, frame_period_ns, now_ns);
+    }
+}
+
+/// Compute pacing rate and batch size for a frame about to be sent.
+///
+/// # Safety
+/// `session` must be null or a live pointer from [`hermes_rust_pacing_create`].
+// SAFETY: This crate owns the unique `hermes_rust_pacing_on_frame_send` symbol.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hermes_rust_pacing_on_frame_send(
+    session: *mut HermesPacingSession,
+    frame_index: u32,
+    is_keyframe: u8,
+    now_ns: u64,
+    fec_percentage: u32,
+    packet_payload_bytes: u32,
+    is_ipv6: u8,
+) -> HermesPacingDecision {
+    let Some(handle) = (unsafe { session.as_ref() }) else {
+        return HermesPacingDecision {
+            rate_bps: 800_000_000,
+            batch_packets: 46,
+            throttled: 0,
+        };
+    };
+    let Ok(mut guard) = handle.inner.lock() else {
+        return HermesPacingDecision {
+            rate_bps: 800_000_000,
+            batch_packets: 46,
+            throttled: 0,
+        };
+    };
+    let decision = guard.on_frame_send(
+        frame_index,
+        is_keyframe != 0,
+        now_ns,
+        fec_percentage,
+        packet_payload_bytes,
+        is_ipv6 != 0,
+    );
+    HermesPacingDecision {
+        rate_bps: decision.rate_bps,
+        batch_packets: decision.batch_packets,
+        throttled: u8::from(decision.throttled),
+    }
+}
+
+/// Compute byte-accurate nanosecond pacing offset for `bytes_sent` at `rate_bps`.
+// SAFETY: This crate owns the unique `hermes_rust_pacing_offset_ns` symbol.
+#[unsafe(no_mangle)]
+pub extern "C" fn hermes_rust_pacing_offset_ns(bytes_sent: u64, rate_bps: u64) -> u64 {
+    rubylight_pacing::pacing_offset_ns(bytes_sent, rate_bps)
 }
 
 #[cfg(test)]

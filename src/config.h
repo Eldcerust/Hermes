@@ -54,8 +54,11 @@ namespace config {
 
     struct {
       bool strict_rc_buffer;
-      int quality;  // ffmpeg VAAPI quality option, -1 = leave codec default.
+      int quality;  // ffmpeg VAAPI quality option, -1 = leave codec default (0..31 on AMD RDNA 4).
       bool intra_refresh;  // rolling intra refresh, so a lost frame heals without a key frame
+      std::string amd_encoder_focus;  // off | centre: VA-API ROI static/centre sharpening (Rubylight-inspired)
+      bool amd_scene_cut_guard;  // detect oversize P-frame scene cuts for recovery telemetry
+      bool vulkan_intra_refresh;  // opt-in rolling intra refresh for Vulkan Video (VK_KHR_video_encode_intra_refresh)
     } vaapi;
 
     std::string capture;
@@ -160,6 +163,11 @@ namespace config {
     // percentage above, never exceeding adaptive_fec_max_percentage.
     bool adaptive_fec;
     int adaptive_fec_max_percentage;
+
+    // Rubylight-derived adaptive UDP packet pacing and consecutive-loss burst guard.
+    bool rubylight_pacing;
+    int rubylight_pacing_kbps;  // 0 = automatic, >0 = explicit pacing ceiling in kbps
+    bool rubylight_wifi_pacing;  // hint wireless path when client does not report link type
 
     // Video encryption settings for LAN and WAN streams
     int lan_encryption_mode;

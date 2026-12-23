@@ -8,3 +8,7 @@ with the font files in src_assets/common/assets/web/public/assets/fonts/.
 
 Instrument Serif Project Authors: https://github.com/Instrument/instrument-serif
 Literata Project Authors: https://github.com/googlefonts/literata
+
+Adaptive UDP packet pacing, consecutive-loss guard, and AMD encoder focus
+settle-window rules in this fork are adapted from RamazanKara/Rubylight
+(v8.1.0, GPL-3.0-only): https://github.com/RamazanKara/Rubylight

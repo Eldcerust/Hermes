@@ -197,6 +197,9 @@ namespace config {
       false,  // strict_rc_buffer
       -1,  // quality
       true,  // intra_refresh
+      "off"s,  // amd_encoder_focus
+      true,  // amd_scene_cut_guard
+      false,  // vulkan_intra_refresh
     },  // vaapi
 
     {},  // capture
@@ -253,6 +256,10 @@ namespace config {
 
     true,  // adaptive_fec
     50,  // adaptive_fec_max_percentage
+
+    true,  // rubylight_pacing
+    0,  // rubylight_pacing_kbps (0 = auto)
+    false,  // rubylight_wifi_pacing
 
     ENCRYPTION_MODE_NEVER,  // lan_encryption_mode
     ENCRYPTION_MODE_OPPORTUNISTIC,  // wan_encryption_mode
@@ -917,8 +924,11 @@ namespace config {
     int_between_f(vars, "default_scale_factor", video.default_scale_factor, {20, 200});
 
     bool_f(vars, "vaapi_strict_rc_buffer", video.vaapi.strict_rc_buffer);
-    int_between_f(vars, "vaapi_quality", video.vaapi.quality, {-1, 8});
+    int_between_f(vars, "vaapi_quality", video.vaapi.quality, {-1, 31});
     bool_f(vars, "vaapi_intra_refresh", video.vaapi.intra_refresh);
+    string_restricted_f(vars, "amd_encoder_focus", video.vaapi.amd_encoder_focus, {"off"sv, "centre"sv, "center"sv});
+    bool_f(vars, "amd_scene_cut_guard", video.vaapi.amd_scene_cut_guard);
+    bool_f(vars, "vulkan_intra_refresh", video.vaapi.vulkan_intra_refresh);
 
     string_f(vars, "capture", video.capture);
     string_f(vars, "encoder", video.encoder);
@@ -1011,6 +1021,9 @@ namespace config {
     int_between_f(vars, "fec_percentage", stream.fec_percentage, fec_percentage_range);
     bool_f(vars, "adaptive_fec", stream.adaptive_fec);
     int_between_f(vars, "adaptive_fec_max_percentage", stream.adaptive_fec_max_percentage, {1, 50});
+    bool_f(vars, "rubylight_pacing", stream.rubylight_pacing);
+    int_between_f(vars, "rubylight_pacing_kbps", stream.rubylight_pacing_kbps, {0, 1'000'000});
+    bool_f(vars, "rubylight_wifi_pacing", stream.rubylight_wifi_pacing);
 
     map_int_int_f(vars, "keybindings"s, input.keybindings);
 

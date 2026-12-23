@@ -8,6 +8,7 @@ publish.workspace = true
 
 [dependencies]
 hermes-rtp = { path = "../rtp" }
+rubylight-pacing = { path = "../rubylight-pacing" }
 
 [lints]
 workspace = true

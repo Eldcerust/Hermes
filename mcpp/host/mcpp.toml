@@ -169,6 +169,7 @@ main = "../../src/main.cpp"
 [dependencies]
 hermes-libdisplaydevice = { path = "../libdisplaydevice" }
 hermes-libvirtualhid = { path = "../libvirtualhid" }
+hermes-rust-interop = { path = "../../rust" }
 
 [build-dependencies]
 hermes-build-support = { path = "../build-support" }

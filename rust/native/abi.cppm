@@ -38,4 +38,8 @@ export namespace hermes::rust_interop {
       hermes_rust_rtp_timestamp_distances(earlier, later.data(), later.size(), distances.data(), distances.size())
     );
   }
+
+  [[nodiscard]] std::uint64_t pacing_offset_ns(std::uint64_t bytes_sent, std::uint64_t rate_bps) noexcept {
+    return hermes_rust_pacing_offset_ns(bytes_sent, rate_bps);
+  }
 }  // namespace hermes::rust_interop

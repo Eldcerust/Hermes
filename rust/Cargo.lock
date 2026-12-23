@@ -11,4 +11,9 @@ name = "hermes-rust-interop"
 version = "0.1.0"
 dependencies = [
  "hermes-rtp",
+ "rubylight-pacing",
 ]
+
+[[package]]
+name = "rubylight-pacing"
+version = "0.1.0"
