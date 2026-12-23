@@ -218,7 +218,7 @@ int main() {
   } else if (mcpp::has_feature("web-assets")) {
     hermes::build::add_web_assets(root, out, out / "assets");
   } else {
-    mcpp::define("HERMES_ASSETS_DIR=\"/usr/assets\"");
+    mcpp::define("HERMES_ASSETS_DIR=\"/usr/share/hermes\"");
   }
   if (mcpp::has_feature("xtest")) {
     mcpp::link_lib("Xtst");
