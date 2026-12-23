@@ -21,6 +21,7 @@ extern "C" {
 }
 
 // local includes
+#include "gpu_kind.h"
 #include "graphics.h"
 #include "pyrowave.h"
 #include "pyrowave_fence.h"
@@ -270,6 +271,29 @@ namespace pyrowave {
 
     pyrowave_device device() const override {
       return pyro.get();
+    }
+
+    /**
+     * Whether this GPU can take on a stream the size of the capture. init()
+     * only tries a tiny frame; once a stream has begun, no other GPU is tried.
+     */
+    bool can_encode_capture() {
+      const int even_width = width & ~1;
+      const int even_height = height & ~1;
+      if (!import_targets(even_width, even_height, false) && !import_targets(even_width, even_height, true)) {
+        return false;
+      }
+      pyrowave_encoder_create_info info {};
+      info.device = pyro.get();
+      info.width = even_width;
+      info.height = even_height;
+      info.chroma = PYROWAVE_CHROMA_SUBSAMPLING_420;
+      pyrowave_encoder encoder {};
+      if (!succeeded(pyrowave_encoder_create(&info, &encoder), "Encoder check"sv)) {
+        return false;
+      }
+      pyrowave_encoder_destroy(encoder);
+      return true;
     }
 
     int set_frame(AVFrame *frame, AVBufferRef * /* hw_frames_ctx */) override {
@@ -538,6 +562,23 @@ namespace pyrowave {
   }
 
   std::unique_ptr<platf::avcodec_encode_device_t> make_ram_encode_device(int width, int height, std::uint32_t fourcc) {
-    return make_ram_encode_device(width, height, open_adapter(), fourcc);
+    if (!config::video.adapter_name.empty()) {
+      return make_ram_encode_device(width, height, open_adapter(), fourcc);
+    }
+    // The frame is in system memory, so every GPU takes it with one upload.
+    for (const auto &gpu : platf::gpus_cards_first()) {
+      file_t file = ::open(gpu.path.c_str(), O_RDWR | O_CLOEXEC);
+      if (file.el < 0) {
+        continue;
+      }
+      auto device = std::make_unique<egl_encode_device_t>();
+      if (!device->init(width, height, std::move(file), 0, 0, false, fourcc) && device->can_encode_capture()) {
+        BOOST_LOG(info) << "[PyroWave] Converting and encoding on "sv << gpu.path
+                        << (gpu.kind == platf::gpu_kind_e::card ? ", a graphics card."sv : "."sv);
+        return device;
+      }
+      BOOST_LOG(warning) << "[PyroWave] "sv << gpu.path << " cannot convert and encode frames of this size; trying the next GPU."sv;
+    }
+    return make_ram_encode_device(width, height, file_t {-1}, fourcc);
   }
 }  // namespace pyrowave
