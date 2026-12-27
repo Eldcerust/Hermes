@@ -2434,7 +2434,10 @@ exec "$@"
       // Plasma has imported them; none of them may leak into this one. Nor
       // may what Hermes sets on itself: AMD_DEBUG for its own encoder, and
       // the tray's QT_QPA_PLATFORM=minimal when it found no display.
-      for (const auto *name : {"DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "XAUTHORITY", "DBUS_SESSION_BUS_ADDRESS", "SESSION_MANAGER", "XDG_SESSION_ID", "XDG_SEAT", "XDG_VTNR", "XDG_SESSION_DESKTOP", "XDG_CURRENT_DESKTOP", "DESKTOP_SESSION", "KDE_FULL_SESSION", "KDE_SESSION_UID", "KDE_SESSION_VERSION", "KDE_APPLICATIONS_AS_SCOPE", "AMD_DEBUG", "QT_QPA_PLATFORM", "HERMES_DETACHED_STAGE", "HERMES_DETACHED_DRM_COLOR"}) {
+      // QT_QPA_PLATFORMTHEME=xdgdesktopportal makes KWin wait for the portal
+      // while the portal's backend waits for KWin, until D-Bus gives up after
+      // 25 seconds. With gtk3 KWin does not start. Plasma picks its own theme.
+      for (const auto *name : {"DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "XAUTHORITY", "DBUS_SESSION_BUS_ADDRESS", "SESSION_MANAGER", "XDG_SESSION_ID", "XDG_SEAT", "XDG_VTNR", "XDG_SESSION_DESKTOP", "XDG_CURRENT_DESKTOP", "DESKTOP_SESSION", "KDE_FULL_SESSION", "KDE_SESSION_UID", "KDE_SESSION_VERSION", "KDE_APPLICATIONS_AS_SCOPE", "AMD_DEBUG", "QT_QPA_PLATFORM", "QT_QPA_PLATFORMTHEME", "HERMES_DETACHED_STAGE", "HERMES_DETACHED_DRM_COLOR"}) {
         session_command.push_back("--unset="s + name);
       }
       // Programs in this desktop belong to no login session, so polkit refuses
