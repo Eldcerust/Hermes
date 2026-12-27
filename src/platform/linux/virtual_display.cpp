@@ -61,6 +61,7 @@
 // local includes
 #include "bounded_command.h"
 #include "card_broker.h"
+#include "evdi_wait.h"
 #include "hermes_kms_capture.h"
 #include "misc.h"
 #include "src/config.h"
@@ -5824,7 +5825,12 @@ namespace VDISPLAY {
   }
 
   void EvdiBuffer::mark_updated() {
-    frame_number_.fetch_add(1, std::memory_order_release);
+    {
+      // Without the mutex, a waiter that has just checked the number but does
+      // not sleep yet would miss this frame's notification.
+      std::lock_guard<std::mutex> lock(mutex_);
+      frame_number_.fetch_add(1, std::memory_order_release);
+    }
     condition_.notify_all();
   }
 
@@ -6826,8 +6832,12 @@ namespace VDISPLAY {
   // evdi_grab_pixels acknowledges the pageflip to the EVDI kernel driver; if
   // no consumer does that, compositors can stall on timed-out pageflips.
   static void evdi_events_loop() {
+    bool update_ready = false;
     evdi_event_context event_context {};
-    event_context.update_ready_handler = [](int, void *) {};
+    event_context.user_data = &update_ready;
+    event_context.update_ready_handler = [](int, void *ready) {
+      *static_cast<bool *>(ready) = true;
+    };
     constexpr int max_rects = 16;
     constexpr auto min_grab_interval = std::chrono::microseconds {4167};
     constexpr auto max_grab_interval = std::chrono::microseconds {16667};
@@ -6835,12 +6845,18 @@ namespace VDISPLAY {
     std::map<evdi_handle, std::chrono::steady_clock::time_point> next_grab_by_handle;
     constexpr auto max_pending = std::chrono::seconds {1};
     std::map<evdi_handle, std::chrono::steady_clock::time_point> pending_since;
+    // New displays, shutdown and max_pending don't signal a descriptor.
+    constexpr auto max_wait = std::chrono::milliseconds {5};
+    std::vector<pollfd> waiting;
 
     while (evdi_events_running) {
+      std::chrono::steady_clock::time_point wake_at;
+      waiting.clear();
       {
         std::lock_guard<std::mutex> lock(vdisplay_mutex);
         std::set<evdi_handle> active_handles;
         const auto now = std::chrono::steady_clock::now();
+        wake_at = now + max_wait;
 
         for (auto &[guid, display] : virtual_displays) {
           if (!display.using_evdi || !display.handle || !display.evdi_buffer || display.evdi_buffer_id <= 0) {
@@ -6850,29 +6866,36 @@ namespace VDISPLAY {
 
           const auto next_grab = next_grab_by_handle.find(display.handle);
           if (next_grab != next_grab_by_handle.end() && next_grab->second > now) {
+            wake_at = std::min(wake_at, next_grab->second);
             continue;
           }
 
           pollfd poll_fd {};
           poll_fd.fd = evdi.get_event_ready(display.handle);
           poll_fd.events = POLLIN;
+          update_ready = false;
           if (poll_fd.fd >= 0 && ::poll(&poll_fd, 1, 0) > 0 && (poll_fd.revents & POLLIN)) {
             evdi.handle_events(display.handle, &event_context);
-            pending_since.erase(display.handle);
           } else {
             // While a request is pending the driver answers it with an event,
             // and logs a warning for every repeated request, so ask again only
             // if the answer seems lost.
             const auto pending = pending_since.find(display.handle);
             if (pending != pending_since.end() && now - pending->second < max_pending) {
+              waiting.push_back(poll_fd);
               continue;
             }
-            if (!evdi.request_update(display.handle, display.evdi_buffer_id)) {
-              pending_since[display.handle] = now;
-              continue;
-            }
-            pending_since.erase(display.handle);
           }
+          // A mode set sends its power and mode events before its first picture.
+          // Grabbing on those would publish an empty frame, and the limit below
+          // would then hold back the picture. Ask again instead of only waiting:
+          // reconnecting the display drops the request.
+          if (!update_ready && !evdi.request_update(display.handle, display.evdi_buffer_id)) {
+            pending_since[display.handle] = now;
+            waiting.push_back(poll_fd);
+            continue;
+          }
+          pending_since.erase(display.handle);
           // A true return means a frame is already waiting. The driver sends no
           // event for it, so it has to be grabbed now: otherwise its pageflip is
           // never acknowledged and the display server stalls on every commit.
@@ -6887,7 +6910,9 @@ namespace VDISPLAY {
           }
           const auto refresh_rate = std::max<uint32_t>(display.fps, 1);
           const auto session_interval = std::chrono::microseconds {1000000 / refresh_rate};
-          next_grab_by_handle[display.handle] = now + std::clamp(session_interval, min_grab_interval, max_grab_interval);
+          const auto grab_again_at = now + std::clamp(session_interval, min_grab_interval, max_grab_interval);
+          next_grab_by_handle[display.handle] = grab_again_at;
+          wake_at = std::min(wake_at, grab_again_at);
         }
 
         for (auto it = next_grab_by_handle.begin(); it != next_grab_by_handle.end();) {
@@ -6902,9 +6927,10 @@ namespace VDISPLAY {
         });
       }
 
-      // A 1 ms pump keeps pageflip-to-capture wakeup below one millisecond
-      // without busy-spinning when no virtual session is active.
-      std::this_thread::sleep_for(std::chrono::milliseconds {1});
+      // The mutex is free here, so a display can be removed and its descriptor
+      // number reused meanwhile. That only wakes the pump early: every pass
+      // looks at the displays again and trusts nothing from this wait.
+      wait_for_evdi_event(waiting, wake_at);
     }
   }
 
@@ -6921,6 +6947,63 @@ namespace VDISPLAY {
       evdi_events_thread.join();
     }
   }
+
+#ifdef HERMES_TESTS
+  static std::function<bool(std::string_view call, int fd)> evdi_call_for_test;
+
+  // Run the real event pump on made-up displays, one for each descriptor. The
+  // descriptor doubles as the display's handle, and must be an eventfd to be
+  // read. on_call sees the library calls, answers evdi_request_update() and says
+  // whether an event it reads is update-ready. Every grab reports 0 rectangles,
+  // like a failed one.
+  void set_evdi_displays_for_test(const std::vector<int> &fds, std::function<bool(std::string_view, int)> on_call) {
+    static constexpr auto descriptor = [](evdi_handle handle) {
+      return static_cast<int>(reinterpret_cast<std::intptr_t>(handle));
+    };
+    {
+      std::lock_guard<std::mutex> lock(vdisplay_mutex);
+      evdi_call_for_test = std::move(on_call);
+      evdi.get_event_ready = [](evdi_handle handle) {
+        evdi_call_for_test("get_event_ready", descriptor(handle));
+        return descriptor(handle);
+      };
+      evdi.handle_events = [](evdi_handle handle, evdi_event_context *context) {
+        std::uint64_t count;
+        [[maybe_unused]] const auto size = ::read(descriptor(handle), &count, sizeof(count));
+        if (evdi_call_for_test("handle_events", descriptor(handle))) {
+          context->update_ready_handler(1, context->user_data);
+        }
+      };
+      evdi.request_update = [](evdi_handle handle, int) {
+        return evdi_call_for_test("request_update", descriptor(handle));
+      };
+      evdi.grab_pixels = [](evdi_handle handle, evdi_rect *, int *rect_count) {
+        evdi_call_for_test("grab_pixels", descriptor(handle));
+        *rect_count = 0;
+      };
+      virtual_displays.clear();
+      for (const int fd : fds) {
+        VirtualDisplayInfo display {};
+        display.name = "evdi-test-" + std::to_string(fd);
+        display.fps = 60000;
+        display.handle = reinterpret_cast<evdi_handle>(static_cast<std::intptr_t>(fd));
+        display.using_evdi = true;
+        display.evdi_buffer = std::make_shared<EvdiBuffer>(1, 1);
+        display.evdi_buffer_id = 1;
+        virtual_displays.emplace(display.name, display);
+      }
+    }
+    start_evdi_events_thread();
+  }
+
+  void stop_evdi_events_for_test() {
+    stop_evdi_events_thread();
+    std::lock_guard<std::mutex> lock(vdisplay_mutex);
+    virtual_displays.clear();
+    evdi = {};
+    evdi_call_for_test = nullptr;
+  }
+#endif
 
   // ============================================================================
   // Public API Implementation
