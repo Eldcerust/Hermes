@@ -4,8 +4,11 @@
  */
 #include "../tests_common.h"
 
+#include <atomic>
+#include <future>
 #include <src/config.h>
 #include <src/video.h>
+#include <thread>
 
 struct EncoderTest: PlatformTestSuite, testing::WithParamInterface<video::encoder_t *> {
   void SetUp() override {
@@ -109,6 +112,32 @@ namespace {
     return config;
   }
 }  // namespace
+
+// A capture restart frees the image that the encoder has not taken yet, while the encoder may be
+// taking it. The capture thread must not wait for another image: it is the one that makes them.
+TEST(CaptureRestart, DoesNotWaitForAnImageThatTheEncoderTookFirst) {
+  video::img_event_t::element_type images;
+  std::atomic_bool done {false};
+
+  std::thread encoder([&] {
+    while (!done) {
+      images.pop(std::chrono::milliseconds(0));
+    }
+  });
+  auto capture = std::async(std::launch::async, [&] {
+    for (int restart = 0; restart < 200000; ++restart) {
+      images.raise(std::make_shared<platf::img_t>());
+      video::discard_waiting_image(images);
+    }
+  });
+
+  // Reached only when the capture thread waits: the encoder takes images, but there are none.
+  EXPECT_EQ(capture.wait_for(std::chrono::seconds(60)), std::future_status::ready);
+  images.stop();
+  capture.wait();
+  done = true;
+  encoder.join();
+}
 
 TEST(PyroWaveFrameBudget, SpreadsTheBitrateOverTheFrameRate) {
   // 300 Mbps at 60 fps: 5 Mbit, or 625000 bytes, per frame.

@@ -1458,6 +1458,12 @@ namespace video {
     return refresh_displays(dev_type, display_names, current_display_index, empty_str);
   }
 
+  void discard_waiting_image(img_event_t::element_type &images) {
+    // The encoder may take the image first: a pop without a timeout would then wait for a new
+    // image, and the capture thread is the one that makes them.
+    images.pop(0ms);
+  }
+
   void captureThread(
     std::shared_ptr<safe::queue_t<capture_ctx_t>> capture_ctx_queue,
     sync_util::sync_t<std::weak_ptr<platf::display_t>> &display_wp,
@@ -1682,9 +1688,7 @@ namespace video {
                   continue;
                 }
 
-                while (capture_ctx->images->peek()) {
-                  capture_ctx->images->pop();
-                }
+                discard_waiting_image(*capture_ctx->images);
 
                 ++capture_ctx;
               });

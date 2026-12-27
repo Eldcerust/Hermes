@@ -103,6 +103,9 @@ namespace video {
   using sws_t = util::safe_ptr<SwsContext, sws_freeContext>;
   using img_event_t = std::shared_ptr<safe::event_t<std::shared_ptr<platf::img_t>>>;
 
+  /// Frees the captured image that the encoder has not taken yet, if there is one. Never waits.
+  void discard_waiting_image(img_event_t::element_type &images);
+
   struct encoder_platform_formats_t {
     virtual ~encoder_platform_formats_t() = default;
     platf::mem_type_e dev_type;
