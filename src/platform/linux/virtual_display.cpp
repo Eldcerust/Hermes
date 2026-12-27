@@ -662,6 +662,11 @@ namespace VDISPLAY {
     /**
      * @brief Create a headless output and return the name Hyprland gave it.
      *
+     * Hyprland and desktop setups on top of it keep workspaces and rules by
+     * output name, and HEADLESS-N is a new name every time, so the output is
+     * asked for by name where hyprlandHeadlessName() gives one. A refused name
+     * is one an output that is not listed holds, such as a disabled one.
+     *
      * The reply to `output create` is just "ok" - it does not name what was
      * created - and the HEADLESS counter does not reset when an output is
      * removed, so the second output of a session is HEADLESS-2 even when it is
@@ -674,7 +679,13 @@ namespace VDISPLAY {
         before.insert(std::move(name));
       }
 
-      const auto reply = request("/output create headless");
+      const auto wanted = hyprlandHeadlessName(request("j/version").value_or(""), before);
+      auto reply = request(wanted.empty() ? "/output create headless" : "/output create headless " + wanted);
+      if (!wanted.empty() && reply && reply->rfind("ok", 0) != 0) {
+        BOOST_LOG(info) << "[VDISPLAY] Hyprland did not take the output name " << wanted << " (" << *reply
+                        << "); letting it pick one.";
+        reply = request("/output create headless");
+      }
       if (!reply || reply->rfind("ok", 0) != 0) {
         BOOST_LOG(error) << "[VDISPLAY] Hyprland refused to create a headless output"
                          << (reply ? ": " + *reply : " (no reply from its socket).");
@@ -709,9 +720,8 @@ namespace VDISPLAY {
      * means a different mode, a different scale and an auto position, while
      * the stream keeps encoding the size it negotiated. A rule keyed by the
      * output's name is what `hyprctl keyword monitor` adds by hand, and it is
-     * what the reload finds. Rules replace by name and HEADLESS-N names are
-     * not reused, so one stale rule per session name remains until the next
-     * config reload; it matches nothing once its output is gone.
+     * what the reload finds. Rules replace by name, so the rule of an earlier
+     * session only holds until this one is set.
      *
      * The rule goes through `eval hl.monitor({...})` first, the only form
      * Hyprland main still registers, and through `keyword monitor` when eval
@@ -1932,6 +1942,29 @@ namespace VDISPLAY {
     }
 
   }  // namespace
+
+  std::string hyprlandHeadlessName(const std::string &version, const std::set<std::string> &taken) {
+    int major = 0;
+    int minor = 0;
+    try {
+      const auto reply = nlohmann::json::parse(version);
+      // "version" came in 0.45; before that only the git tag says it.
+      const auto number = reply.value("version", reply.value("tag", ""));
+      std::sscanf(number.c_str(), number.starts_with('v') ? "v%d.%d" : "%d.%d", &major, &minor);
+    } catch (const nlohmann::json::exception &) {
+      // An unknown version gets no name.
+    }
+    if (major == 0 && minor < 42) {
+      return {};
+    }
+
+    for (int slot = 1;; ++slot) {
+      auto name = "HERMES-HEADLESS-" + std::to_string(slot);
+      if (!taken.contains(name)) {
+        return name;
+      }
+    }
+  }
 
   compositor_e compositorFromDesktopNames(const std::string &desktop_names) {
     // "wlroots" is a family name, not a compositor: Hyprland advertises it too,

@@ -258,10 +258,12 @@ Two things are worth knowing about the mechanism:
   any Wayland protocol, so Hermes must run inside the session — a service that
   cannot see `HYPRLAND_INSTANCE_SIGNATURE` reports the feature as unavailable
   and says so.
-- `output create` replies only `ok`; it does not name what it made, and the
-  `HEADLESS-N` counter does not reset when an output is removed. Hermes learns
-  the name by diffing the monitor list, because the second output of a session
-  is `HEADLESS-2` even when it is the only one alive.
+- `output create` replies only `ok`; it does not name what it made. Hermes asks
+  for `HERMES-HEADLESS-1`, or the next free number when several clients stream,
+  so workspaces and rules bound to the name still fit on the next stream.
+  Hyprland before 0.42 is not given a name and counts `HEADLESS-N` up: 0.41
+  takes one, but then keeps a dead output after the stream, which can crash it.
+  So Hermes still learns the name by diffing the monitor list.
 
 `hyprctl keyword monitor` — the recipe most guides use to set the mode — **does
 not work on a config using the non-legacy parser**; it answers `keyword can't
