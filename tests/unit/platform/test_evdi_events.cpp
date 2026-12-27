@@ -7,6 +7,8 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <future>
 #include <mutex>
@@ -26,6 +28,7 @@ using namespace std::literals;
 namespace VDISPLAY {
   void set_evdi_displays_for_test(const std::vector<int> &fds, std::function<bool(std::string_view, int)> on_call);
   bool remove_evdi_display_for_test(int fd);
+  int find_evdi_device_for_test(int count, bool can_add, const std::filesystem::path &drm_class);
   void stop_evdi_events_for_test();
 }  // namespace VDISPLAY
 
@@ -456,6 +459,24 @@ TEST_F(EvdiEvents, AStreamStartsAgainWhenTheDisplayGetsANewSize) {
   );
   EXPECT_EQ(status, platf::capture_e::reinit);
   EXPECT_EQ(platf::kms_display(platf::mem_type_e::system, name, config)->width, 4);
+}
+
+TEST(EvdiDevice, OneThatShowsAScreenIsNotTaken) {
+  const auto root = std::filesystem::temp_directory_path() / ("hermes-evdi-" + std::to_string(::getpid()));
+  const auto connector = [&](const std::string &name, const std::string &status) {
+    std::filesystem::create_directories(root / name);
+    std::ofstream(root / name / "status") << status << '\n';
+  };
+  connector("card0-DVI-I-1", "disconnected");
+  connector("card1-DVI-I-2", "disconnected");
+  connector("card10-DP-1", "connected");
+  EXPECT_EQ(VDISPLAY::find_evdi_device_for_test(2, false, root), 0);
+  connector("card0-DVI-I-1", "connected");
+  EXPECT_EQ(VDISPLAY::find_evdi_device_for_test(2, false, root), 1);
+  connector("card1-DVI-I-2", "connected");
+  EXPECT_EQ(VDISPLAY::find_evdi_device_for_test(2, true, root), 2);
+  EXPECT_EQ(VDISPLAY::find_evdi_device_for_test(2, false, root), -1);
+  std::filesystem::remove_all(root);
 }
 
 TEST(EvdiBuffer, AFrameIsNotCountedWhileAWaiterHoldsTheMutex) {
