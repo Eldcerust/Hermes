@@ -162,6 +162,16 @@ namespace proc {
     }
   }
 
+  boost::process::v1::environment isolated_app_environment(
+    boost::process::v1::environment env,
+    const environment_changes_t &shared_frame_limit,
+    const environment_changes_t &shared_hdr
+  ) {
+    restore_variables(env, shared_frame_limit);
+    restore_variables(env, shared_hdr);
+    return env;
+  }
+
   void apply_hdr_setting(const ctx_t &app, rtsp_stream::launch_session_t &launch_session) {
     if (app.hdr != "off") {
       return;
@@ -2827,9 +2837,7 @@ exec "$@"
        seat_instance /
        "seatd.sock")
         .string();
-    runtime->env = _env;
-    // The shared app's HDR variables are not this session's.
-    restore_variables(runtime->env, _hdr_restore);
+    runtime->env = isolated_app_environment(_env, _frame_limit_restore, _hdr_restore);
     populate_session_environment(runtime->env, app, *launch_session, *runtime);
     std::error_code socket_ec;
     if (!std::filesystem::is_socket(runtime->seatd_socket, socket_ec) ||

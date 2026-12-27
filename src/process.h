@@ -205,6 +205,20 @@ namespace proc {
    */
   void apply_hdr_setting(const ctx_t &app, rtsp_stream::launch_session_t &launch_session);
 
+  /// Variables an app's launch changed, and the value of each before, if it had one.
+  using environment_changes_t = std::vector<std::pair<std::string, std::optional<std::string>>>;
+
+  /**
+   * The environment an isolated app starts from: the host's without what the
+   * shared app's launch changed for that app only. Its frame limit and its HDR
+   * setting are not the isolated app's.
+   */
+  boost::process::v1::environment isolated_app_environment(
+    boost::process::v1::environment env,
+    const environment_changes_t &shared_frame_limit,
+    const environment_changes_t &shared_hdr
+  );
+
   /** Who decided a launch's resolution scale. */
   enum class scale_factor_source_e {
     app_forced,   ///< The app forces its scale on every client.

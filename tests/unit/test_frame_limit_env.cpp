@@ -5,6 +5,7 @@
 #include "../tests_common.h"
 
 #include <src/frame_limit_env.h>
+#include <src/process.h>
 
 using proc::frame_limit::environment;
 using proc::frame_limit::mangohud_config;
@@ -33,4 +34,25 @@ TEST(FrameLimitEnv, EveryLimiterGetsTheRateAndMangoHudIsNotTurnedOn) {
 
 TEST(FrameLimitEnv, NoRateNoLimit) {
   EXPECT_TRUE(environment(0, "").empty());
+}
+
+TEST(FrameLimitEnv, TheSharedAppsLimitDoesNotReachAnIsolatedApp) {
+  boost::process::v1::environment host;
+  host["MANGOHUD_CONFIG"] = "fps";
+  host["DXVK_HDR"] = "0";
+  host["HERMES_FRAME_LIMIT_TEST"] = "kept";
+  proc::environment_changes_t before;
+  for (const auto &[name, value] : environment(60, "fps")) {
+    before.emplace_back(name, name == "MANGOHUD_CONFIG" ? std::optional<std::string> {"fps"} : std::nullopt);
+    host[name] = value;
+  }
+
+  auto isolated = proc::isolated_app_environment(host, before, {{"DXVK_HDR", std::nullopt}});
+  EXPECT_EQ(isolated.count("DXVK_FRAME_RATE"), 0u);
+  EXPECT_EQ(isolated.count("VKD3D_FRAME_RATE"), 0u);
+  EXPECT_EQ(isolated["MANGOHUD_CONFIG"].to_string(), "fps");
+  EXPECT_EQ(isolated.count("DXVK_HDR"), 0u);
+  EXPECT_EQ(isolated["HERMES_FRAME_LIMIT_TEST"].to_string(), "kept");
+  // The shared app keeps its limit.
+  EXPECT_EQ(host["DXVK_FRAME_RATE"].to_string(), "60");
 }
