@@ -162,6 +162,16 @@ namespace proc {
     }
   }
 
+  boost::process::v1::environment isolated_app_environment(
+    boost::process::v1::environment env,
+    const environment_changes_t &shared_frame_limit,
+    const environment_changes_t &shared_hdr
+  ) {
+    restore_variables(env, shared_frame_limit);
+    restore_variables(env, shared_hdr);
+    return env;
+  }
+
   void apply_hdr_setting(const ctx_t &app, rtsp_stream::launch_session_t &launch_session) {
     if (app.hdr != "off") {
       return;
@@ -202,6 +212,34 @@ namespace proc {
         break;
     }
     return "the host default";
+  }
+
+  virtual_display_mode_t virtual_display_mode(const ctx_t &app, const rtsp_stream::launch_session_t &launch_session) {
+    virtual_display_mode_t mode {
+      .width = static_cast<uint32_t>(launch_session.width ? launch_session.width : 1920),
+      .height = static_cast<uint32_t>(launch_session.height ? launch_session.height : 1080),
+      .fps = launch_session.fps ? launch_session.fps : 60000,
+    };
+
+    const int scale_factor = decide_scale_factor(app, launch_session, config::video.default_scale_factor).percent;
+    if (scale_factor != 100) {
+      // Chop the last bit to ensure the scaled resolution is even numbered
+      // Most odd resolutions won't work well
+      mode.width = static_cast<uint32_t>(mode.width * (static_cast<float>(scale_factor) / 100.0f)) & ~1U;
+      mode.height = static_cast<uint32_t>(mode.height * (static_cast<float>(scale_factor) / 100.0f)) & ~1U;
+    }
+
+    if (mode.fps < 1000) {
+      mode.fps *= 1000;
+    }
+    if (config::video.double_refreshrate) {
+      mode.fps *= 2;
+    }
+    return mode;
+  }
+
+  virtual_display_mode_t proc_t::resumed_display_mode(const rtsp_stream::launch_session_t &launch_session) const {
+    return virtual_display_mode(_app, launch_session);
   }
 
   session_route_e resolve_session_route(
@@ -2011,17 +2049,10 @@ exec "$@"
     }
 
     const auto &app = session_app ? *session_app : _app;
+    const auto display_mode = virtual_display_mode(app, *launch_session);
     if (apply_scale) {
-      uint32_t render_width = launch_session->width ? launch_session->width : 1920;
-      uint32_t render_height = launch_session->height ? launch_session->height : 1080;
-      const int scale_factor =
-        decide_scale_factor(app, *launch_session, config::video.default_scale_factor).percent;
-      if (scale_factor != 100) {
-        render_width = static_cast<uint32_t>(render_width * (static_cast<float>(scale_factor) / 100.0f)) & ~1U;
-        render_height = static_cast<uint32_t>(render_height * (static_cast<float>(scale_factor) / 100.0f)) & ~1U;
-      }
-      launch_session->width = render_width;
-      launch_session->height = render_height;
+      launch_session->width = display_mode.width;
+      launch_session->height = display_mode.height;
     }
 
     if (vDisplayDriverStatus != VDISPLAY::DRIVER_STATUS::OK) {
@@ -2064,13 +2095,7 @@ exec "$@"
     }
 
     launch_session->display_guid = device_uuid;
-    int target_fps = launch_session->fps ? launch_session->fps : 60000;
-    if (target_fps < 1000) {
-      target_fps *= 1000;
-    }
-    if (config::video.double_refreshrate) {
-      target_fps *= 2;
-    }
+    const int target_fps = display_mode.fps;
 
     const auto display_name = VDISPLAY::createVirtualDisplay(
       device_uuid_str.c_str(),
@@ -2825,9 +2850,7 @@ exec "$@"
        seat_instance /
        "seatd.sock")
         .string();
-    runtime->env = _env;
-    // The shared app's HDR variables are not this session's.
-    restore_variables(runtime->env, _hdr_restore);
+    runtime->env = isolated_app_environment(_env, _frame_limit_restore, _hdr_restore);
     populate_session_environment(runtime->env, app, *launch_session, *runtime);
     std::error_code socket_ec;
     if (!std::filesystem::is_socket(runtime->seatd_socket, socket_ec) ||
@@ -3860,24 +3883,11 @@ exec "$@"
     _launch_session = launch_session;
     allow_client_commands = app.allow_client_commands;
 
-    uint32_t client_width = launch_session->width ? launch_session->width : 1920;
-    uint32_t client_height = launch_session->height ? launch_session->height : 1080;
-
-    uint32_t render_width = client_width;
-    uint32_t render_height = client_height;
-
     const int scale_factor =
       decide_scale_factor(_app, *launch_session, config::video.default_scale_factor).percent;
-
-    if (scale_factor != 100) {
-      render_width *= ((float)scale_factor / 100);
-      render_height *= ((float)scale_factor / 100);
-
-      // Chop the last bit to ensure the scaled resolution is even numbered
-      // Most odd resolutions won't work well
-      render_width &= ~1;
-      render_height &= ~1;
-    }
+    const auto display_mode = virtual_display_mode(_app, *launch_session);
+    const uint32_t render_width = display_mode.width;
+    const uint32_t render_height = display_mode.height;
 
     launch_session->width = render_width;
     launch_session->height = render_height;
@@ -4030,15 +4040,7 @@ exec "$@"
 
         launch_session->display_guid = device_uuid;
 
-        int target_fps = launch_session->fps ? launch_session->fps : 60000;
-
-        if (target_fps < 1000) {
-          target_fps *= 1000;
-        }
-
-        if (config::video.double_refreshrate) {
-          target_fps *= 2;
-        }
+        const int target_fps = display_mode.fps;
 
         // Per-app virtual display layout: "mirror" overlaps the primary
         // output so the desktop is cloned, "exclusive" hands the desktop to
