@@ -34,6 +34,7 @@ extern "C" {
 // local includes
 #include "process.h"
 #include "annexb_filler.h"
+#include "capture_clients.h"
 #include "cbs.h"
 #include "config.h"
 #include "display_device.h"
@@ -1718,11 +1719,19 @@ namespace video {
                 capture_display_name = display_names[display_p];
               }
 
-              // reset_display() will sleep between retries, but not once every stream here is over
-              // or the user has picked another display. Nothing above takes that pick for a
-              // session's own display, so there it must not end the sleep.
+              // Clients can leave while the display is away. One that has must not decide how it is
+              // opened for the others.
+              if (!update_capture_clients(capture_ctxs, *capture_ctx_queue)) {
+                break;
+              }
+
+              // reset_display() will sleep between retries, but not once every stream here is over,
+              // the client it opens the display for has left or the user has picked another display.
+              // Nothing above takes that pick for a session's own display, so there it must not end
+              // the sleep.
               reset_display(disp, encoder.platform_formats->dev_type, capture_display_name, capture_ctxs.front().config, &refusal, [&]() {
-                return capture_ctx_queue->running() && (session_scoped_display || !switch_display_event->peek());
+                return capture_ctx_queue->running() && capture_ctxs.front().images->running() &&
+                       (session_scoped_display || !switch_display_event->peek());
               });
               if (disp) {
                 if (!session_scoped_display) {
