@@ -1233,6 +1233,12 @@ namespace VDISPLAY {
     void begin_write();
     void end_write();
     void mark_updated();
+    /** The display has another size now and fills another buffer. */
+    void retire();
+
+    bool retired() const {
+      return retired_.load(std::memory_order_acquire);
+    }
 
   private:
     mutable std::mutex mutex_;
@@ -1241,6 +1247,7 @@ namespace VDISPLAY {
     uint32_t width_;
     uint32_t height_;
     std::atomic<uint64_t> frame_number_ {0};
+    std::atomic<bool> retired_ {false};
   };
 
   /** Return the active CPU capture buffer for an EVDI virtual display. */

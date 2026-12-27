@@ -5859,7 +5859,9 @@ namespace VDISPLAY {
 
   uint64_t EvdiBuffer::wait_for_update(uint64_t last_frame, std::chrono::milliseconds timeout) {
     std::unique_lock<std::mutex> lock(mutex_);
-    condition_.wait_for(lock, timeout, [&] { return frame_number() > last_frame; });
+    condition_.wait_for(lock, timeout, [&] {
+      return frame_number() > last_frame || retired();
+    });
     return frame_number();
   }
 
@@ -5877,6 +5879,14 @@ namespace VDISPLAY {
       // not sleep yet would miss this frame's notification.
       std::lock_guard<std::mutex> lock(mutex_);
       frame_number_.fetch_add(1, std::memory_order_release);
+    }
+    condition_.notify_all();
+  }
+
+  void EvdiBuffer::retire() {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      retired_.store(true, std::memory_order_release);
     }
     condition_.notify_all();
   }
@@ -5902,7 +5912,6 @@ namespace VDISPLAY {
       int32_t rect_count;
       drm_clip_rect *rects;
     } grab {};
-
     drm_clip_rect rects[16];
     grab.mode = 1;  // EVDI_GRABPIX_MODE_DIRTY
     grab.width = static_cast<int32_t>(buffer.width());
@@ -6939,6 +6948,22 @@ namespace VDISPLAY {
     evdi.connect(display.handle, edid, edid_size, 0);
   }
 
+  /**
+   * Give an EVDI display a buffer of its size. The driver only copies a picture
+   * into a buffer that has exactly the picture's size.
+   */
+  static void register_evdi_buffer(VirtualDisplayInfo &display) {
+    display.evdi_buffer = std::make_shared<EvdiBuffer>(display.width, display.height);
+    display.evdi_buffer_id = 1;
+    evdi_buffer buffer {};
+    buffer.id = display.evdi_buffer_id;
+    buffer.buffer = display.evdi_buffer->raw_buffer();
+    buffer.width = static_cast<int>(display.width);
+    buffer.height = static_cast<int>(display.height);
+    buffer.stride = static_cast<int>(display.evdi_buffer->stride());
+    evdi.register_buffer(display.handle, buffer);
+  }
+
   // Drain libevdi events promptly. Besides delivering pixels into EvdiBuffer,
   // grabbing acknowledges the pageflip to the EVDI kernel driver; if
   // no consumer does that, compositors can stall on timed-out pageflips.
@@ -7115,12 +7140,16 @@ namespace VDISPLAY {
       evdi.disconnect = [](evdi_handle handle) {
         evdi_call_for_test("disconnect", descriptor(handle));
       };
+      evdi.register_buffer = [](evdi_handle handle, evdi_buffer) {
+        evdi_call_for_test("register_buffer", descriptor(handle));
+      };
       evdi.unregister_buffer = [](evdi_handle handle, int) {
         evdi_call_for_test("unregister_buffer", descriptor(handle));
       };
       evdi.close = [](evdi_handle handle) {
         evdi_call_for_test("close", descriptor(handle));
       };
+      evdi_available = true;
       virtual_displays.clear();
       for (const int fd : fds) {
         VirtualDisplayInfo display {};
@@ -7146,6 +7175,7 @@ namespace VDISPLAY {
     stop_evdi_events_thread();
     std::lock_guard<std::mutex> lock(vdisplay_mutex);
     virtual_displays.clear();
+    evdi_available = false;
     evdi = {};
     evdi_call_for_test = nullptr;
   }
@@ -7712,17 +7742,7 @@ namespace VDISPLAY {
             display_name = "VIRTUAL-card" + std::to_string(vdinfo.drm_card_index);
             vdinfo.name = display_name;
 
-            vdinfo.evdi_buffer = std::make_shared<EvdiBuffer>(width, height);
-            vdinfo.evdi_buffer_id = 1;
-            evdi_buffer buffer {};
-            buffer.id = vdinfo.evdi_buffer_id;
-            buffer.buffer = vdinfo.evdi_buffer->raw_buffer();
-            buffer.width = static_cast<int>(width);
-            buffer.height = static_cast<int>(height);
-            buffer.stride = static_cast<int>(vdinfo.evdi_buffer->stride());
-            buffer.rects = nullptr;
-            buffer.rect_count = 0;
-            evdi.register_buffer(handle, buffer);
+            register_evdi_buffer(vdinfo);
             evdi.request_update(handle, vdinfo.evdi_buffer_id);
             BOOST_LOG(info) << "[VDISPLAY] Created EVDI virtual display on device " << device
                             << " (" << card_path << ')';
@@ -7959,6 +7979,11 @@ namespace VDISPLAY {
         if (vdinfo.using_evdi && vdinfo.handle) {
           // Reconnect with new EDID for new resolution
           disconnect_evdi_display(vdinfo);
+          if (vdinfo.evdi_buffer->width() != vdinfo.width || vdinfo.evdi_buffer->height() != vdinfo.height) {
+            evdi.unregister_buffer(vdinfo.handle, vdinfo.evdi_buffer_id);
+            vdinfo.evdi_buffer->retire();
+            register_evdi_buffer(vdinfo);
+          }
           connect_evdi_display(vdinfo);
         } else if (vdinfo.using_hermes_kms && vdinfo.drm_fd >= 0) {
           if (!hermes_kms::set_output(vdinfo.drm_fd, true, width, height, refresh_hz, vdinfo.session_id,

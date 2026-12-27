@@ -2052,6 +2052,9 @@ namespace platf {
             const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(next_frame - now);
             last_frame = buffer->wait_for_update(last_frame, std::max(remaining, std::chrono::milliseconds {1}));
           }
+          if (buffer->retired()) {
+            return capture_e::reinit;
+          }
           next_frame += delay;
           if (next_frame < now) {
             next_frame = now + delay;
