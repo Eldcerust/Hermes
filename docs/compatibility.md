@@ -272,6 +272,22 @@ Hermes-KMS and EVDI remain unusable on Hyprland for the reasons below, so
 `selected_backend()` routes Hyprland to the headless path regardless of the
 configured backend.
 
+**Several clients at once, one output each.** With
+`hermes_kms_multi_output` enabled, simultaneous clients do not share one
+headless output on Hyprland: each session is assigned its own session-scoped
+output (`HEADLESS-9`, `HEADLESS-10`, …) in the same host session, so extra
+clients joining later behave like extra monitors plugged into the host —
+same seat, same input and audio, workspaces and windows movable between
+outputs, each output removed when its client disconnects. Verified
+2026-12-27 on Omarchy, kernel 7.3.10-6-omarchy, Hyprland 0.57.2, Radeon
+RX 9070 XT (VAAPI), with a PR #325 branch build (`d1d16e11`) and
+`virtual_display_backend = evdi` (the selected backend is still
+Hyprland's headless output), with two Hestia clients at 1920x1080
+connected at the same time, each streaming a different headless output
+while the physical monitor kept its own workspace. No Hermes-KMS card or
+module load is involved on this path, so it is unaffected by Secure Boot
+signing of the driver.
+
 ### Why the DRM backends do not work here
 
 Investigated 2026-08-22 on CachyOS, kernel 7.1.8-1-cachyos, Hyprland 0.56.2-1,

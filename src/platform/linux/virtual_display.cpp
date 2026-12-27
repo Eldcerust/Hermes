@@ -532,6 +532,20 @@ namespace VDISPLAY {
     return config::video.virtual_display_backend == "hermes_kms" ? VirtualDisplayBackend::HERMES_KMS : VirtualDisplayBackend::EVDI;
   }
 
+  bool sharedMultiOutputBackendSelected(const std::string &backend_name, compositor_e compositor) {
+    if (backend_name == "none") {
+      return false;
+    }
+    if (compositor == compositor_e::hyprland) {
+      return true;
+    }
+    return backend_name == "hermes_kms";
+  }
+
+  bool sharedMultiOutputBackendSelected() {
+    return sharedMultiOutputBackendSelected(config::video.virtual_display_backend, sessionCompositor());
+  }
+
   sdr_display_e sdrVirtualDisplay() {
     switch (selected_backend()) {
       case VirtualDisplayBackend::EVDI:

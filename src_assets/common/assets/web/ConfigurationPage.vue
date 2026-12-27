@@ -47,6 +47,7 @@ export default defineComponent({
   data() {
     return {
       platform: "",
+      sessionCompositor: "",
       saved: false,
       restarted: false,
       config: null as Configuration | null,
@@ -257,8 +258,9 @@ export default defineComponent({
     })
       .then((r) => r.json())
       .then((r: ConfigurationResponse) => {
-        const { platform, evdiSetupRequired, evdiDiagnostic, evdiInfo, hermesKmsDiagnostic, hermesKmsInfo, clipboardInfo, powerInhibitors, ...editable } = r;
+        const { platform, sessionCompositor, evdiSetupRequired, evdiDiagnostic, evdiInfo, hermesKmsDiagnostic, hermesKmsInfo, clipboardInfo, powerInhibitors, ...editable } = r;
         this.platform = platform;
+        this.sessionCompositor = sessionCompositor ?? "";
         this.evdiSetupRequired = evdiSetupRequired ?? false;
         this.evdiDiagnostic = evdiDiagnostic ?? "";
         this.evdiInfo = evdiInfo ?? null;
@@ -505,6 +507,7 @@ export default defineComponent({
           v-if="currentTab === 'av'"
           :config="config"
           :platform="platform"
+          :session-compositor="sessionCompositor"
           :evdi-setup-required="evdiSetupRequired"
           :evdi-diagnostic="evdiDiagnostic"
           :evdi-info="evdiInfo"

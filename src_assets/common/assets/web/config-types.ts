@@ -89,6 +89,7 @@ export interface PowerInhibitorStatus {
 
 export interface ConfigurationResponse extends Configuration {
   platform: string;
+  sessionCompositor?: string;
   version?: string;
   version_commit?: string;
   evdiSetupRequired?: boolean;

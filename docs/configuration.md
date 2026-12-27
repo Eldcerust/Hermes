@@ -1453,12 +1453,30 @@ case. It also stops Hermes reporting readiness problems for a driver that host n
         <td>Description</td>
         <td colSpan={2}>
 
-Enables the experimental shared-desktop multi-output Hermes-KMS
-path. Each simultaneously connected client receives a separate
-virtual output and capture pipeline, but all outputs remain part of
-the host compositor and desktop session. Requires Hermes-KMS UAPI 8
-or newer loaded with more than one output, for example
-<code>initial_enabled=0 outputs=2</code>.
+Enables the experimental shared-desktop multi-output path. Each
+simultaneously connected client receives a separate virtual output
+and capture pipeline, but all outputs remain part of the host
+compositor and desktop session - every client shares the one seat,
+its input devices and its audio, exactly as if each client were an
+extra monitor plugged into the host, and a client joining later gets
+its output then. Only sessions that ask for a virtual display take
+part; this option never makes a session ask for one.
+
+An output per client can be minted two ways. On a Hermes-KMS device
+it requires UAPI 8 or newer loaded with more than one output, for
+example <code>initial_enabled=0 outputs=2</code>. On Hyprland no
+device is involved at all: the selected backend is Hyprland's own
+headless output whatever backend name is configured, it creates one
+output per request with no fixed pool to exhaust, and each client is
+assigned its own - verified with two Hestia clients connected at
+once, each streaming a different `HEADLESS-n` output of the same
+host session. On Hyprland both <code>evdi</code> and
+<code>hermes_kms</code> work, and <code>none</code> opts out as it
+does everywhere else. While multiple host outputs are active,
+exclusive mode (<code>isolated_virtual_display_option</code> or an
+app's <code>virtual-display-layout = exclusive</code>) is ignored:
+each client gets its own output, so the physical monitors and other
+clients' outputs stay active.
 
     </td>
     </tr>
@@ -1471,7 +1489,7 @@ or newer loaded with more than one output, for example
         <td colSpan={2}>
 
 ```
-virtual_display_backend = hermes_kms
+virtual_display_backend = evdi
 hermes_kms_multi_output = true
 ```
 

@@ -1824,6 +1824,26 @@ namespace confighttp {
     send_response(response, output_tree);
   }
 
+  /** Stable token naming the session compositor for the Web UI. */
+  static const char *session_compositor_id() {
+    using enum VDISPLAY::compositor_e;
+    switch (VDISPLAY::sessionCompositor()) {
+      case hyprland:
+        return "hyprland";
+      case kwin:
+        return "kwin";
+      case mutter:
+        return "mutter";
+      case wlroots:
+        return "wlroots";
+      case cosmic:
+        return "cosmic";
+      case unknown:
+        break;
+    }
+    return "unknown";
+  }
+
   /**
    * @brief Get the configuration settings.
    * @param response The HTTP response object.
@@ -1833,6 +1853,7 @@ namespace confighttp {
     nlohmann::json output_tree;
     output_tree["status"] = true;
     output_tree["platform"] = "linux";
+    output_tree["sessionCompositor"] = session_compositor_id();
     output_tree["version"] = PROJECT_VERSION;
     output_tree["version_commit"] = PROJECT_VERSION_COMMIT;
     output_tree["vdisplayStatus"] = (int)proc::vDisplayDriverStatus;
@@ -2286,7 +2307,7 @@ namespace confighttp {
       if (hdr) {
         // A running app stays on the display it has, unless each client gets
         // its own. Inside a Gamescope session Hermes makes none.
-        const bool own_display = config::video.virtual_display_backend == "hermes_kms" && config::video.hermes_kms_multi_output;
+        const bool own_display = VDISPLAY::sharedMultiOutputBackendSelected() && config::video.hermes_kms_multi_output;
         const bool on_virtual_display = running && (running->virtual_display || running->isolated || !own_display) ?
                                           running->virtual_display :
                                           desktop_virtual_display && platf::detect_session_environment().kind != platf::session_environment_e::gamescope_session;

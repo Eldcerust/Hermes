@@ -2255,13 +2255,13 @@ namespace nvhttp {
 
     if (!is_input_only &&
         !isolated_launch &&
-        config::video.virtual_display_backend == "hermes_kms" &&
+        VDISPLAY::sharedMultiOutputBackendSelected() &&
         config::video.hermes_kms_multi_output &&
         (proc::proc.virtual_display || launch_session->virtual_display || config::video.headless_mode) &&
         !launch_session->session_scoped_virtual_display) {
       if (const int result = proc::proc.prepare_session_virtual_display(launch_session); result != 0) {
         tree.put("root.<xmlattr>.status_code", result);
-        tree.put("root.<xmlattr>.status_message", "No independent Hermes-KMS output is available for this client.");
+        tree.put("root.<xmlattr>.status_message", "No separate virtual display is available for this client.");
         tree.put("root.gamesession", 0);
         return;
       }
@@ -2537,14 +2537,14 @@ namespace nvhttp {
       return;
     }
 
-    if (config::video.virtual_display_backend == "hermes_kms" &&
+    if (VDISPLAY::sharedMultiOutputBackendSelected() &&
         !isolated_resume &&
         config::video.hermes_kms_multi_output &&
         (proc::proc.virtual_display || launch_session->virtual_display || config::video.headless_mode)) {
       if (const int result = proc::proc.prepare_session_virtual_display(launch_session); result != 0) {
         tree.put("root.resume", 0);
         tree.put("root.<xmlattr>.status_code", result);
-        tree.put("root.<xmlattr>.status_message", "No independent Hermes-KMS output is available for this client.");
+        tree.put("root.<xmlattr>.status_message", "No separate virtual display is available for this client.");
         return;
       }
     }
