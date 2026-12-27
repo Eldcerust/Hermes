@@ -619,6 +619,26 @@ namespace VDISPLAY {
   compositor_e sessionCompositor();
 
   /**
+   * @brief Whether the selected backend can mint a separate output per
+   * simultaneously connected client for the shared host session.
+   *
+   * Two mechanisms qualify: a Hermes-KMS device selected by name, whose
+   * outputs the driver mints itself, and Hyprland, whose selected backend is
+   * its own headless output whatever the configured name says - Hyprland
+   * creates one on request and there is no fixed pool to exhaust, so the
+   * session-scoped path works there with no Hermes-KMS card at all. Asking
+   * for no backend (`none`) disqualifies both, as it does everywhere else.
+   * Isolated sessions are a different question with a different answer (a
+   * DRM session device per client) and do not use this.
+   *
+   * Exposed in this pure form so the selection can be tested without a session.
+   */
+  bool sharedMultiOutputBackendSelected(const std::string &backend_name, compositor_e compositor);
+
+  /** @brief sharedMultiOutputBackendSelected() for the running session. */
+  bool sharedMultiOutputBackendSelected();
+
+  /**
    * @brief Build the Mutter ApplyMonitorsConfig payload that drops a connector.
    *
    * Pure text transformation over an org.gnome.Mutter.DisplayConfig

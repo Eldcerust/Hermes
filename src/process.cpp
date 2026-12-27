@@ -1983,7 +1983,14 @@ exec "$@"
     std::optional<uid_t> session_owner_uid,
     bool isolated_session
   ) {
-    if (config::video.virtual_display_backend != "hermes_kms" ||
+    // Isolated sessions still name the Hermes-KMS backend explicitly: their
+    // session output is a DRM device. Shared multi-output also accepts the
+    // Hyprland headless backend, which the compositor selects whatever name
+    // is configured - it mints an output per client with no card involved.
+    const bool backend_selected = isolated_session ?
+      config::video.virtual_display_backend == "hermes_kms" :
+      VDISPLAY::sharedMultiOutputBackendSelected();
+    if (!backend_selected ||
         (isolated_session ?
            !config::video.hermes_kms_isolated_sessions :
            !config::video.hermes_kms_multi_output)) {
@@ -3955,7 +3962,7 @@ exec "$@"
 
     bool session_scoped_display_prepared = false;
     if (needs_virtual_display &&
-        config::video.virtual_display_backend == "hermes_kms" &&
+        VDISPLAY::sharedMultiOutputBackendSelected() &&
         config::video.hermes_kms_multi_output) {
       if (const int result = prepare_session_virtual_display(launch_session, false); result != 0) {
         return result;

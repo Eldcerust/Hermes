@@ -13,6 +13,7 @@ const $t = useTranslator().t;
 const props = defineProps<{
   platform: string;
   config: Configuration;
+  sessionCompositor?: string;
   evdiSetupRequired?: boolean;
   evdiDiagnostic?: string;
   evdiInfo?: EvdiStatus | null;
@@ -44,6 +45,14 @@ const configFlagEnabled = (value: unknown) => {
 }
 const hermesKmsMultiOutputEnabled = computed(() => configFlagEnabled(props.config.hermes_kms_multi_output))
 const hermesKmsIsolatedSessionsEnabled = computed(() => configFlagEnabled(props.config.hermes_kms_isolated_sessions))
+// Mirrors VDISPLAY::sharedMultiOutputBackendSelected(): Hermes-KMS mints its
+// own outputs, and on Hyprland the selected backend is the compositor's
+// headless output whatever backend name is configured, except none.
+const sharedMultiOutputBackendSelected = computed(() => {
+  const backend = `${props.config.virtual_display_backend ?? ''}`
+  if (backend === 'none' || backend === 'headless') return false
+  return backend === 'hermes_kms' || props.sessionCompositor === 'hyprland'
+})
 const hermesKmsSharedMultiOutputEnabled = computed(
   () => hermesKmsMultiOutputEnabled.value
 )
@@ -480,11 +489,11 @@ const validateFallbackMode = (event: Event) => {
               locale-prefix="config"
               v-model="config.hermes_kms_multi_output"
               default="false"
-              v-if="platform === 'linux' && config.virtual_display_backend === 'hermes_kms'"
+              v-if="platform === 'linux' && sharedMultiOutputBackendSelected"
     ></Checkbox>
 
     <div class="alert alert-warning small"
-         v-if="platform === 'linux' && config.virtual_display_backend === 'hermes_kms' && hermesKmsSharedMultiOutputEnabled">
+         v-if="platform === 'linux' && sharedMultiOutputBackendSelected && hermesKmsSharedMultiOutputEnabled">
       {{ $t('config.hermes_kms_multi_output_warning') }}
     </div>
 
@@ -656,7 +665,7 @@ const validateFallbackMode = (event: Event) => {
     </div>
 
     <div class="alert alert-warning small"
-         v-if="platform === 'linux' && config.virtual_display_backend === 'hermes_kms' && hermesKmsSharedMultiOutputEnabled && isolatedVirtualDisplayEnabled">
+         v-if="platform === 'linux' && sharedMultiOutputBackendSelected && hermesKmsSharedMultiOutputEnabled && isolatedVirtualDisplayEnabled">
       {{ $t('config.hermes_kms_multi_output_isolated_warning') }}
     </div>
 
