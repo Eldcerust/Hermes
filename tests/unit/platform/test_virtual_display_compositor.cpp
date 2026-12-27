@@ -98,3 +98,22 @@ TEST(CompositorDetection, NamesEveryClassForDiagnostics) {
   }
   EXPECT_EQ(VDISPLAY::compositorName(VDISPLAY::compositor_e::hyprland), "Hyprland");
 }
+
+TEST(HyprlandHeadlessName, ReusesTheFirstFreeName) {
+  const std::string version = R"({"tag": "v0.57.2", "version": "0.57.2"})";
+  EXPECT_EQ(VDISPLAY::hyprlandHeadlessName(version, {}), "HERMES-HEADLESS-1");
+  EXPECT_EQ(VDISPLAY::hyprlandHeadlessName(version, {"DP-1", "HEADLESS-1", "HERMES-1"}), "HERMES-HEADLESS-1");
+  EXPECT_EQ(VDISPLAY::hyprlandHeadlessName(version, {"DP-1", "HERMES-HEADLESS-1"}), "HERMES-HEADLESS-2");
+  // The first of two streams has ended.
+  EXPECT_EQ(VDISPLAY::hyprlandHeadlessName(version, {"DP-1", "HERMES-HEADLESS-2"}), "HERMES-HEADLESS-1");
+}
+
+TEST(HyprlandHeadlessName, IsLeftToHyprlandBefore042) {
+  // A named output leaves a dead one behind on 0.41 when it is removed.
+  EXPECT_EQ(VDISPLAY::hyprlandHeadlessName(R"({"tag": "v0.41.2"})", {}), "");
+  EXPECT_EQ(VDISPLAY::hyprlandHeadlessName(R"({"tag": "v0.42.0"})", {}), "HERMES-HEADLESS-1");
+  EXPECT_EQ(VDISPLAY::hyprlandHeadlessName(R"({"tag": "unknown", "version": "0.45.0"})", {}), "HERMES-HEADLESS-1");
+  EXPECT_EQ(VDISPLAY::hyprlandHeadlessName(R"({"tag": "v1.0.0", "version": "1.0.0"})", {}), "HERMES-HEADLESS-1");
+  EXPECT_EQ(VDISPLAY::hyprlandHeadlessName(R"({"tag": "unknown"})", {}), "");
+  EXPECT_EQ(VDISPLAY::hyprlandHeadlessName("", {}), "");
+}

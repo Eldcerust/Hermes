@@ -15,6 +15,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -606,6 +607,21 @@ namespace VDISPLAY {
    * Exposed so the classification can be tested without a session.
    */
   compositor_e compositorFromDesktopNames(const std::string &desktop_names);
+
+  /**
+   * @brief The name to ask Hyprland for: the first free HERMES-HEADLESS-N, or
+   *        empty to let Hyprland pick one.
+   *
+   * Hyprland before 0.42 gets no name. 0.41 takes one, but then keeps the
+   * Wayland output of a removed monitor, and the next client that binds it
+   * crashes 0.41.0 and 0.41.1.
+   *
+   * Not HERMES-N, which is what Hermes calls a Hermes-KMS display.
+   *
+   * @param version Hyprland's reply to `j/version`.
+   * @param taken The outputs Hyprland lists now.
+   */
+  std::string hyprlandHeadlessName(const std::string &version, const std::set<std::string> &taken);
 
   /**
    * @brief Classify the compositor of the running session.
