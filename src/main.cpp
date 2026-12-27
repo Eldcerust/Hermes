@@ -141,7 +141,8 @@ int main(int argc, char *argv[]) {
 
   // parse config file
   if (config::parse(argc, argv)) {
-    return 0;
+    // 0 after --help, a failure when the configuration or the command line is bad
+    return lifetime::desired_exit_code;
   }
 
   if (prelogin_command && config::sunshine.cmd.name == "prelogin"sv) {

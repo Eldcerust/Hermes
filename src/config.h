@@ -319,6 +319,11 @@ namespace config {
   extern input_t input;
   extern sunshine_t sunshine;
 
+  /**
+   * @brief Read the command line and the configuration file.
+   * @return 0 to go on. Otherwise main() must exit with lifetime::desired_exit_code,
+   *         which is a failure unless only --help was asked for.
+   */
   int parse(int argc, char *argv[]);
   std::unordered_map<std::string, std::string> parse_config(const std::string_view &file_content);
 
