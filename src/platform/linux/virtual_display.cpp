@@ -6571,10 +6571,32 @@ namespace VDISPLAY {
 
   constexpr int EVDI_DEVICE_SEARCH_LIMIT = 64;
 
-  static int find_available_evdi_device() {
+  /**
+   * Whether nobody shows a screen on this EVDI device. libevdi reports every
+   * device that exists as available, also one that a dock's driver, another
+   * Hermes or another display of this one is connected to. The driver would let
+   * us take it over, and their screen would go dark.
+   */
+  static bool evdi_device_free(int device, const fs::path &drm_class) {
+    if (evdi.check_device(device) != EVDI_AVAILABLE) {
+      return false;
+    }
+    std::error_code ec;
+    const auto connectors = "card" + std::to_string(device) + '-';
+    for (const auto &entry : fs::directory_iterator(drm_class, ec)) {
+      std::string status;
+      if (entry.path().filename().string().starts_with(connectors) &&
+          std::ifstream {entry.path() / "status"} >> status && status == "connected") {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  static int find_available_evdi_device(const fs::path &drm_class = "/sys/class/drm") {
     // First use an already-created EVDI device, if one is available.
     for (int i = 0; i < EVDI_DEVICE_SEARCH_LIMIT; i++) {
-      if (evdi.check_device(i) == EVDI_AVAILABLE) {
+      if (evdi_device_free(i, drm_class)) {
         return i;
       }
     }
@@ -6591,14 +6613,14 @@ namespace VDISPLAY {
     // never created.
     const int result = evdi.add_device();
     if (result != 1) {
-      BOOST_LOG(warning) << "[VDISPLAY] evdi_add_device() failed (returned " << result << ").";
+      BOOST_LOG(warning) << "[VDISPLAY] No EVDI device is free, and evdi_add_device() failed (returned " << result << ").";
       return -1;
     }
 
     BOOST_LOG(info) << "[VDISPLAY] Added EVDI device; waiting for its device index.";
     for (int attempt = 0; attempt < 125; ++attempt) {
       for (int i = 0; i < EVDI_DEVICE_SEARCH_LIMIT; ++i) {
-        if (evdi.check_device(i) == EVDI_AVAILABLE) {
+        if (evdi_device_free(i, drm_class)) {
           BOOST_LOG(info) << "[VDISPLAY] EVDI device available at index " << i;
           return i;
         }
@@ -7169,6 +7191,24 @@ namespace VDISPLAY {
   bool remove_evdi_display_for_test(int fd) {
     std::unique_lock<std::mutex> lock(vdisplay_mutex);
     return remove_virtual_display_locked("evdi-test-" + std::to_string(fd), lock);
+  }
+
+  // count EVDI devices exist, and add_device() makes one more if it may.
+  int find_evdi_device_for_test(int count, bool can_add, const std::filesystem::path &drm_class) {
+    static int devices;
+    static bool addable;
+    devices = count;
+    addable = can_add;
+    evdi.check_device = [](int device) {
+      return device < devices ? EVDI_AVAILABLE : EVDI_NOT_PRESENT;
+    };
+    evdi.add_device = [] {
+      devices += addable;
+      return addable ? 1 : 0;
+    };
+    const int device = find_available_evdi_device(drm_class);
+    evdi = {};
+    return device;
   }
 
   void stop_evdi_events_for_test() {
