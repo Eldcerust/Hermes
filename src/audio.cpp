@@ -308,6 +308,8 @@ namespace audio {
                 BOOST_LOG(warning) << "Couldn't re-initialize audio input"sv;
               }
             } while (!mic && !shutdown_event->view(5s));
+          } else {
+            return;
           }
 
           continue;
