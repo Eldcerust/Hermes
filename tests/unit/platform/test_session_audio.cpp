@@ -15,6 +15,8 @@
   #include <map>
   #include <optional>
   #include <pulse/simple.h>
+  #include <src/audio.h>
+  #include <src/globals.h>
   #include <src/platform/linux/clipboard_process.h>
   #include <src/platform/linux/session_audio.h>
   #include <sys/socket.h>
@@ -558,6 +560,95 @@ namespace {
       asking.detach();
       FAIL() << "still waiting for a server that is gone";
     }
+  }
+
+  TEST_F(SessionAudioLiveTest, AStreamEndsInTimeWhenTheServerStopsAnswering) {
+    // Hermes gives a session 10 s to end and then ends itself.
+    constexpr auto limit = 8s;
+    auto host = start_host();
+    ASSERT_TRUE(host);
+    setenv("PULSE_SERVER", host->pulse_server().c_str(), 1);
+    const auto server = process_of(*host);
+    ASSERT_GT(server, 0);
+    auto packets = mail::man->queue<::audio::packet_t>(mail::audio_packets);
+
+    for (const bool own_server : {false, true}) {
+      ::audio::config_t config {.packetDuration = 5, .channels = 2, .mask = 0x3};
+      if (own_server) {
+        config.session_sink = "sink-host";
+        config.session_server = host->pulse_server();
+      }
+      auto session = std::make_shared<safe::mail_raw_t>();
+      auto stream = std::async(std::launch::async, [&] {
+        ::audio::capture(session, config, nullptr);
+      });
+      const bool streaming = packets->pop(5s).has_value();
+      EXPECT_TRUE(streaming);
+
+      EXPECT_EQ(kill(server, SIGSTOP), 0);
+      std::this_thread::sleep_for(500ms);
+      session->event<bool>(mail::shutdown)->raise(true);
+      EXPECT_EQ(stream.wait_for(limit), std::future_status::ready) << "own server: " << own_server;
+      kill(server, SIGCONT);
+      stream.get();
+    }
+  }
+
+  TEST_F(SessionAudioLiveTest, AServerThatNeverAnswersIsGivenUpInTime) {
+    // Accepts connections, which the kernel does on its own, and says nothing.
+    const auto path = (root / "silent").string();
+    sockaddr_un address {.sun_family = AF_UNIX};
+    path.copy(address.sun_path, sizeof address.sun_path - 1);
+    const int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    ASSERT_EQ(bind(fd, reinterpret_cast<const sockaddr *>(&address), sizeof address), 0);
+    ASSERT_EQ(listen(fd, 8), 0);
+    setenv("PULSE_SERVER", ("unix:" + path).c_str(), 1);
+
+    auto asked = std::chrono::steady_clock::now();
+    EXPECT_FALSE(platf::audio_control());
+    EXPECT_LT(std::chrono::steady_clock::now() - asked, 6s);
+    asked = std::chrono::steady_clock::now();
+    EXPECT_FALSE(audio::microphone("unix:" + path, "sink-host", platf::speaker::map_stereo, 2, 48000, 480));
+    EXPECT_LT(std::chrono::steady_clock::now() - asked, 6s);
+    close(fd);
+  }
+
+  TEST_F(SessionAudioLiveTest, SoundAndTheHostsSinkComeBackWithAServerThatHung) {
+    auto host = start_host();
+    ASSERT_TRUE(host);
+    auto control = host_control(*host);
+    ASSERT_TRUE(control);
+    const auto sink = control->sink_info();
+    ASSERT_TRUE(sink && sink->null);
+    ASSERT_EQ(control->set_sink(sink->null->stereo), 0);
+    auto capture = record_host(*control);
+    ASSERT_TRUE(capture);
+    const auto server = process_of(*host);
+    ASSERT_GT(server, 0);
+    const tone_t tone {*host};
+    platf::capture_e result;
+    ASSERT_TRUE(hears_sound(*capture, result));
+
+    ASSERT_EQ(kill(server, SIGSTOP), 0);
+    const auto stopped = std::chrono::steady_clock::now();
+    control->streams_playing_elsewhere("sink-host");
+    EXPECT_LT(std::chrono::steady_clock::now() - stopped, 4s);
+    kill(server, SIGCONT);
+
+    // The recording goes on, and the next request connects again.
+    std::vector<float> samples(960);
+    for (const auto deadline = std::chrono::steady_clock::now() + 5s; capture->sample(samples) == platf::capture_e::timeout && std::chrono::steady_clock::now() < deadline;) {}
+    EXPECT_TRUE(hears_sound(*capture, result));
+    control->streams_playing_elsewhere("sink-host");
+    EXPECT_TRUE(control->is_sink_available("sink-host"));
+    EXPECT_TRUE(control->create_session_sink("sink-session", platf::speaker::map_stereo, 2));
+    EXPECT_TRUE(control->is_sink_available("sink-session"));
+    control->remove_session_sink("sink-session");
+    capture.reset();
+    EXPECT_EQ(control->set_sink(sink->host), 0);
+    control.reset();
+    EXPECT_EQ(sinks(*host), std::vector<std::string> {"sink-host"});
+    EXPECT_EQ(query(*host, "info").at("default_sink_name"), "sink-host");
   }
 
   TEST_F(SessionAudioLiveTest, ASessionsOwnServerIsNotWaitedFor) {
