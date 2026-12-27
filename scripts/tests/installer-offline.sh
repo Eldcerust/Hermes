@@ -601,6 +601,158 @@ core=hermes-kms-dkms_0.5.0-1_all.deb broker=hermes-kms-seatd_0.5.0-1_all.deb com
 )
 [ ! -e "$workdir/unexpected-kms-install" ]
 
+# An optional part that cannot be downloaded, checked or built is skipped with
+# a note, and the run goes on. Nothing may reach the package manager then: "$log"
+# gets a line for each package and for each command after the failed one.
+log="$workdir/optional"
+optional_part() {
+  local system=$1 scenario=$2 check=$3 status
+  : > "$log"
+  rm -f "$log.failed"
+  # Not in a condition: that would turn off "set -e" inside, which main() has.
+  set +e
+  (
+    set -e
+    distro=$system distro_version=26.04
+    notes=() kms_ready=0 KMS_RELEASE="" service_was_active=1
+    ask() { return 0; }
+    paru() { :; }
+    apt-cache() { :; }
+    dkms() { :; }
+    kernel_headers_present() { return 0; }
+    keep_installed_kms_main() { return 1; }
+    kms_installed_version() { return 1; }
+    installed_package_version() { return 1; }
+    has_evdi_installed() { return 1; }
+    gamescope_binary() { return 1; }
+    install_driver_package() { echo "installed ${*##*/}" >> "$log"; }
+    install_local_package() { echo "installed ${*##*/}" >> "$log"; }
+    as_root() { run "$@"; }
+    run() {
+      if [ -e "$log.failed" ]; then echo "went on with: $*" >> "$log"; fi
+      if [ "$1" = "$scenario" ]; then : > "$log.failed"; return 1; fi
+      if [ "$1" = git ]; then mkdir -p "${!#}/packaging/hermes"; fi
+    }
+    release_assets() {
+      case "$scenario:$1" in
+        make:*Hermes-KMS | git:*Hermes-KMS) kms_release_files v0.5.0 SHA256SUMS ;;
+        no-sums:*Hermes-KMS) kms_release_files v0.5.0 hermes-kms-dkms_0.5.0-1_all.deb hermes-kms-seatd_0.5.0-1_all.deb ;;
+        *Hermes-KMS) kms_release_files v0.5.0 hermes-kms-dkms_0.5.0-1_all.deb hermes-kms-seatd_0.5.0-1_all.deb SHA256SUMS ;;
+        offline:* | mismatch:*) echo https://example.invalid/gamescope-hermes_0.7.0_ubuntu26.04_amd64.deb ;;
+        *) return 1 ;;
+      esac
+    }
+    # What arrives has neither the checksum of the release nor GitHub's digest.
+    asset_digest() { printf '%064d\n' 0; }
+    download() {
+      case "$scenario:$1" in
+        offline:* | no-package:*.deb | sums-offline:*SHA256SUMS) return 22 ;;
+        unlisted:*SHA256SUMS) echo > "$2" ;;
+        *SHA256SUMS) printf '%064d  %s\n' 0 hermes-kms-dkms_0.5.0-1_all.deb 0 hermes-kms-seatd_0.5.0-1_all.deb > "$2" ;;
+        *) echo package > "$2" ;;
+      esac
+    }
+    "$check"
+  ) > "$log.output" 2>&1
+  status=$?
+  set -e
+  if [ "$status" != 0 ] || [ -s "$log" ]; then
+    echo "FAIL: $check on $system, $scenario: exit $status" >&2
+    cat "$log.output" "$log" >&2
+    exit 1
+  fi
+}
+has_note() { [[ "${notes[*]}" == *"$1"* ]]; }
+
+new_driver() {
+  install_kms
+  [ "$kms_ready" = 0 ]
+  has_note 'Hermes-KMS 0.5.0 was not installed'
+}
+# The driver from before stays, and is not reported as missing.
+older_driver() {
+  kms_installed_version() { echo 0.4.1; }
+  dkms() { printf 'hermes-kms/0.4.1, %s, x86_64: installed\n' "$(uname -r)"; }
+}
+rerun_driver() {
+  older_driver
+  ask() { [ "$2" = y ]; }
+  install_kms
+  [ "$kms_ready" = 1 ]
+  has_note 'Hermes-KMS 0.5.0 was not installed'
+}
+update_driver() {
+  older_driver
+  update_kms
+  [ "$kms_ready" = 1 ]
+  [ "$updated_kms" = 0 ]
+  has_note '0.4.1 stays installed'
+}
+new_broker() {
+  if install_kms_broker; then return 1; fi
+}
+new_gamescope() {
+  install_gamescope
+  [ "$did_gamescope" = 0 ]
+  has_note "Hermes' Gamescope was not installed"
+}
+update_gamescope_package() {
+  installed_package_version() { echo 0.6.0; }
+  update_gamescope
+  [ "$updated_gamescope" = 0 ]
+  has_note 'Gamescope was not updated'
+}
+for scenario in offline no-package sums-offline no-sums unlisted mismatch; do
+  for check in rerun_driver update_driver new_broker; do optional_part ubuntu "$scenario" "$check"; done
+done
+new_driver_default() {
+  ask() { [ "$2" = y ]; }
+  new_driver
+}
+for scenario in offline mismatch; do
+  for check in new_driver_default new_gamescope update_gamescope_package; do optional_part ubuntu "$scenario" "$check"; done
+done
+
+# Hermes itself is not optional: the same failures end the run, also where the
+# caller's "||" turned off "set -e".
+hermes_package() {
+  local output
+  release_candidates=()
+  if output=$( { fetch_hermes_package https://example.invalid/hermes_0.9.0_ubuntu26.04_amd64.deb || true; } 2>&1); then return 1; fi
+  [[ "$output" == *'Hermes was not changed'* ]]
+}
+optional_part ubuntu offline hermes_package
+optional_part ubuntu mismatch hermes_package
+
+# A build that fails. Independent sessions then use the KWin virtual desktop.
+built_gamescope() {
+  export XDG_CONFIG_HOME="$workdir/optional-config"
+  rm -rf -- "$XDG_CONFIG_HOME"
+  pkg_install() { :; }
+  hermes_supports_isolation_method() { return 0; }
+  gamescope_isolation_ready() { return 1; }
+  kms_ready=1
+  install_isolated
+  has_note "Hermes' Gamescope was not built"
+  [ "$(config_value isolation_method)" = kwin_virtual ]
+}
+built_driver() {
+  older_driver
+  pkg_install() { :; }
+  update_kms
+  [ "$updated_kms" = 0 ]
+  has_note 'Hermes-KMS update incomplete'
+}
+built_evdi() {
+  install_evdi_if_needed
+  has_note 'EVDI was not installed completely'
+}
+for scenario in git meson ninja; do optional_part fedora "$scenario" built_gamescope; done
+for scenario in git makepkg; do optional_part arch "$scenario" built_gamescope; done
+for scenario in git make; do optional_part ubuntu "$scenario" built_driver; done
+optional_part arch paru built_evdi
+optional_part ubuntu apt-get built_evdi
+
 # Every component is compared first. The same version is up to date: nothing is
 # asked or downloaded. Otherwise both versions are shown before the question.
 update_case() {
