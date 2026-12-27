@@ -449,6 +449,69 @@ for scenario in runs crashes; do
 done
 grep -Fq 'Hermes restarted with the new executable.' "$workdir/restart-runs"
 grep -Fq 'Hermes is not running after the restart' "$workdir/restart-crashes"
+
+# An update that installs nothing still says when the running Hermes is not
+# the installed one, or does not use the configuration it just changed.
+# replaced: updated earlier, not restarted. config: the isolation method was
+# changed. stopped: nothing runs. dry: a dry run looks at nothing.
+for scenario in replaced config both current stopped dry; do
+  for answer in y n; do
+    (
+      MODE=update
+      DRY_RUN=0
+      notes=()
+      updated_hermes=0
+      config_changed=0
+      service_was_active=1
+      main_pid=4242
+      link=/usr/bin/hermes
+      case "$scenario" in
+        replaced) link+=' (deleted)' ;;
+        config) config_changed=1 ;;
+        both) link+=' (deleted)' config_changed=1 ;;
+        stopped) service_was_active=0 main_pid=0 config_changed=1 ;;
+        dry) link+=' (deleted)' DRY_RUN=1 ;;
+      esac
+      sudo() { [ "$*" = "readlink /proc/$main_pid/exe" ] && echo "$link"; }
+      systemctl() {
+        case "$*" in
+          *MainPID*) echo "$main_pid" ;;
+          *restart*) echo RESTARTED ;;
+        esac
+      }
+      sleep() { :; }
+      ask() { echo "ASKED $1 [$2]"; [ "$answer" = y ]; }
+      finish_update_service
+      for note in ${notes[@]+"${notes[@]}"}; do echo "note: $note"; done
+    ) > "$workdir/hint-$scenario-$answer" 2>&1
+  done
+done
+hint() {
+  grep -Fq -- "$2" "$workdir/hint-$1" || {
+    echo "FAIL: the updater did not say for $1: $2" >&2
+    cat "$workdir/hint-$1" >&2
+    exit 1
+  }
+}
+for scenario in replaced both; do
+  hint "$scenario-y" 'still running its old executable'
+  hint "$scenario-y" 'ASKED Restart the existing Hermes service now? [n]'
+  hint "$scenario-y" 'Hermes restarted with the new executable.'
+  hint "$scenario-n" 'note: Hermes still runs the version from before the last update.'
+done
+hint config-y 'The configuration was changed, but Hermes is still running with the old one.'
+hint config-y 'ASKED Restart the existing Hermes service now? [n]'
+hint config-y 'Hermes restarted with the new configuration.'
+hint config-n 'note: The configuration was changed, but Hermes uses it only after a restart.'
+if grep -q RESTARTED "$workdir"/hint-*-n; then
+  echo "FAIL: Hermes was restarted without consent" >&2
+  exit 1
+fi
+if grep -Hq . "$workdir"/hint-{current,stopped,dry}-[yn]; then
+  echo "FAIL: the updater talks about a restart that is not needed" >&2
+  exit 1
+fi
+
 for state in inactive failed activating; do
   (
     MODE=update

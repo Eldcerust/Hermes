@@ -2762,26 +2762,56 @@ hermes_stays_active() {
   systemctl --user is-active --quiet hermes 2>/dev/null
 }
 
+# True when the running Hermes was started from an executable a package has
+# replaced since. Its start time does not tell: Hermes restarts itself within
+# the same process. The executable has capabilities, so only root may read the
+# link.
+hermes_runs_replaced_executable() {
+  [ "$DRY_RUN" = 0 ] || return 1
+  local pid
+  pid=$(systemctl --user show -p MainPID --value hermes 2>/dev/null) || return 1
+  [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
+  [[ "$(sudo readlink "/proc/$pid/exe" 2>/dev/null)" == *' (deleted)' ]]
+}
+
 finish_update_service() {
-  [ "$updated_hermes" = 1 ] || return 0
+  local changed="new executable" note="Hermes was updated but not restarted; restart it when no sessions are active."
+  if [ "$updated_hermes" = 0 ]; then
+    [ "$service_was_active" = 1 ] || return 0
+    if hermes_runs_replaced_executable; then
+      note="Hermes still runs the version from before the last update. When no sessions are active, run: systemctl --user restart hermes"
+    elif [ "$config_changed" = 1 ]; then
+      changed="new configuration"
+      note="The configuration was changed, but Hermes uses it only after a restart. When no sessions are active, run: systemctl --user restart hermes"
+    else
+      return 0
+    fi
+  fi
   step "Hermes service after update"
   if [ "$service_was_active" = 0 ]; then
     info "Hermes was not running before the update, so it was not started."
     return 0
   fi
-  explain <<'EOF'
+  if [ "$changed" = "new configuration" ]; then
+    explain <<'EOF'
+The configuration was changed, but Hermes is still running with the old one.
+Restarting disconnects clients, so it requires confirmation.
+EOF
+  else
+    explain <<'EOF'
 Hermes was updated but is still running its old executable.
 Restarting disconnects clients, so it requires confirmation.
 EOF
+  fi
   if ask "Restart the existing Hermes service now?" n; then
     run systemctl --user daemon-reload
     if run systemctl --user restart hermes && hermes_stays_active; then
-      ok "Hermes restarted with the new executable."
+      ok "Hermes restarted with the $changed."
     else
       warn "Hermes is not running after the restart; check systemctl --user status hermes."
     fi
   else
-    notes+=("Hermes was updated but not restarted; restart it when no sessions are active.")
+    notes+=("$note")
   fi
 }
 
