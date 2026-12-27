@@ -9,6 +9,7 @@
 #include <chrono>
 #include <functional>
 #include <future>
+#include <mutex>
 #include <src/platform/linux/evdi_wait.h>
 #include <src/platform/linux/virtual_display.h>
 #include <string>
@@ -22,6 +23,7 @@ using namespace std::literals;
 
 namespace VDISPLAY {
   void set_evdi_displays_for_test(const std::vector<int> &fds, std::function<bool(std::string_view, int)> on_call);
+  bool remove_evdi_display_for_test(int fd);
   void stop_evdi_events_for_test();
 }  // namespace VDISPLAY
 
@@ -51,15 +53,23 @@ namespace {
 
     void run(const std::vector<int> &fds) {
       VDISPLAY::set_evdi_displays_for_test(fds, [this](std::string_view call, int) {
+        if (call != "get_event_ready" && call != "power_event") {
+          std::lock_guard lock {calls_mutex};
+          calls.emplace_back(call);
+        }
         if (call == "get_event_ready") {
           ++checks;
         } else if (call == "handle_events") {
           return update_ready.load();
+        } else if (call == "power_event") {
+          return power_event.load();
         } else if (call == "request_update") {
           ++requests;
           return frame_waiting.load();
-        } else {
+        } else if (call == "grab_pixels") {
+          ++grabs;
           std::this_thread::sleep_for(grab_time);
+          return can_be_grabbed.load();
         }
         return false;
       });
@@ -68,6 +78,16 @@ namespace {
     /** How many frames the display on this descriptor has delivered. */
     static uint64_t frames(int fd) {
       return VDISPLAY::getEvdiBuffer("evdi-test-" + std::to_string(fd))->frame_number();
+    }
+
+    /** The calls so far, from this many before the last one with this name. */
+    std::vector<std::string> calls_around(std::string_view name, int before) {
+      std::lock_guard lock {calls_mutex};
+      const auto found = std::find(calls.rbegin(), calls.rend(), name);
+      if (found == calls.rend() || calls.rend() - found <= before) {
+        return {};
+      }
+      return {found.base() - 1 - before, calls.end()};
     }
 
     static bool eventually(const std::function<bool()> &condition) {
@@ -83,10 +103,16 @@ namespace {
     std::chrono::milliseconds grab_time {0};
     std::atomic<int> checks {0};
     std::atomic<int> requests {0};
+    std::atomic<int> grabs {0};
     /** Whether an event means a new frame, and not a power or mode change. */
     std::atomic<bool> update_ready {true};
+    std::atomic<bool> power_event {false};
     /** The answer to a request: a frame can be grabbed without an event. */
     std::atomic<bool> frame_waiting {false};
+    /** False for a frame from before the display was connected. */
+    std::atomic<bool> can_be_grabbed {true};
+    std::mutex calls_mutex;
+    std::vector<std::string> calls;
   };
 }  // namespace
 
@@ -291,6 +317,84 @@ TEST_F(EvdiEvents, FailedGrabsKeepTheLimit) {
   EXPECT_GT(grabbed, 0);
   EXPECT_LE(grabbed, limit);
   EXPECT_LE(requested, 2 * limit);
+}
+
+TEST_F(EvdiEvents, AWaitingFrameIsGrabbedBeforeAReconnect) {
+  const int fd = event();
+  const auto name = "evdi-test-" + std::to_string(fd);
+  run({fd});
+  ASSERT_TRUE(eventually([&] {
+    return requests == 1;
+  }));
+  ASSERT_EQ(VDISPLAY::changeDisplaySettings(name.c_str(), 1, 1, 60000), 0);
+  EXPECT_EQ(calls_around("disconnect", 1).front(), "request_update");
+  EXPECT_EQ(grabs, 0);
+
+  // The driver can't give it out any more once the display is disconnected.
+  frame_waiting = true;
+  ASSERT_EQ(VDISPLAY::changeDisplaySettings(name.c_str(), 1, 1, 30000), 0);
+  frame_waiting = false;
+  auto around = calls_around("disconnect", 2);
+  ASSERT_GE(around.size(), 4);
+  around.resize(4);
+  EXPECT_EQ(around, (std::vector<std::string> {"request_update", "grab_pixels", "disconnect", "connect"}));
+  EXPECT_GE(frames(fd), 1);
+}
+
+TEST_F(EvdiEvents, AWaitingFrameIsGrabbedBeforeADisplayIsRemoved) {
+  const int fd = event();
+  run({fd});
+  ASSERT_TRUE(eventually([&] {
+    return requests == 1;
+  }));
+  frame_waiting = true;
+  ASSERT_TRUE(VDISPLAY::remove_evdi_display_for_test(fd));
+  EXPECT_EQ(calls_around("disconnect", 2), (std::vector<std::string> {"request_update", "grab_pixels", "disconnect", "unregister_buffer", "close"}));
+}
+
+TEST_F(EvdiEvents, AFrameThatCannotBeGrabbedYetIsNotPublishedAndDoesNotSpin) {
+  frame_waiting = true;
+  can_be_grabbed = false;
+  const int fd = event();
+  run({fd});
+  std::this_thread::sleep_for(200ms);
+  EXPECT_EQ(grabs, 1);
+  EXPECT_EQ(frames(fd), 0);
+  // The desktop's first mode set comes with an event, and doesn't have to wait.
+  can_be_grabbed = true;
+  update_ready = false;
+  ::eventfd_write(fd, 1);
+  EXPECT_TRUE(eventually([&] {
+    return frames(fd) > 0;
+  }));
+}
+
+TEST_F(EvdiEvents, ADisplayWhoseFrameStaysOutOfReachAfterACommitIsConnectedAgainOnce) {
+  frame_waiting = true;
+  can_be_grabbed = false;
+  update_ready = false;
+  power_event = true;
+  const int fd = event();
+  run({fd});
+  ASSERT_TRUE(eventually([&] {
+    return grabs == 1;
+  }));
+  // A mode set: its power event comes before its picture can be grabbed.
+  ::eventfd_write(fd, 1);
+  ASSERT_TRUE(eventually([&] {
+    return grabs == 2;
+  }));
+  can_be_grabbed = true;
+  std::this_thread::sleep_for(200ms);
+  EXPECT_TRUE(calls_around("disconnect", 0).empty());
+  // Any other commit: the picture stays out of reach, and the page flip is held.
+  can_be_grabbed = false;
+  ::eventfd_write(fd, 1);
+  ASSERT_TRUE(eventually([&] {
+    return !calls_around("connect", 0).empty();
+  }));
+  std::this_thread::sleep_for(200ms);
+  EXPECT_EQ(calls_around("grab_pixels", 0), (std::vector<std::string> {"grab_pixels", "disconnect", "connect"}));
 }
 
 TEST(EvdiBuffer, AFrameIsNotCountedWhileAWaiterHoldsTheMutex) {

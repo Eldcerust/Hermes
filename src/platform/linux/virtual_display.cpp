@@ -413,7 +413,6 @@ namespace VDISPLAY {
                                    const unsigned int edid_length,
                                    const uint32_t sku_area_limit);
   typedef void (*fn_evdi_disconnect)(evdi_handle handle);
-  typedef void (*fn_evdi_grab_pixels)(evdi_handle handle, struct evdi_rect *rects, int *num_rects);
   typedef void (*fn_evdi_register_buffer)(evdi_handle handle, struct evdi_buffer buffer);
   typedef void (*fn_evdi_unregister_buffer)(evdi_handle handle, int bufferId);
   typedef bool (*fn_evdi_request_update)(evdi_handle handle, int bufferId);
@@ -430,7 +429,7 @@ namespace VDISPLAY {
     fn_evdi_close close;
     fn_evdi_connect connect;
     fn_evdi_disconnect disconnect;
-    fn_evdi_grab_pixels grab_pixels;
+    bool (*grab_pixels)(evdi_handle handle, EvdiBuffer &buffer);  // ours, see grab_evdi_pixels()
     fn_evdi_register_buffer register_buffer;
     fn_evdi_unregister_buffer unregister_buffer;
     fn_evdi_request_update request_update;
@@ -1903,6 +1902,7 @@ namespace VDISPLAY {
     std::array<uint64_t, 2> session_token;
     std::shared_ptr<EvdiBuffer> evdi_buffer;
     int evdi_buffer_id;
+    bool evdi_power_event {false};  // the last look at the EVDI display found a power event
     virtual_display_layout_e layout {virtual_display_layout_e::extend};
   };
 
@@ -5885,6 +5885,39 @@ namespace VDISPLAY {
   // EVDI Library Loading
   // ============================================================================
 
+  /**
+   * Fetch the picture that is waiting, in one try. evdi_grab_pixels() repeats
+   * the call for as long as the driver answers EAGAIN. The driver does that when
+   * a picture is left over from before a disconnect. Only the desktop can end
+   * that, and the event pump would wait for it with vdisplay_mutex held.
+   *
+   * @return false if the picture can't be fetched yet.
+   */
+  static bool grab_evdi_pixels(evdi_handle handle, EvdiBuffer &buffer) {
+    // From evdi_drm.h. Its ABI is the same in every version libevdi accepts.
+    struct {
+      int32_t mode;
+      int32_t width, height, stride;
+      void *pixels;
+      int32_t rect_count;
+      drm_clip_rect *rects;
+    } grab {};
+
+    drm_clip_rect rects[16];
+    grab.mode = 1;  // EVDI_GRABPIX_MODE_DIRTY
+    grab.width = static_cast<int32_t>(buffer.width());
+    grab.height = static_cast<int32_t>(buffer.height());
+    grab.stride = static_cast<int32_t>(buffer.stride());
+    grab.pixels = buffer.raw_buffer();
+    grab.rect_count = std::size(rects);
+    grab.rects = rects;
+    int result;
+    do {
+      result = ::ioctl(evdi.get_event_ready(handle), DRM_IOWR(DRM_COMMAND_BASE + 0x02, decltype(grab)), &grab);
+    } while (result != 0 && errno == EINTR);
+    return result == 0 || errno != EAGAIN;
+  }
+
   static bool load_evdi_library() {
     if (evdi.loaded) {
       return true;
@@ -5931,7 +5964,7 @@ namespace VDISPLAY {
     LOAD_EVDI_FUNC(close);
     LOAD_EVDI_FUNC(connect);
     LOAD_EVDI_FUNC(disconnect);
-    LOAD_EVDI_FUNC(grab_pixels);
+    evdi.grab_pixels = grab_evdi_pixels;
     LOAD_EVDI_FUNC(register_buffer);
     LOAD_EVDI_FUNC(unregister_buffer);
     LOAD_EVDI_FUNC(request_update);
@@ -6875,23 +6908,59 @@ namespace VDISPLAY {
     return edid;
   }
 
+  /** Fetch the picture that is waiting. False if it can't be fetched yet. */
+  static bool fetch_evdi_frame(VirtualDisplayInfo &display) {
+    display.evdi_buffer->begin_write();
+    const bool fetched = evdi.grab_pixels(display.handle, *display.evdi_buffer);
+    display.evdi_buffer->end_write();
+    if (fetched) {
+      display.evdi_buffer->mark_updated();
+    }
+    return fetched;
+  }
+
+  /**
+   * Disconnect an EVDI display. The driver drops its screen buffer then, but
+   * still counts a picture that is waiting. That one can't be fetched until the
+   * desktop sets a mode, so fetch it first.
+   */
+  static void disconnect_evdi_display(VirtualDisplayInfo &display) {
+    if (display.evdi_buffer_id > 0 && evdi.request_update(display.handle, display.evdi_buffer_id)) {
+      fetch_evdi_frame(display);
+    }
+    evdi.disconnect(display.handle);
+  }
+
+  /** Connect an EVDI display with an EDID for its size and rate. */
+  static void connect_evdi_display(const VirtualDisplayInfo &display) {
+    unsigned char *edid = generate_edid_for_resolution(display.width, display.height, display.fps / 1000);
+    const unsigned int edid_size = (display.width > 1920 || display.height > 1080) ? 256 : 128;
+    BOOST_LOG(info) << "[VDISPLAY] Reconnecting with " << edid_size << "-byte EDID for " << display.width << "x" << display.height;
+    evdi.connect(display.handle, edid, edid_size, 0);
+  }
+
   // Drain libevdi events promptly. Besides delivering pixels into EvdiBuffer,
-  // evdi_grab_pixels acknowledges the pageflip to the EVDI kernel driver; if
+  // grabbing acknowledges the pageflip to the EVDI kernel driver; if
   // no consumer does that, compositors can stall on timed-out pageflips.
   static void evdi_events_loop() {
-    bool update_ready = false;
+    struct events_t {
+      bool update_ready;
+      bool power_event;
+    } events {};
     evdi_event_context event_context {};
-    event_context.user_data = &update_ready;
-    event_context.update_ready_handler = [](int, void *ready) {
-      *static_cast<bool *>(ready) = true;
+    event_context.user_data = &events;
+    event_context.update_ready_handler = [](int, void *events) {
+      static_cast<events_t *>(events)->update_ready = true;
     };
-    constexpr int max_rects = 16;
+    event_context.dpms_handler = [](int, void *events) {
+      static_cast<events_t *>(events)->power_event = true;
+    };
     constexpr auto min_grab_interval = std::chrono::microseconds {4167};
     constexpr auto max_grab_interval = std::chrono::microseconds {16667};
-    evdi_rect rects[max_rects];
     std::map<evdi_handle, std::chrono::steady_clock::time_point> next_grab_by_handle;
     constexpr auto max_pending = std::chrono::seconds {1};
     std::map<evdi_handle, std::chrono::steady_clock::time_point> pending_since;
+    constexpr auto max_held = std::chrono::milliseconds {100};
     // New displays, shutdown and max_pending don't signal a descriptor.
     constexpr auto max_wait = std::chrono::milliseconds {5};
     std::vector<pollfd> waiting;
@@ -6920,7 +6989,7 @@ namespace VDISPLAY {
           pollfd poll_fd {};
           poll_fd.fd = evdi.get_event_ready(display.handle);
           poll_fd.events = POLLIN;
-          update_ready = false;
+          events = {};
           if (poll_fd.fd >= 0 && ::poll(&poll_fd, 1, 0) > 0 && (poll_fd.revents & POLLIN)) {
             evdi.handle_events(display.handle, &event_context);
           } else {
@@ -6933,11 +7002,12 @@ namespace VDISPLAY {
               continue;
             }
           }
+          const bool power_event_before = std::exchange(display.evdi_power_event, events.power_event);
           // A mode set sends its power and mode events before its first picture.
           // Grabbing on those would publish an empty frame, and the limit below
           // would then hold back the picture. Ask again instead of only waiting:
           // reconnecting the display drops the request.
-          if (!update_ready && !evdi.request_update(display.handle, display.evdi_buffer_id)) {
+          if (!events.update_ready && !evdi.request_update(display.handle, display.evdi_buffer_id)) {
             pending_since[display.handle] = now;
             waiting.push_back(poll_fd);
             continue;
@@ -6946,12 +7016,21 @@ namespace VDISPLAY {
           // A true return means a frame is already waiting. The driver sends no
           // event for it, so it has to be grabbed now: otherwise its pageflip is
           // never acknowledged and the display server stalls on every commit.
-
-          int rect_count = max_rects;
-          display.evdi_buffer->begin_write();
-          evdi.grab_pixels(display.handle, rects, &rect_count);
-          display.evdi_buffer->end_write();
-          display.evdi_buffer->mark_updated();
+          if (!fetch_evdi_frame(display)) {
+            // Left over from before the display was connected. The desktop's next
+            // commit sends a power event. A new picture makes this one fetchable.
+            // But if it only moves the cursor or switches the output off, the
+            // driver holds back its page flip until the picture is fetched, and
+            // refuses every mode set with EBUSY. Only a disconnect lets go of the
+            // page flip. So look again a moment after the last power event.
+            if (power_event_before && !events.power_event) {
+              evdi.disconnect(display.handle);
+              connect_evdi_display(display);
+            }
+            pending_since[display.handle] = events.power_event ? now - max_pending + max_held : now;
+            waiting.push_back(poll_fd);
+            continue;
+          }
           if (!evdi.request_update(display.handle, display.evdi_buffer_id)) {
             pending_since[display.handle] = now;
           }
@@ -7000,9 +7079,9 @@ namespace VDISPLAY {
 
   // Run the real event pump on made-up displays, one for each descriptor. The
   // descriptor doubles as the display's handle, and must be an eventfd to be
-  // read. on_call sees the library calls, answers evdi_request_update() and says
-  // whether an event it reads is update-ready. Every grab reports 0 rectangles,
-  // like a failed one.
+  // read. on_call sees the library calls, answers evdi_request_update(), says
+  // whether an event it reads is update-ready ("handle_events") or a power event
+  // ("power_event"), and whether a grab got the picture.
   void set_evdi_displays_for_test(const std::vector<int> &fds, std::function<bool(std::string_view, int)> on_call) {
     static constexpr auto descriptor = [](evdi_handle handle) {
       return static_cast<int>(reinterpret_cast<std::intptr_t>(handle));
@@ -7020,13 +7099,27 @@ namespace VDISPLAY {
         if (evdi_call_for_test("handle_events", descriptor(handle))) {
           context->update_ready_handler(1, context->user_data);
         }
+        if (evdi_call_for_test("power_event", descriptor(handle))) {
+          context->dpms_handler(DRM_MODE_DPMS_ON, context->user_data);
+        }
       };
       evdi.request_update = [](evdi_handle handle, int) {
         return evdi_call_for_test("request_update", descriptor(handle));
       };
-      evdi.grab_pixels = [](evdi_handle handle, evdi_rect *, int *rect_count) {
-        evdi_call_for_test("grab_pixels", descriptor(handle));
-        *rect_count = 0;
+      evdi.grab_pixels = [](evdi_handle handle, EvdiBuffer &) {
+        return evdi_call_for_test("grab_pixels", descriptor(handle));
+      };
+      evdi.connect = [](evdi_handle handle, const unsigned char *, unsigned int, uint32_t) {
+        evdi_call_for_test("connect", descriptor(handle));
+      };
+      evdi.disconnect = [](evdi_handle handle) {
+        evdi_call_for_test("disconnect", descriptor(handle));
+      };
+      evdi.unregister_buffer = [](evdi_handle handle, int) {
+        evdi_call_for_test("unregister_buffer", descriptor(handle));
+      };
+      evdi.close = [](evdi_handle handle) {
+        evdi_call_for_test("close", descriptor(handle));
       };
       virtual_displays.clear();
       for (const int fd : fds) {
@@ -7034,6 +7127,7 @@ namespace VDISPLAY {
         display.name = "evdi-test-" + std::to_string(fd);
         display.fps = 60000;
         display.handle = reinterpret_cast<evdi_handle>(static_cast<std::intptr_t>(fd));
+        display.drm_fd = -1;
         display.using_evdi = true;
         display.evdi_buffer = std::make_shared<EvdiBuffer>(1, 1);
         display.evdi_buffer_id = 1;
@@ -7041,6 +7135,11 @@ namespace VDISPLAY {
       }
     }
     start_evdi_events_thread();
+  }
+
+  bool remove_evdi_display_for_test(int fd) {
+    std::unique_lock<std::mutex> lock(vdisplay_mutex);
+    return remove_virtual_display_locked("evdi-test-" + std::to_string(fd), lock);
   }
 
   void stop_evdi_events_for_test() {
@@ -7703,10 +7802,10 @@ namespace VDISPLAY {
     }
 
     if (vdinfo.using_evdi && vdinfo.handle) {
+      disconnect_evdi_display(vdinfo);
       if (vdinfo.evdi_buffer_id > 0) {
         evdi.unregister_buffer(vdinfo.handle, vdinfo.evdi_buffer_id);
       }
-      evdi.disconnect(vdinfo.handle);
       evdi.close(vdinfo.handle);
       // evdi_close() frees the handle, but this entry stays in
       // virtual_displays while the lock is released below for the compositor
@@ -7859,11 +7958,8 @@ namespace VDISPLAY {
 
         if (vdinfo.using_evdi && vdinfo.handle) {
           // Reconnect with new EDID for new resolution
-          evdi.disconnect(vdinfo.handle);
-          unsigned char *edid = generate_edid_for_resolution(width, height, refresh_hz);
-          unsigned int edid_size = (width > 1920 || height > 1080) ? 256 : 128;
-          BOOST_LOG(info) << "[VDISPLAY] Reconnecting with " << edid_size << "-byte EDID for " << width << "x" << height;
-          evdi.connect(vdinfo.handle, edid, edid_size, 0);
+          disconnect_evdi_display(vdinfo);
+          connect_evdi_display(vdinfo);
         } else if (vdinfo.using_hermes_kms && vdinfo.drm_fd >= 0) {
           if (!hermes_kms::set_output(vdinfo.drm_fd, true, width, height, refresh_hz, vdinfo.session_id,
                                       true, vdinfo.hermes_kms_sdr_only)) {
