@@ -300,9 +300,9 @@ namespace proc {
 
     std::mutex isolated_runtimes_mutex;
     std::unordered_map<uint32_t, std::shared_ptr<isolated_runtime_t>> isolated_runtimes;
-    // When any_running() last found every isolated runtime running. Guarded by
-    // isolated_runtimes_mutex.
-    std::optional<std::chrono::steady_clock::time_point> isolated_running_confirmed;
+    // Until when any_running() takes every isolated runtime for running without
+    // asking again. Guarded by isolated_runtimes_mutex.
+    std::optional<std::chrono::steady_clock::time_point> isolated_running_until;
     std::unordered_map<std::string, std::shared_ptr<std::atomic_bool>>
       isolated_launching_clients;
 
@@ -1678,7 +1678,13 @@ exec "$@"
       return false;
     }
 
-    bool isolated_runtime_running(const std::shared_ptr<isolated_runtime_t> &runtime) {
+    /**
+     * @param runtime The session to check.
+     * @param broker_budget How long the session broker may take to answer, or
+     *                      null for its usual limit. The time it took is
+     *                      subtracted, so several sessions can share one budget.
+     */
+    bool isolated_runtime_running(const std::shared_ptr<isolated_runtime_t> &runtime, std::chrono::milliseconds *broker_budget = nullptr) {
       if (!runtime || runtime->stopping.load()) {
         return false;
       }
@@ -1691,8 +1697,15 @@ exec "$@"
       if (!runtime->unit.empty()) {
         // A broker restart or slow account operation is not evidence that
         // this session exited. Tear down only after a confirmed inactive reply.
-        const bool active = platf::session_broker::query_active(runtime->client_uuid).value_or(true);
-        return active && !runtime->stopping.load();
+        std::optional<bool> active;
+        if (!broker_budget) {
+          active = platf::session_broker::query_active(runtime->client_uuid);
+        } else if (*broker_budget > 0ms) {
+          const auto asked = std::chrono::steady_clock::now();
+          active = platf::session_broker::query_active(runtime->client_uuid, *broker_budget);
+          *broker_budget -= std::chrono::ceil<std::chrono::milliseconds>(std::chrono::steady_clock::now() - asked);
+        }
+        return active.value_or(true) && !runtime->stopping.load();
       }
       std::lock_guard<std::mutex> lock(runtime->process_mutex);
       return !runtime->stopping.load() && runtime->process.valid() && runtime->process.running();
@@ -3572,7 +3585,11 @@ exec "$@"
     // same runtime afterwards are erased.
     //
     // The control thread calls this for every message it receives, and asking
-    // can take milliseconds, so "running" holds for a second.
+    // can take milliseconds, so "running" holds for a second. No client gets
+    // its input through while it waits here, and a wait longer than the ping
+    // timeout ends healthy streams. A broker that hangs is therefore given up
+    // on quickly and asked less often; its sessions count as running until it
+    // says otherwise.
     std::vector<std::shared_ptr<isolated_runtime_t>> runtimes;
     {
       std::lock_guard<std::mutex> lock(isolated_runtimes_mutex);
@@ -3581,15 +3598,16 @@ exec "$@"
           runtimes.push_back(runtime);
         }
       }
-      if (!runtimes.empty() && isolated_running_confirmed && std::chrono::steady_clock::now() - *isolated_running_confirmed < 1s) {
+      if (!runtimes.empty() && isolated_running_until && std::chrono::steady_clock::now() < *isolated_running_until) {
         return true;
       }
     }
 
     bool isolated_running = false;
+    std::chrono::milliseconds broker_budget = 250ms;
     std::vector<std::shared_ptr<isolated_runtime_t>> stopped;
     for (const auto &runtime : runtimes) {
-      if (isolated_runtime_running(runtime)) {
+      if (isolated_runtime_running(runtime, &broker_budget)) {
         isolated_running = true;
       } else {
         stopped.push_back(runtime);
@@ -3604,9 +3622,9 @@ exec "$@"
           isolated_runtimes.erase(it);
         }
       }
-      isolated_running_confirmed.reset();
+      isolated_running_until.reset();
       if (isolated_running && stopped.empty()) {
-        isolated_running_confirmed = std::chrono::steady_clock::now();
+        isolated_running_until = std::chrono::steady_clock::now() + (broker_budget > 0ms ? 1s : 5s);
       }
     }
     for (const auto &runtime : stopped) {

@@ -45,8 +45,8 @@ namespace platf::session_broker {
      * whole, which is what lets START carry a command and an environment
      * without either being split on whitespace.
      */
-    std::optional<std::string> ask(const std::string &request) {
-      auto result = detail::exchange(socket_path(), request, detail::request_timeout(request));
+    std::optional<std::string> ask(const std::string &request, std::optional<std::chrono::milliseconds> timeout = std::nullopt) {
+      auto result = detail::exchange(socket_path(), request, timeout.value_or(detail::request_timeout(request)));
       if (!result.reply) {
         BOOST_LOG(warning) << "[session-broker] " << result.error;
       }
@@ -212,11 +212,11 @@ namespace platf::session_broker {
     return parts[1];
   }
 
-  std::optional<bool> query_active(const std::string &client_uuid) {
+  std::optional<bool> query_active(const std::string &client_uuid, std::optional<std::chrono::milliseconds> timeout) {
     if (!valid_client_id(client_uuid)) {
       return false;
     }
-    const auto reply = ask("STATUS " + client_uuid + "\n");
+    const auto reply = ask("STATUS " + client_uuid + "\n", timeout);
     if (reply && reply->starts_with("ERR notfound ")) {
       return false;
     }
