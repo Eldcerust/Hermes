@@ -268,10 +268,11 @@ same 0.8.1-1.fc44 0.8.1-1.fc44
 EOF
 
 # The commit in a nightly's version does not order builds: --yes must update to
-# one that sorts lower, and apt must be told to accept it.
+# one that sorts lower, and apt must be told to accept it. The time in newer ones
+# does order them.
 while read -r expected first second; do
-  if same_version_builds "$first" "$second"; then result=yes; else result=no; fi
-  [ "$result" = "$expected" ] || { echo "FAIL: same_version_builds $first $second: $result" >&2; exit 1; }
+  if unordered_builds "$first" "$second"; then result=yes; else result=no; fi
+  [ "$result" = "$expected" ] || { echo "FAIL: unordered_builds $first $second: $result" >&2; exit 1; }
 done <<'EOF'
 yes 0.8.1+733a73f-1 0.8.1+18f9c58-1
 yes 0.8.1+733a73f-1.fc45 0.8.1+18f9c58-1.fc44
@@ -280,7 +281,9 @@ no 0.8.1+18f9c58-1 0.8.1+18f9c58-1
 no 0.9.0+733a73f-1 0.8.1+18f9c58-1
 no 0.8.1-1 0.8.1+18f9c58-1
 yes 0.8.1+20261224105536.3220e5b-1 0.8.1+fc9c58a-1
-yes 0.8.1+20261224105536.3220e5b-1 0.8.1+20261225105536.18f9c58-1
+yes 0.8.1+fc9c58a-1 0.8.1+20261224105536.3220e5b-1
+no 0.8.1+20261224105536.3220e5b-1 0.8.1+20261225105536.18f9c58-1
+no 0.8.1+20261225105536.18f9c58-1 0.8.1+20261224105536.3220e5b-1
 no 0.8.1+20261201.rc1.733a73f 0.8.1+18f9c58
 EOF
 for scenario in update install stable newer-version; do
@@ -305,6 +308,96 @@ for scenario in update install; do
 done
 [ ! -e "$workdir/nightly-stable" ]
 [ ! -e "$workdir/nightly-newer-version" ]
+
+# Running the installer again, or updating, does not replace Hermes with an older
+# build unasked, on any package manager. "no" and --yes keep it and the run goes
+# on, "yes" copies the configuration and installs. $older gets the question, a
+# line for the copy and the command of the package manager.
+older="$workdir/older"
+older_build() {
+  local run=$1 system=$2 answer=$3 stage=$4 have=$5 offered=$6 status
+  rm -f "$older"
+  # Not in a condition: that would turn off "set -e" inside, which main() has.
+  set +e
+  (
+    set -e
+    distro=$system distro_version=44 CHANNEL=$stage updated_hermes=0
+    case "$system" in
+      arch) offered="hermes-streaming-$offered-1-x86_64.pkg.tar.zst" ;;
+      fedora) offered="hermes-$offered-1.fc44.x86_64.rpm" ;;
+      ubuntu) offered="hermes_${offered}_ubuntu44_amd64.deb" ;;
+    esac
+    if [ "$answer" = --yes ]; then
+      ASSUME_YES=1
+    else
+      ask() { printf '%s [%s]\n' "$1" "$2" >> "$older"; [ "$answer" = y ]; }
+    fi
+    installed_package_version() { echo "$have"; }
+    dpkg-query() { printf '%s' "${dpkg_state:-installed}"; }
+    release_assets() { echo "https://example.invalid/${offered/+/%2B}"; }
+    download() { echo package > "$2"; }
+    backup_config_for_update() { echo backup >> "$older"; }
+    as_root() { printf '%s\n' "${*//"$workdir/"/}" >> "$older"; }
+    "$run"
+  ) > "$older.output" 2>&1
+  status=$?
+  set -e
+  [ "$status" = 0 ] || { echo "FAIL: $*: exit $status" >&2; cat "$older.output" >&2; exit 1; }
+}
+older_did() {
+  [ "$(cat "$older" 2>/dev/null || true)" = "$1" ] && return 0
+  printf 'FAIL: older build, expected:\n%s\ngot:\n' "$1" >&2
+  cat "$older" "$older.output" >&2
+  exit 1
+}
+newer_nightly=0.8.1+20261227120000.1234567
+older_nightly=0.8.1+20261226005222.7daf26d
+while read -r system command; do
+  case "$system" in arch) suffix=-1 ;; fedora) suffix=-1.fc44 ;; ubuntu) suffix="" ;; esac
+  for run in install_hermes update_hermes; do
+    for stage in release nightly; do
+      offered=$older_nightly
+      [ "$stage" = nightly ] || offered=0.8.1
+      question="Explicitly downgrade Hermes $newer_nightly$suffix to $offered$suffix? [n]"
+      older_build "$run" "$system" --yes "$stage" "$newer_nightly$suffix" "$offered"
+      older_did ''
+      grep -Fq "Installed: Hermes $newer_nightly$suffix" "$older.output"
+      grep -Fq "Available: Hermes $offered$suffix ($stage)" "$older.output"
+      older_build "$run" "$system" n "$stage" "$newer_nightly$suffix" "$offered"
+      older_did "$question"
+      older_build "$run" "$system" y "$stage" "$newer_nightly$suffix" "$offered"
+      older_did "$question
+backup
+${command//VERSION/$offered}"
+    done
+  done
+  # Not a downgrade: the first stable release after the nightly, the same
+  # version again, and a nightly that cannot be put in order.
+  older_build install_hermes "$system" --yes release "$older_nightly$suffix" 0.8.2
+  command=${command/ --allow-downgrades/}
+  older_did "${command//VERSION/0.8.2}"
+  older_build install_hermes "$system" --yes release "0.8.1$suffix" 0.8.1
+  older_did "${command//VERSION/0.8.1}"
+  older_build install_hermes "$system" --yes nightly "0.8.1+fc9c58a$suffix" "$older_nightly"
+  grep -Fq "$older_nightly" "$older"
+done <<'EOF'
+arch pacman -U --noconfirm hermes-streaming-VERSION-1-x86_64.pkg.tar.zst
+fedora dnf install -y hermes-VERSION-1.fc44.x86_64.rpm
+ubuntu apt-get install -y --allow-downgrades hermes_VERSION_ubuntu44_amd64.deb
+EOF
+# A nightly that was removed, but not purged, is no longer installed.
+dpkg_state=config-files older_build install_hermes ubuntu --yes release "$newer_nightly" 0.8.1
+older_did 'apt-get install -y hermes_0.8.1_ubuntu44_amd64.deb'
+# A configuration that could not be copied is not reported as copied.
+(
+  config_file() { echo "$script"; }
+  mktemp() { return 1; }
+  if backup_config_for_update > "$older.output" 2>&1; then
+    echo "FAIL: a failed copy of the configuration went unnoticed" >&2
+    exit 1
+  fi
+  ! grep -Fq Preserved "$older.output"
+)
 
 # The check whether a package fits must accept the same downgrade.
 (
