@@ -2059,7 +2059,7 @@ exec "$@"
       initVDisplayDriver();
     }
     if (vDisplayDriverStatus != VDISPLAY::DRIVER_STATUS::OK) {
-      BOOST_LOG(error) << "[VDISPLAY/Hermes-KMS] Cannot allocate a session output because the driver is unavailable.";
+      BOOST_LOG(error) << "[VDISPLAY] Cannot allocate a session output because no virtual display is available.";
       return 503;
     }
 
@@ -2127,7 +2127,7 @@ exec "$@"
     }
     if (!isolated_session &&
         !VDISPLAY::activateVirtualDisplayOutput(display_name)) {
-      BOOST_LOG(error) << "[VDISPLAY/Hermes-KMS] The compositor did not activate session output "
+      BOOST_LOG(error) << "[VDISPLAY] The compositor did not activate session output "
                        << display_name << "; removing it instead of capturing another monitor.";
       VDISPLAY::removeVirtualDisplay(launch_session->display_guid);
       return 503;
@@ -2154,10 +2154,10 @@ exec "$@"
       launch_session->display_name.clear();
       return 503;
     }
-    BOOST_LOG(info) << "[VDISPLAY/Hermes-KMS] Experimental session-scoped output "
+    BOOST_LOG(info) << "[VDISPLAY] Experimental session-scoped output "
                     << display_name << " assigned to client " << launch_session->device_name;
     if (config::video.isolated_virtual_display_option) {
-      BOOST_LOG(warning) << "[VDISPLAY/Hermes-KMS] Host exclusive-display mode does not apply to "
+      BOOST_LOG(warning) << "[VDISPLAY] Host exclusive-display mode does not apply to "
                             "experimental session-scoped outputs; physical and other client "
                             "sessions remain active.";
     }
