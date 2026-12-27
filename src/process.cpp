@@ -300,6 +300,9 @@ namespace proc {
 
     std::mutex isolated_runtimes_mutex;
     std::unordered_map<uint32_t, std::shared_ptr<isolated_runtime_t>> isolated_runtimes;
+    // When any_running() last found every isolated runtime running. Guarded by
+    // isolated_runtimes_mutex.
+    std::optional<std::chrono::steady_clock::time_point> isolated_running_confirmed;
     std::unordered_map<std::string, std::shared_ptr<std::atomic_bool>>
       isolated_launching_clients;
 
@@ -3557,6 +3560,9 @@ exec "$@"
     // it, behind a timeout. The runtimes are snapshotted under the lock, the
     // lock is dropped for the ask, and only entries that still map to the
     // same runtime afterwards are erased.
+    //
+    // The control thread calls this for every message it receives, and asking
+    // can take milliseconds, so "running" holds for a second.
     std::vector<std::shared_ptr<isolated_runtime_t>> runtimes;
     {
       std::lock_guard<std::mutex> lock(isolated_runtimes_mutex);
@@ -3564,6 +3570,9 @@ exec "$@"
         if (runtime) {
           runtimes.push_back(runtime);
         }
+      }
+      if (!runtimes.empty() && isolated_running_confirmed && std::chrono::steady_clock::now() - *isolated_running_confirmed < 1s) {
+        return true;
       }
     }
 
@@ -3584,6 +3593,10 @@ exec "$@"
         if (it != isolated_runtimes.end() && it->second == runtime) {
           isolated_runtimes.erase(it);
         }
+      }
+      isolated_running_confirmed.reset();
+      if (isolated_running && stopped.empty()) {
+        isolated_running_confirmed = std::chrono::steady_clock::now();
       }
     }
     for (const auto &runtime : stopped) {
