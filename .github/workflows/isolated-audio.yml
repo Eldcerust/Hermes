@@ -6,6 +6,7 @@ on:
     paths:
       - 'src/platform/linux/session_audio.*'
       - 'src/platform/linux/audio.cpp'
+      - 'src/audio.*'
       - 'src/platform/common.h'
       - 'src/config.h'
       - 'src/utility.h'
@@ -18,6 +19,7 @@ on:
     paths:
       - 'src/platform/linux/session_audio.*'
       - 'src/platform/linux/audio.cpp'
+      - 'src/audio.*'
       - 'src/platform/common.h'
       - 'src/config.h'
       - 'src/utility.h'
@@ -46,7 +48,7 @@ jobs:
         run: |
           pacman -Syu --noconfirm
           pacman -S --noconfirm --needed base-devel git boost gtest nlohmann-json \
-            ffmpeg libpulse libpipewire pipewire pipewire-pulse wireplumber
+            ffmpeg libpulse opus libpipewire pipewire pipewire-pulse wireplumber
       - uses: actions/checkout@v7.0.1
       - name: Initialize only the platform header dependency
         run: |
@@ -60,11 +62,11 @@ jobs:
           g++ -std=c++26 -O0 -g -DBOOST_LOG_DYN_LINK \
             -DHERMES_SESSION_AUDIO_STANDALONE=1 -I . -I third-party \
             $(pkg-config --cflags libpipewire-0.3) \
-            src/platform/linux/audio.cpp src/platform/linux/session_audio.cpp \
+            src/audio.cpp src/platform/linux/audio.cpp src/platform/linux/session_audio.cpp \
             tests/consumers/linux_session_broker_test_logging.cpp \
             tests/unit/platform/test_session_audio.cpp \
             -lgtest_main -lgtest -lboost_log -lboost_thread -lboost_filesystem \
-            -lboost_regex -lboost_chrono -lboost_atomic -lpulse -lpulse-simple \
+            -lboost_regex -lboost_chrono -lboost_atomic -lpulse -lpulse-simple -lopus \
             $(pkg-config --libs libpipewire-0.3) -pthread \
             -o target/isolated-audio/test_session_audio
       - name: Test real concurrent graphs, resumed capture and startup failure
