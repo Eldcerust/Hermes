@@ -1193,6 +1193,7 @@ namespace config {
         }
         if (apply_flags(line + 1)) {
           logging::print_help(*argv);
+          lifetime::mark_failed();
           return -1;
         }
       } else {
@@ -1205,6 +1206,7 @@ namespace config {
           TUPLE_EL(var, 1, parse_option(line, line_end));
           if (!var) {
             logging::print_help(*argv);
+            lifetime::mark_failed();
             return -1;
           }
 
@@ -1251,6 +1253,7 @@ namespace config {
     }
 
     if (!config_loaded) {
+      lifetime::mark_failed();
       return -1;
     }
 
