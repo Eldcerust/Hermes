@@ -5,6 +5,7 @@
  */
 #pragma once
 
+#include <chrono>
 #include <optional>
 #include <string>
 #include <sys/types.h>
@@ -104,8 +105,11 @@ namespace platf::session_broker {
    *
    * Lifecycle monitoring should use this query and preserve a live session on
    * nullopt. The bool active() wrapper retains its older false-on-error contract.
+   * @param client_uuid The client whose session is asked about.
+   * @param timeout How long to wait for the answer, for callers that cannot
+   *                afford the usual limit. No answer in time gives nullopt.
    */
-  std::optional<bool> query_active(const std::string &client_uuid);
+  std::optional<bool> query_active(const std::string &client_uuid, std::optional<std::chrono::milliseconds> timeout = std::nullopt);
 
   /**
    * @brief Stop the client's session unit. Stopping one that is already gone

@@ -16,6 +16,7 @@
   #include <sys/un.h>
   #include <thread>
   #include <unistd.h>
+  #include <vector>
 
 namespace proc {
   void seed_isolated_runtime_for_test(uint32_t id, const std::string &client_uuid);
@@ -119,9 +120,11 @@ namespace {
     }
 
     // Answers every request with the current state and counts them.
+    // While `hangs` is set, a request is read but never answered.
     void serve(const std::function<void()> &body) {
       std::atomic_bool done {false};
       auto broker = std::async(std::launch::async, [&]() {
+        std::vector<int> unanswered;
         while (!done) {
           pollfd ready {listener, POLLIN, 0};
           if (poll(&ready, 1, 20) != 1) {
@@ -134,8 +137,15 @@ namespace {
           char buffer[1024];
           while (read(peer, buffer, sizeof(buffer)) > 0) {}
           ++requests;
+          if (hangs) {
+            unanswered.push_back(peer);
+            continue;
+          }
           const std::string reply = std::string {"OK "} + (active ? "active" : "inactive") + " hermes-session-01.service\n";
           send(peer, reply.data(), reply.size(), MSG_NOSIGNAL);
+          close(peer);
+        }
+        for (const int peer : unanswered) {
           close(peer);
         }
       });
@@ -153,6 +163,7 @@ namespace {
 
     std::atomic_int requests {0};
     std::atomic_bool active {true};
+    std::atomic_bool hangs {false};
     static constexpr uint32_t id = 0xfffffff0;
     int listener = -1;
     std::filesystem::path directory;
@@ -222,6 +233,50 @@ namespace {
       forget_last_answer();
       EXPECT_TRUE(proc::proc.any_running());
       EXPECT_EQ(requests, before + 1);
+    });
+  }
+
+  // The control thread serves every client and calls any_running() on each pass.
+  TEST_F(IsolatedRuntimeConcurrencyTest, AnyRunningGivesUpOnAHangingBrokerAndKeepsTheSession) {
+    forget_last_answer();
+    hangs = true;
+    serve([&]() {
+      const auto start = std::chrono::steady_clock::now();
+      for (int i = 0; i < 100; ++i) {
+        EXPECT_TRUE(proc::proc.any_running());
+      }
+      EXPECT_LT(std::chrono::steady_clock::now() - start, 3s);
+      EXPECT_EQ(requests, 1);
+      EXPECT_TRUE(proc::proc.isolated_client_present("abcd-1234"));
+    });
+  }
+
+  TEST_F(IsolatedRuntimeConcurrencyTest, SessionsShareTheTimeAHangingBrokerGets) {
+    constexpr uint32_t other = id + 1;
+    forget_last_answer();
+    proc::seed_isolated_runtime_for_test(other, "abcd-5678");
+    hangs = true;
+    serve([&]() {
+      EXPECT_TRUE(proc::proc.any_running());
+      EXPECT_EQ(requests, 1);
+      EXPECT_TRUE(proc::proc.isolated_client_present("abcd-1234"));
+      EXPECT_TRUE(proc::proc.isolated_client_present("abcd-5678"));
+    });
+    proc::erase_isolated_runtime_for_test(other);
+  }
+
+  TEST_F(IsolatedRuntimeConcurrencyTest, AnyRunningNoticesASessionThatEndedWhileTheBrokerHung) {
+    forget_last_answer();
+    hangs = true;
+    serve([&]() {
+      EXPECT_TRUE(proc::proc.any_running());
+      active = false;
+      hangs = false;
+      const auto deadline = std::chrono::steady_clock::now() + 10s;
+      while (proc::proc.any_running() && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(50ms);
+      }
+      EXPECT_FALSE(proc::proc.isolated_client_present("abcd-1234"));
     });
   }
 
