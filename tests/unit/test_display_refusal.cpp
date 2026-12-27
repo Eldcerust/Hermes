@@ -4,8 +4,12 @@
  */
 #include "../tests_common.h"
 
+#include <atomic>
+#include <chrono>
 #include <src/display_refusal.h>
+#include <thread>
 
+using namespace std::literals;
 using platf::display_refusal_t;
 
 TEST(DisplayRefusal, ADisplayThatIsNotReadyIsRetriedQuicklyWithoutAReport) {
@@ -72,4 +76,27 @@ TEST(DisplayRefusal, ADisplayThatStopsBeingReadyIsRetriedQuicklyAgain) {
   refusal.refuse("wide colours");
   EXPECT_FALSE(refusal.report());
   EXPECT_EQ(refusal.delay(), display_refusal_t::REFUSED_DELAY);
+}
+
+TEST(DisplayRefusal, ThePauseBetweenAttemptsEndsWithTheStream) {
+  std::atomic<bool> running = true;
+  std::jthread closing {[&]() {
+    std::this_thread::sleep_for(50ms);
+    running = false;
+  }};
+  const auto start = std::chrono::steady_clock::now();
+  EXPECT_FALSE(platf::pause_between_attempts(60s, [&]() {
+    return running.load();
+  }));
+  EXPECT_LT(std::chrono::steady_clock::now() - start, 30s);
+}
+
+TEST(DisplayRefusal, ThePauseBetweenAttemptsIsKeptWhileTheStreamRuns) {
+  for (const auto &keep_trying : {std::function<bool()> {}, std::function<bool()> {[]() {
+                                    return true;
+                                  }}}) {
+    const auto start = std::chrono::steady_clock::now();
+    EXPECT_TRUE(platf::pause_between_attempts(60ms, keep_trying));
+    EXPECT_GE(std::chrono::steady_clock::now() - start, 60ms);
+  }
 }

@@ -1331,7 +1331,7 @@ namespace video {
   // Scoped to encoder probes that use a synthetic image.
   bool probe_without_display = false;
 
-  void reset_display(std::shared_ptr<platf::display_t> &disp, const platf::mem_type_e &type, const std::string &display_name, const config_t &config, platf::display_refusal_t *refusal = nullptr) {
+  void reset_display(std::shared_ptr<platf::display_t> &disp, const platf::mem_type_e &type, const std::string &display_name, const config_t &config, platf::display_refusal_t *refusal = nullptr, const std::function<bool()> &keep_trying = {}) {
     if (probe_without_display && config.encoder_probe) {
       disp = platf::encoder_probe_display(type, config);
       return;
@@ -1354,7 +1354,9 @@ namespace video {
       }
 
       // The capture code depends on us to sleep between failures
-      std::this_thread::sleep_for(refusal ? refusal->delay() : platf::display_refusal_t::NOT_READY_DELAY);
+      if (!platf::pause_between_attempts(refusal ? refusal->delay() : platf::display_refusal_t::NOT_READY_DELAY, keep_trying)) {
+        return;
+      }
     }
   }
 
@@ -1707,12 +1709,17 @@ namespace video {
                 // Process any pending display switch with the new list of displays
                 if (switch_display_event->peek()) {
                   display_p = std::clamp(*switch_display_event->pop(), 0, (int) display_names.size() - 1);
+                  refusal = {};
                 }
                 capture_display_name = display_names[display_p];
               }
 
-              // reset_display() will sleep between retries
-              reset_display(disp, encoder.platform_formats->dev_type, capture_display_name, capture_ctxs.front().config, &refusal);
+              // reset_display() will sleep between retries, but not once every stream here is over
+              // or the user has picked another display. Nothing above takes that pick for a
+              // session's own display, so there it must not end the sleep.
+              reset_display(disp, encoder.platform_formats->dev_type, capture_display_name, capture_ctxs.front().config, &refusal, [&]() {
+                return capture_ctx_queue->running() && (session_scoped_display || !switch_display_event->peek());
+              });
               if (disp) {
                 if (!session_scoped_display) {
                   proc::proc.display_name = capture_display_name;

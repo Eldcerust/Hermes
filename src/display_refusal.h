@@ -5,8 +5,11 @@
 #pragma once
 
 // standard includes
+#include <algorithm>
 #include <chrono>
+#include <functional>
 #include <string>
+#include <thread>
 #include <utility>
 
 namespace platf {
@@ -71,4 +74,25 @@ namespace platf {
     int times = 0;
     bool refused_now = false;
   };
+
+  /**
+   * @brief Pause between two attempts to open a display, unless the stream ends.
+   * @param pause How long to wait.
+   * @param keep_trying Returns false once nobody needs the display any more. May be empty.
+   * @return False when @p keep_trying ended the pause.
+   */
+  inline bool pause_between_attempts(std::chrono::milliseconds pause, const std::function<bool()> &keep_trying) {
+    constexpr std::chrono::steady_clock::duration step = std::chrono::milliseconds {20};
+    const auto end = std::chrono::steady_clock::now() + pause;
+    for (;;) {
+      if (keep_trying && !keep_trying()) {
+        return false;
+      }
+      const auto left = end - std::chrono::steady_clock::now();
+      if (left <= left.zero()) {
+        return true;
+      }
+      std::this_thread::sleep_for(std::min(step, left));
+    }
+  }
 }  // namespace platf
