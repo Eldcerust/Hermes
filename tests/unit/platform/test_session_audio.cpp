@@ -24,6 +24,7 @@
   #include <sys/un.h>
   #include <thread>
   #include <unistd.h>
+  #include <utility>
 
 namespace {
   namespace fs = std::filesystem;
@@ -626,6 +627,41 @@ namespace {
         EXPECT_EQ(output_becomes(*host, "sink-host"), "sink-host");
       }
     }
+  }
+
+  TEST_F(SessionAudioLiveTest, AMissingConfiguredSinkDoesNotMoveTheHostsSoundAtEveryTry) {
+    auto host = start_host();
+    ASSERT_TRUE(host);
+    setenv("PULSE_SERVER", host->pulse_server().c_str(), 1);
+    const auto virtual_sink = [&]() {
+      for (const auto &sink : query(*host, "list", "sinks")) {
+        if (sink.at("name") == "sink-sunshine-stereo") {
+          return sink.at("index").get<int>();
+        }
+      }
+      return -1;
+    };
+
+    const auto configured = std::exchange(config::audio.sink, "sink-late");
+    auto packets = mail::man->queue<::audio::packet_t>(mail::audio_packets);
+    auto session = std::make_shared<safe::mail_raw_t>();
+    auto stream = std::async(std::launch::async, [&] {
+      ::audio::capture(session, {.packetDuration = 5, .channels = 2, .mask = 0x3}, nullptr);
+    });
+    EXPECT_FALSE(packets->pop(1s));
+    const auto before = virtual_sink();
+    EXPECT_GE(before, 0);
+    EXPECT_EQ(output_becomes(*host, "sink-sunshine-stereo"), "sink-sunshine-stereo");
+
+    auto control = host_control(*host);
+    EXPECT_TRUE(control && control->create_session_sink("sink-late", platf::speaker::map_stereo, 2));
+    EXPECT_TRUE(packets->pop(8s));
+    EXPECT_EQ(virtual_sink(), before);
+
+    session->event<bool>(mail::shutdown)->raise(true);
+    stream.get();
+    config::audio.sink = configured;
+    EXPECT_EQ(output_becomes(*host, "sink-host"), "sink-host");
   }
 
   TEST_F(SessionAudioLiveTest, ARestartWithoutASessionManagerDoesNotHoldUpTheStream) {

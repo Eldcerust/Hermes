@@ -257,14 +257,18 @@ namespace audio {
         return;
       }
 
-      BOOST_LOG(error) << "Unable to initialize audio capture. The stream will not have audio until the sound server answers."sv;
+      BOOST_LOG(error) << "Unable to initialize audio capture. The stream will not have audio until it can be recorded."sv;
       init_failure_fg.disable();
 
       // Soon enough for a server that restarts or starts with the desktop, and
       // seldom on a host that has none.
       for (auto wait = 5s; !mic; wait = std::min(wait * 2, 30s)) {
-        // The next try reads the host's default sink again.
-        ref = audio_ctx_ref_t {};
+        // The next try reads the host's default sink again if it was not known.
+        // Otherwise keep the virtual sinks: dropping them moves the host's sound
+        // back and forth at every try when only the configured sink is missing.
+        if (!ref || ref->sink.host.empty() || ref->sink.host == "@DEFAULT_SINK@"sv) {
+          ref = audio_ctx_ref_t {};
+        }
         if (shutdown_event->view(wait)) {
           return;
         }
