@@ -58,6 +58,9 @@ namespace platf {
   constexpr auto answer_limit = 2s;
   constexpr auto open_limit = 4s;
 
+  // How long a sink of the host may stay away after the sound server restarted.
+  constexpr auto sinks_back_limit = 10s;
+
   /// A recording like pa_simple's, which has no time limit: a sound server that
   /// hangs would keep the thread that reads from it for good.
   struct mic_attr_t: public mic_t {
@@ -305,6 +308,9 @@ namespace platf {
       std::mutex reconnect_mutex;
       bool reconnected = false;
 
+      /// When a recording first found the restarted server with a default sink.
+      std::optional<std::chrono::steady_clock::time_point> default_back;
+
       struct {
         std::uint32_t stereo = PA_INVALID_INDEX;
         std::uint32_t surround51 = PA_INVALID_INDEX;
@@ -458,6 +464,7 @@ namespace platf {
 
         BOOST_LOG(info) << "Connecting to the sound server again"sv;
         reconnected = true;
+        default_back.reset();
         index = {};
         // Bounded, as the end of a session waits for this.
         if (!connect() && events->view(answer_limit) == ready && sink_info() && (sink.empty() || !set_default_sink(sink))) {
@@ -796,6 +803,10 @@ namespace platf {
         if (reconnected && get_default_sink_name() == "@DEFAULT_SINK@"sv) {
           return nullptr;
         }
+        const auto now = std::chrono::steady_clock::now();
+        if (!default_back) {
+          default_back = now;
+        }
 
         // Sink choice priority:
         // 1. Config sink
@@ -810,13 +821,19 @@ namespace platf {
         }
         if (sink_name.empty()) {
           // A restarted server may name another default until all sinks are back.
-          if (!reconnected || default_sink.empty()) {
+          // One that stays away, like an unplugged headset, is not waited for.
+          if (!reconnected || default_sink.empty() || now - *default_back >= sinks_back_limit) {
             default_sink = get_default_sink_name();
           }
           sink_name = default_sink;
         }
 
-        return ::platf::microphone(mapping, channels, sample_rate, frame_size, get_monitor_name(sink_name), nullptr, capture_e::reinit);
+        const auto monitor = get_monitor_name(sink_name);
+        if (monitor.empty()) {
+          BOOST_LOG(warning) << "The sound server has no sink ["sv << sink_name << "] to record"sv;
+          return nullptr;
+        }
+        return ::platf::microphone(mapping, channels, sample_rate, frame_size, monitor, nullptr, capture_e::reinit);
       }
 
       std::unique_ptr<mic_t> microphone_from(const std::string &sink, const std::uint8_t *mapping, int channels, std::uint32_t sample_rate, std::uint32_t frame_size) override {
@@ -841,6 +858,7 @@ namespace platf {
           return elsewhere;
         }
 
+        std::string recorded_default;
         {
           // Asked every few seconds of a stream, so the connection is back soon
           // after the server hung, and the end of the stream finds it in place.
@@ -848,6 +866,8 @@ namespace platf {
           if (!reconnect(requested_sink)) {
             return elsewhere;
           }
+          // Another one than sink if that did not come back.
+          recorded_default = default_sink;
         }
 
         std::map<std::uint32_t, std::string> sink_names;
@@ -876,7 +896,7 @@ namespace platf {
             return;
           }
           const auto target = sink_names.find(info->sink);
-          if (info->corked || target == sink_names.end() || target->second == sink) {
+          if (info->corked || target == sink_names.end() || target->second == sink || target->second == recorded_default) {
             return;
           }
           const char *application = pa_proplist_gets(info->proplist, PA_PROP_APPLICATION_NAME);
