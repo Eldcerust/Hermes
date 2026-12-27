@@ -1592,7 +1592,7 @@ std::string get_local_ip_for_gateway() {
 
 #ifdef HERMES_BUILD_DRM
   std::vector<std::string> kms_display_names(mem_type_e hwdevice_type);
-  std::shared_ptr<display_t> kms_display(mem_type_e hwdevice_type, const std::string &display_name, const video::config_t &config);
+  std::shared_ptr<display_t> kms_display(mem_type_e hwdevice_type, const std::string &display_name, const video::config_t &config, display_refusal_t *refusal = nullptr);
 
   bool verify_kms() {
     if (!kms_display_names(mem_type_e::unknown).empty()) {
@@ -1683,7 +1683,7 @@ std::string get_local_ip_for_gateway() {
     return true;
   }
 
-  std::shared_ptr<display_t> display(mem_type_e hwdevice_type, const std::string &display_name, const video::config_t &config) {
+  std::shared_ptr<display_t> display(mem_type_e hwdevice_type, const std::string &display_name, const video::config_t &config, display_refusal_t *refusal) {
     if (!config.kwin_wayland_socket.empty() || !config.kwin_pipewire_socket.empty()) {
       if (config.kwin_wayland_socket.empty() || config.kwin_pipewire_socket.empty()) {
         BOOST_LOG(error) << "Incomplete private KWin endpoint; refusing host capture";
@@ -1699,7 +1699,7 @@ std::string get_local_ip_for_gateway() {
     if (hwdevice_type == mem_type_e::vulkan) {
 #ifdef HERMES_BUILD_DRM
       if (VDISPLAY::isHermesKmsDisplay(display_name)) {
-        return kms_display(hwdevice_type, display_name, config);
+        return kms_display(hwdevice_type, display_name, config, refusal);
       }
 #endif
       if (config.encoder_probe && display_name.empty()) {
@@ -1736,8 +1736,10 @@ std::string get_local_ip_for_gateway() {
         return wl_display(hwdevice_type, display_name, config);
       }
 #endif
-      BOOST_LOG(info) << "Screencasting Hermes-KMS virtual display with KMS"sv;
-      return kms_display(hwdevice_type, display_name, config);
+      if (!refusal || !refusal->lasting()) {
+        BOOST_LOG(info) << "Screencasting Hermes-KMS virtual display with KMS"sv;
+      }
+      return kms_display(hwdevice_type, display_name, config, refusal);
     }
     if (VDISPLAY::isEvdiDisplay(display_name)) {
       BOOST_LOG(info) << "Screencasting EVDI virtual display with KMS"sv;

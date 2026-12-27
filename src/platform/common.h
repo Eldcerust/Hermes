@@ -11,6 +11,7 @@
 #include <functional>
 #include <mutex>
 #include <string>
+#include <string_view>
 
 // lib includes
 #include <boost/core/noncopyable.hpp>
@@ -21,6 +22,7 @@
 
 // local includes
 #include "src/config.h"
+#include "src/display_refusal.h"
 #include "src/hevc_dolby_vision.h"
 #include "src/logging.h"
 #include "src/thread_safe.h"
@@ -552,6 +554,14 @@ namespace platf {
       return false;
     }
 
+    /**
+     * @brief Why an HDR client can't get HDR from this display while it is in HDR.
+     * @details The stream is then converted to SDR. Empty when HDR works.
+     */
+    virtual std::string_view hdr_stream_refusal() {
+      return {};
+    }
+
     virtual bool get_hdr_metadata(SS_HDR_METADATA &metadata) {
       std::memset(&metadata, 0, sizeof(metadata));
       return false;
@@ -704,9 +714,11 @@ namespace platf {
    * If you require to use this parameter in a separate thread, make a copy of it.
    * @param display_name The name of the monitor that SHOULD be displayed
    * @param config Stream configuration
+   * @param refusal Set when the display is there but can't be captured as it is
+   * set up. Without it, the reason is logged.
    * @return The display_t instance based on hwdevice_type.
    */
-  std::shared_ptr<display_t> display(mem_type_e hwdevice_type, const std::string &display_name, const video::config_t &config);
+  std::shared_ptr<display_t> display(mem_type_e hwdevice_type, const std::string &display_name, const video::config_t &config, display_refusal_t *refusal = nullptr);
 
   /**
    * @brief A display with no screen behind it, for validating encoders.

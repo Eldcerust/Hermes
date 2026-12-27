@@ -40,6 +40,7 @@
 #include "misc.h"
 #include "pyrowave.h"
 #include "src/config.h"
+#include "src/display_refusal.h"
 #include "src/logging.h"
 #include "src/platform/common.h"
 #include "src/round_robin.h"
@@ -667,6 +668,20 @@ namespace platf {
       return fourcc == DRM_FORMAT_XRGB2101010 || fourcc == DRM_FORMAT_ARGB2101010 ||
              fourcc == DRM_FORMAT_XBGR2101010 || fourcc == DRM_FORMAT_ABGR2101010;
     }
+
+    /// Refuse a Hermes-KMS display for the way it is set up. Always -1.
+    int refuse_display(display_refusal_t *refusal, std::string reason) {
+      if (refusal) {
+        refusal->refuse(std::move(reason));
+      } else {
+        BOOST_LOG(error) << reason;
+      }
+      return -1;
+    }
+
+    constexpr auto bt2020_sdr_refusal =
+      "The Hermes-KMS display uses a wide color gamut (BT.2020) without HDR, which Hermes can't convert. "
+      "Turn wide color gamut off for this display, or HDR on.";
 
     /**
      * An HDR (PQ) output scanned out in 8 bits per channel still streams as
@@ -2528,6 +2543,14 @@ namespace platf {
         return source_color.pq();
       }
 
+      std::string_view hdr_stream_refusal() override {
+        if (mem_type == mem_type_e::vulkan && !hermes_ten_bit_format(source_fourcc)) {
+          return "Vulkan Video needs a 10-bit picture for HDR, and the compositor draws this display in 8 bits. "
+                 "On Plasma, turn on \"10-bit HDR desktop on Hermes-KMS\" in Hermes and log in again"sv;
+        }
+        return {};
+      }
+
       bool get_hdr_metadata(SS_HDR_METADATA &metadata) override {
         return source_color.copy_hdr_metadata(metadata);
       }
@@ -2543,9 +2566,11 @@ namespace platf {
         }
       }
 
-      int init(const std::string &display_name, const ::video::config_t &config) {
+      int init(const std::string &display_name, const ::video::config_t &config, display_refusal_t *refusal) {
         probe_only = config.encoder_probe;
-        BOOST_LOG(info) << "Hermes-KMS zero-copy capture path selected for ["sv << display_name << ']';
+        if (!refusal || !refusal->lasting()) {
+          BOOST_LOG(info) << "Hermes-KMS zero-copy capture path selected for ["sv << display_name << ']';
+        }
 
         hermes_fd = VDISPLAY::hermesKmsOpenCapture(display_name);
         if (hermes_fd < 0) {
@@ -2563,10 +2588,12 @@ namespace platf {
           return -1;
         }
         if (source_color.known() && source_color.colorspace == VDISPLAY::hermes_kms::colorspace_bt2020_rgb && !source_color.pq()) {
-          BOOST_LOG(error) << "Hermes-KMS: BT.2020 SDR capture requires a matching SDR colour conversion path.";
-          return -1;
+          return refuse_display(refusal, bt2020_sdr_refusal);
         }
-        warn_if_eight_bit_hdr(source_color.pq(), source_fourcc, config.encoder_probe);
+        if (mem_type != mem_type_e::vulkan) {
+          // Vulkan Video streams it in SDR instead: hdr_stream_refusal().
+          warn_if_eight_bit_hdr(source_color.pq(), source_fourcc, config.encoder_probe);
+        }
 
         width = img_width = w;
         height = img_height = h;
@@ -2576,12 +2603,11 @@ namespace platf {
         layout_generation = VDISPLAY::displayLayoutGeneration();
 
         if (mem_type == mem_type_e::vulkan) {
-          // HDR needs a 10-bit scanout. SDR doesn't, in a 10-bit stream either.
-          const bool hdr_stream = source_color.pq() && config.accepts_hdr();
-          if (!source_color.known() || !vulkan::rgb_input_t::supports_format(source_fourcc) ||
-              (hdr_stream && !hermes_ten_bit_format(source_fourcc))) {
-            BOOST_LOG(error) << "Vulkan Video needs a supported packed RGB Hermes-KMS scanout with atomic color state."sv;
-            return -1;
+          if (!source_color.known()) {
+            return refuse_display(refusal, "Vulkan Video needs a Hermes-KMS driver that reports each frame's colours. Update Hermes-KMS or use another encoder.");
+          }
+          if (!vulkan::rgb_input_t::supports_format(source_fourcc)) {
+            return refuse_display(refusal, "Vulkan Video can't read the Hermes-KMS display's picture format, " + hermes_fourcc_name(source_fourcc) + '.');
           }
           BOOST_LOG(info) << "Hermes-KMS Vulkan DMA-BUF capture ready: "sv << w << 'x' << h;
           return 0;
@@ -2881,9 +2907,11 @@ namespace platf {
         }
       }
 
-      int init(const std::string &display_name, const ::video::config_t &config) {
+      int init(const std::string &display_name, const ::video::config_t &config, display_refusal_t *refusal) {
         probe_only = config.encoder_probe;
-        BOOST_LOG(info) << "Hermes-KMS CPU-copy capture path selected for ["sv << display_name << ']';
+        if (!refusal || !refusal->lasting()) {
+          BOOST_LOG(info) << "Hermes-KMS CPU-copy capture path selected for ["sv << display_name << ']';
+        }
 
         hermes_fd = VDISPLAY::hermesKmsOpenCapture(display_name);
         if (hermes_fd < 0) {
@@ -2902,12 +2930,10 @@ namespace platf {
         }
         // NVENC's converter and PyroWave's on the GPU turn PQ into SDR for such a client.
         if (source_color.pq() && !config.accepts_hdr() && !config.encoder_probe && mem_type != mem_type_e::cuda) {
-          BOOST_LOG(error) << "Hermes-KMS output is HDR but the client requested SDR. Disable HDR on this KDE output or enable HDR in the client.";
-          return -1;
+          return refuse_display(refusal, "Hermes-KMS output is HDR but the client requested SDR. Disable HDR on this KDE output or enable HDR in the client.");
         }
         if (source_color.known() && source_color.colorspace == VDISPLAY::hermes_kms::colorspace_bt2020_rgb && !source_color.pq()) {
-          BOOST_LOG(error) << "Hermes-KMS: BT.2020 SDR capture requires a matching SDR colour conversion path.";
-          return -1;
+          return refuse_display(refusal, bt2020_sdr_refusal);
         }
         warn_if_eight_bit_hdr(source_color.pq(), source_fourcc, config.encoder_probe);
 
@@ -2922,9 +2948,7 @@ namespace platf {
         }
 
         if (!hermes_cpu_copy_format(source_fourcc)) {
-          BOOST_LOG(error) << "Hermes-KMS CPU capture: scanout format "sv << hermes_fourcc_name(source_fourcc)
-                           << " is not supported; the compositor must scan out XRGB8888, ARGB8888 or packed 10-bit RGB."sv;
-          return -1;
+          return refuse_display(refusal, "Hermes-KMS CPU capture: scanout format " + hermes_fourcc_name(source_fourcc) + " is not supported; the compositor must scan out XRGB8888, ARGB8888 or packed 10-bit RGB.");
         }
 
         width = img_width = w;
@@ -3271,7 +3295,7 @@ namespace platf {
     return img;
   }
 
-  std::shared_ptr<display_t> kms_display(mem_type_e hwdevice_type, const std::string &display_name, const ::video::config_t &config) {
+  std::shared_ptr<display_t> kms_display(mem_type_e hwdevice_type, const std::string &display_name, const ::video::config_t &config, display_refusal_t *refusal) {
     const bool hermes_kms_display = VDISPLAY::isHermesKmsDisplay(display_name);
     if (VDISPLAY::isEvdiDisplay(display_name)) {
       auto display = std::make_shared<kms::display_evdi_t>(hwdevice_type);
@@ -3304,18 +3328,22 @@ namespace platf {
       }
       if (hwdevice_type == mem_type_e::cuda || (hwdevice_type == mem_type_e::vaapi && forced_cpu_copy)) {
         auto disp = std::make_shared<kms::display_hermes_ram_t>(hwdevice_type);
-        if (!disp->init(display_name, config)) {
+        if (!disp->init(display_name, config, refusal)) {
           return disp;
         }
-        BOOST_LOG(error) << "Hermes-KMS CPU-copy capture failed; refusing physical-display fallback."sv;
+        if (!refusal || !refusal->refused()) {
+          BOOST_LOG(error) << "Hermes-KMS CPU-copy capture failed; refusing physical-display fallback."sv;
+        }
         return nullptr;
       }
 
       auto disp = std::make_shared<kms::display_hermes_vram_t>(hwdevice_type);
-      if (!disp->init(display_name, config)) {
+      if (!disp->init(display_name, config, refusal)) {
         return disp;
       }
-      BOOST_LOG(error) << "Hermes-KMS zero-copy capture failed; refusing physical-display fallback."sv;
+      if (!refusal || !refusal->refused()) {
+        BOOST_LOG(error) << "Hermes-KMS zero-copy capture failed; refusing physical-display fallback."sv;
+      }
       return nullptr;
     }
 

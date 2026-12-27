@@ -42,7 +42,7 @@ namespace video {
 
     /* See video::config_t declaration for details */
 
-    BOOST_LOG(info) << "Client dynamicRange: " << config.dynamicRange << ", Display is HDR: " << hdr_display << (config.force_sdr ? ", the app is set to SDR" : "");
+    BOOST_LOG(info) << "Client dynamicRange: " << config.dynamicRange << ", Display is HDR: " << hdr_display << (config.force_sdr ? ", the stream is set to SDR" : "");
 
     if (config.accepts_hdr() && hdr_display) {
       // Rec. 2020 with ST 2084 perceptual quantizer

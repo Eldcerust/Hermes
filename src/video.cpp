@@ -1331,7 +1331,7 @@ namespace video {
   // Scoped to encoder probes that use a synthetic image.
   bool probe_without_display = false;
 
-  void reset_display(std::shared_ptr<platf::display_t> &disp, const platf::mem_type_e &type, const std::string &display_name, const config_t &config) {
+  void reset_display(std::shared_ptr<platf::display_t> &disp, const platf::mem_type_e &type, const std::string &display_name, const config_t &config, platf::display_refusal_t *refusal = nullptr, const std::function<bool()> &keep_trying = {}) {
     if (probe_without_display && config.encoder_probe) {
       disp = platf::encoder_probe_display(type, config);
       return;
@@ -1339,13 +1339,24 @@ namespace video {
     // We try this twice, in case we still get an error on reinitialization
     for (int x = 0; x < 2; ++x) {
       disp.reset();
-      disp = platf::display(type, display_name, config);
+      if (refusal) {
+        refusal->begin_attempt();
+      }
+      disp = platf::display(type, display_name, config, refusal);
       if (disp) {
+        if (refusal && refusal->lasting()) {
+          BOOST_LOG(info) << "The display can be streamed again."sv;
+        }
         break;
+      }
+      if (refusal && refusal->report()) {
+        BOOST_LOG(error) << refusal->reason() << " The client's picture stands still until this changes; Hermes keeps trying."sv;
       }
 
       // The capture code depends on us to sleep between failures
-      std::this_thread::sleep_for(200ms);
+      if (!platf::pause_between_attempts(refusal ? refusal->delay() : platf::display_refusal_t::NOT_READY_DELAY, keep_trying)) {
+        return;
+      }
     }
   }
 
@@ -1681,6 +1692,7 @@ namespace video {
               std::this_thread::sleep_for(20ms);
             }
 
+            platf::display_refusal_t refusal;
             while (capture_ctx_queue->running()) {
               // Release the display before reenumerating displays, since some capture backends
               // only support a single display session per device/application.
@@ -1697,12 +1709,17 @@ namespace video {
                 // Process any pending display switch with the new list of displays
                 if (switch_display_event->peek()) {
                   display_p = std::clamp(*switch_display_event->pop(), 0, (int) display_names.size() - 1);
+                  refusal = {};
                 }
                 capture_display_name = display_names[display_p];
               }
 
-              // reset_display() will sleep between retries
-              reset_display(disp, encoder.platform_formats->dev_type, capture_display_name, capture_ctxs.front().config);
+              // reset_display() will sleep between retries, but not once every stream here is over
+              // or the user has picked another display. Nothing above takes that pick for a
+              // session's own display, so there it must not end the sleep.
+              reset_display(disp, encoder.platform_formats->dev_type, capture_display_name, capture_ctxs.front().config, &refusal, [&]() {
+                return capture_ctx_queue->running() && (session_scoped_display || !switch_display_event->peek());
+              });
               if (disp) {
                 if (!session_scoped_display) {
                   proc::proc.display_name = capture_display_name;
@@ -3014,10 +3031,21 @@ namespace video {
     }
   }
 
-  std::unique_ptr<platf::encode_device_t> make_encode_device(platf::display_t &disp, const encoder_t &encoder, const config_t &config) {
+  std::unique_ptr<platf::encode_device_t> make_encode_device(platf::display_t &disp, const encoder_t &encoder, const config_t &client_config) {
     std::unique_ptr<platf::encode_device_t> result;
 
     const bool display_hdr = disp.is_hdr();
+    auto config = client_config;
+    if (display_hdr && config.accepts_hdr()) {
+      if (const auto refusal = disp.hdr_stream_refusal(); !refusal.empty()) {
+        // As for an app set to SDR: the stream keeps its bit depth, so this
+        // also works when HDR is turned on during it.
+        config.force_sdr = true;
+        if (!config.encoder_probe) {
+          BOOST_LOG(warning) << "Streaming this HDR display in SDR: "sv << refusal << '.';
+        }
+      }
+    }
     auto colorspace = colorspace_from_client_config(config, display_hdr);
 
     platf::pix_fmt_e pix_fmt;
@@ -3143,6 +3171,7 @@ namespace video {
       synced_session_ctxs.emplace_back(std::make_unique<sync_session_ctx_t>(std::move(*ctx)));
     }
 
+    platf::display_refusal_t refusal;
     while (encode_session_ctx_queue.running()) {
       // Refresh display names since a display removal might have caused the reinitialization
       const auto streamed_display = display_p >= 0 && display_p < (int) display_names.size() ? display_names[display_p] : std::string {};
@@ -3158,7 +3187,7 @@ namespace video {
       }
 
       // reset_display() will sleep between retries
-      reset_display(disp, encoder.platform_formats->dev_type, display_names[display_p], synced_session_ctxs.front()->config);
+      reset_display(disp, encoder.platform_formats->dev_type, display_names[display_p], synced_session_ctxs.front()->config, &refusal);
       if (disp) {
         break;
       }
@@ -3935,16 +3964,17 @@ namespace video {
     using namespace std::literals;
     frame_not_ready = false;
     platf::note_vaapi_encode_gpu(-1);
+    if (client_hdr_requested && disp.is_hdr()) {
+      if (const auto refusal = disp.hdr_stream_refusal(); !refusal.empty()) {
+        // A running stream goes on in SDR. A launch can still choose.
+        failure = refusal;
+        return capture_readiness_status_e::retry_sdr;
+      }
+    }
     auto encode_device = make_encode_device(disp, encoder, config);
     if (!encode_device) {
       failure = "The " + std::string {encoder.name} + " encoder cannot take frames from " + label;
       return capture_readiness_status_e::failed;
-    }
-    const auto *avcodec_device = dynamic_cast<const platf::avcodec_encode_device_t *>(encode_device.get());
-    if (encoder.name == vulkan.name && client_hdr_requested && disp.is_hdr() && avcodec_device &&
-        !supports_vulkan_hdr_input(avcodec_device->host_input_format)) {
-      failure = "Vulkan Video HDR requires an active 10-bit PQ Hermes-KMS scanout";
-      return capture_readiness_status_e::retry_sdr;
     }
     auto session = make_encode_session(&disp, encoder, config, disp.width, disp.height, std::move(encode_device));
     if (!session) {

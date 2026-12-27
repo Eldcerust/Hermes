@@ -3230,7 +3230,8 @@ encoder probe.
 
 Start with SDR.
 Experimental HDR10 requires an active full-range 10-bit PQ scanout and
-HEVC Main10 or AV1 10-bit encode support. Separate cursor planes, scaling, HDR10+ and
+HEVC Main10 or AV1 10-bit encode support. If HDR is turned on during a stream
+and the scanout is 8-bit, the stream goes on in SDR. Separate cursor planes, scaling, HDR10+ and
 Dolby Vision are outside the Vulkan beta. A client can use its ordinary
 hardware decoder, such as Android MediaCodec. Client frame pacing works
 independently of the host encoder.

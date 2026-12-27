@@ -178,6 +178,7 @@ namespace {
   struct hdr_display_t: platf::display_t {
     bool hdr {true};
     bool supported {true};
+    std::string_view refusal;
     std::vector<float> peaks;
 
     platf::capture_e capture(const push_captured_image_cb_t &, const pull_free_image_cb_t &, bool *) override {
@@ -194,6 +195,10 @@ namespace {
 
     bool is_hdr() override {
       return hdr;
+    }
+
+    std::string_view hdr_stream_refusal() override {
+      return refusal;
     }
 
     bool get_hdr_metadata(SS_HDR_METADATA &metadata) override {
@@ -240,6 +245,23 @@ TEST(SdrToneMap, AnEncoderThatCannotConvertStillStreams) {
   hdr_display_t display;
   display.supported = false;
   EXPECT_TRUE(video::make_encode_device(display, video::software, stream_config(0)));
+}
+
+// An HDR client on Vulkan Video, when HDR is turned on in 8 bits during the stream.
+TEST(SdrToneMap, AnHdrClientGetsSdrWhenItsEncoderCannotTakeTheHdrPicture) {
+  hdr_display_t display;
+  display.refusal = "8-bit picture";
+  const auto device = video::make_encode_device(display, video::software, stream_config(1));
+  ASSERT_TRUE(device);
+  EXPECT_EQ(device->colorspace.colorspace, video::colorspace_e::rec709);
+  EXPECT_EQ(device->colorspace.bit_depth, 10u);
+  EXPECT_EQ(display.peaks, std::vector<float> {600});
+
+  // Nothing to convert once HDR is off again.
+  display.hdr = false;
+  display.peaks.clear();
+  ASSERT_TRUE(video::make_encode_device(display, video::software, stream_config(1)));
+  EXPECT_TRUE(display.peaks.empty());
 }
 
 TEST(SdrToneMap, PeakIsTheBrighterValueOrAFallback) {
