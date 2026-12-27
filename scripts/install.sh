@@ -994,13 +994,15 @@ candidate_relation() {
   fi
 }
 
-# Two builds of the same version differ only in the commit after the "+". That
-# says nothing about which one is newer, but package managers sort by it.
-same_version_builds() {
-  local build='^([^+]+)[+]([0-9]{14}[.])?[0-9a-f]{7,40}(-.*)?$' version
+# Two builds of the same version differ only in what follows the "+": the time of
+# the commit and its name. Older builds have only the name, which says nothing
+# about which one is newer, but package managers sort by it.
+unordered_builds() {
+  local build='^([^+]+)[+]([0-9]{14}[.])?[0-9a-f]{7,40}(-.*)?$' version time
   [ "$1" != "$2" ] && [[ "$1" =~ $build ]] || return 1
-  version=${BASH_REMATCH[1]}
-  [[ "$2" =~ $build ]] && [ "${BASH_REMATCH[1]}" = "$version" ]
+  version=${BASH_REMATCH[1]} time=${BASH_REMATCH[2]}
+  [[ "$2" =~ $build ]] && [ "${BASH_REMATCH[1]}" = "$version" ] || return 1
+  [ -z "$time" ] || [ -z "${BASH_REMATCH[2]}" ]
 }
 
 # apt refuses a package it sorts below the installed one unless it is told to.
@@ -1015,8 +1017,8 @@ backup_config_for_update() {
   file=$(config_file)
   [ -f "$file" ] || return 0
   [ ! -L "$file" ] || { warn "Refusing symlinked Hermes configuration: $file"; return 1; }
-  backup=$(mktemp "${file}.bak.XXXXXXXX")
-  cp -p -- "$file" "$backup"
+  backup=$(mktemp "${file}.bak.XXXXXXXX") || return 1
+  cp -p -- "$file" "$backup" || return 1
   config_backed_up=1
   ok "Preserved Hermes configuration at $backup"
 }
@@ -1369,7 +1371,7 @@ preflight() {
 
 install_hermes() {
   step "Hermes"
-  local tag=latest assets url installed
+  local tag=latest assets url installed candidate downgrade=0
   [ "$CHANNEL" = nightly ] && tag=nightly
   info "Looking for the ${CHANNEL} package in ${HERMES_REPO}..."
   # A failed lookup (offline, rate limited) is not a missing package, so it
@@ -1391,11 +1393,32 @@ install_hermes() {
     [ -n "$url" ] || die "no Hermes package for $(system_name) in the releases at https://github.com/${HERMES_REPO}/releases."
   fi
   installed=$(installed_package_version "$(hermes_package_name)" || true)
-  if [ "$CHANNEL" = nightly ] && same_version_builds "$installed" "$(hermes_asset_version "$url")"; then
-    allow_hermes_downgrade
+  # dpkg still names the version of a package that was removed but not purged.
+  if [ "$distro" = ubuntu ] &&
+    [ "$(dpkg-query -W -f='${db:Status-Status}' hermes 2>/dev/null)" = config-files ]; then
+    installed=""
+  fi
+  if [ -n "$installed" ]; then
+    candidate=$(hermes_asset_version "$url") || die "Could not parse candidate Hermes version."
+    if [ "$(candidate_relation "$installed" "$candidate")" = older ]; then
+      # As in an update, another nightly is not a downgrade unless its time says so.
+      if [ "$CHANNEL" != nightly ] || ! unordered_builds "$installed" "$candidate"; then
+        show_versions "Hermes $installed" "Hermes $candidate ($CHANNEL)"
+        warn "The selected $CHANNEL build is older than the installed package."
+        if ! ask "Explicitly downgrade Hermes $installed to $candidate?" n; then
+          ok "Keeping Hermes $installed."
+          return 0
+        fi
+        downgrade=1
+      fi
+      allow_hermes_downgrade
+    fi
   fi
   fetch_hermes_package "$assets" ||
     die "none of the published Hermes packages can be installed on $(system_name); nothing was installed."
+  if [ "$downgrade" = 1 ]; then
+    backup_config_for_update || warn "Going on without a copy of the configuration."
+  fi
   if ! install_local_package ${hermes_apt_flags[@]+"${hermes_apt_flags[@]}"} "$hermes_file"; then
     keep_hermes_after_error "$(hermes_asset_version "$hermes_file")"
   fi
@@ -2456,8 +2479,9 @@ update_hermes() {
   relation=$(candidate_relation "$installed" "$candidate")
   if [ "$relation" = older ]; then
     allow_hermes_downgrade
-    # The nightly is always the latest main, so another build is an update.
-    if [ "$CHANNEL" = nightly ] && same_version_builds "$installed" "$candidate"; then
+    # The nightly is always the latest main, so another build is an update,
+    # unless the times in both versions say that it is an older one.
+    if [ "$CHANNEL" = nightly ] && unordered_builds "$installed" "$candidate"; then
       relation=newer
     fi
   fi
