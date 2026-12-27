@@ -148,7 +148,8 @@ namespace VDISPLAY::card_broker {
           BOOST_LOG(error) << "[VDISPLAY/card-broker] Timed out sending " << request << " to the broker.";
           return std::nullopt;
         }
-        const ssize_t count = ::write(fd, line.data() + offset, line.size() - offset);
+        // A broker that stops mid-request must not raise SIGPIPE here.
+        const ssize_t count = ::send(fd, line.data() + offset, line.size() - offset, MSG_NOSIGNAL);
         if (count <= 0) {
           BOOST_LOG(error) << "[VDISPLAY/card-broker] Could not send " << request << ": "
                            << std::strerror(errno);

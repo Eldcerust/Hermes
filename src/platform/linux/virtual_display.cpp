@@ -625,7 +625,8 @@ namespace VDISPLAY {
 
       size_t written = 0;
       while (written < command.size()) {
-        const ssize_t n = write(fd, command.data() + written, command.size() - written);
+        // Hyprland may close the connection first; that must not raise SIGPIPE.
+        const ssize_t n = ::send(fd, command.data() + written, command.size() - written, MSG_NOSIGNAL);
         if (n <= 0) {
           if (n < 0 && errno == EINTR) {
             continue;
