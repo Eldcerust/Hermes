@@ -10,9 +10,18 @@
 boost::log::sources::severity_logger<int> verbose, debug, info, warning, error, fatal;
 
 #ifdef HERMES_SESSION_AUDIO_STANDALONE
+  #include "src/globals.h"
+  #include "src/platform/common.h"
+
 // The audio-only executable uses production capture/server code without the
-// host's config loader. No runtime configuration is needed for private graphs.
+// host's config loader. These are the defaults a stream has.
 namespace config {
-  audio_t audio {};
+  audio_t audio {.stream = true, .auto_capture = true};
 }
+
+safe::mail_t mail::man = std::make_shared<safe::mail_raw_t>();
+
+namespace platf {
+  void adjust_thread_priority(thread_priority_e) {}
+}  // namespace platf
 #endif

@@ -13,7 +13,6 @@
 #include <boost/regex.hpp>
 #include <pulse/error.h>
 #include <pulse/pulseaudio.h>
-#include <pulse/simple.h>
 
 // local includes
 #include "src/config.h"
@@ -53,20 +52,112 @@ namespace platf {
     return result;
   }
 
+  // How long the sound server may take to answer a request, and to accept a
+  // connection or a recording. The end of a stream waits for these, and Hermes
+  // takes a stream that needs 10 s to end for hung and ends itself.
+  constexpr auto answer_limit = 2s;
+  constexpr auto open_limit = 4s;
+
+  /// A recording like pa_simple's, which has no time limit: a sound server that
+  /// hangs would keep the thread that reads from it for good.
   struct mic_attr_t: public mic_t {
-    util::safe_ptr<pa_simple, pa_simple_free> mic;
+    util::safe_ptr<pa_mainloop, pa_mainloop_free> loop;
+    util::safe_ptr<pa_context, pa_context_unref> ctx;
+    util::safe_ptr<pa_stream, pa_stream_unref> stream;
+    /// The part of the current fragment that was not read yet.
+    const std::uint8_t *fragment = nullptr;
+    std::size_t fragment_left = 0;
     /// What sample() returns once the recording is lost.
     capture_e lost = capture_e::error;
 
+    ~mic_attr_t() override {
+      if (ctx) {
+        pa_context_disconnect(ctx.get());
+      }
+    }
+
+    /// Handle what the server sent, or wait for that. False once the time is up.
+    bool wait_until(std::chrono::steady_clock::time_point deadline) {
+      const auto left = std::chrono::duration_cast<std::chrono::microseconds>(deadline - std::chrono::steady_clock::now()).count();
+      return left > 0 && pa_mainloop_prepare(loop.get(), static_cast<int>(left)) >= 0 && pa_mainloop_poll(loop.get()) >= 0 && pa_mainloop_dispatch(loop.get()) >= 0;
+    }
+
+    /// @return 0, or a PulseAudio error code.
+    int open(const char *server, const char *source, const pa_sample_spec &ss, const pa_channel_map &map, const pa_buffer_attr &attr) {
+      const auto deadline = std::chrono::steady_clock::now() + open_limit;
+      if (!*source) {
+        return PA_ERR_INVALID;
+      }
+      loop.reset(pa_mainloop_new());
+      if (!loop) {
+        return PA_ERR_INTERNAL;
+      }
+      ctx.reset(pa_context_new(pa_mainloop_get_api(loop.get()), "sunshine"));
+      if (!ctx) {
+        return PA_ERR_INTERNAL;
+      }
+      if (pa_context_connect(ctx.get(), server, PA_CONTEXT_NOFLAGS, nullptr) < 0) {
+        return pa_context_errno(ctx.get());
+      }
+      for (auto state = pa_context_get_state(ctx.get()); state != PA_CONTEXT_READY; state = pa_context_get_state(ctx.get())) {
+        if (!PA_CONTEXT_IS_GOOD(state)) {
+          return pa_context_errno(ctx.get());
+        }
+        if (!wait_until(deadline)) {
+          return PA_ERR_TIMEOUT;
+        }
+      }
+
+      stream.reset(pa_stream_new(ctx.get(), "sunshine-record", &ss, &map));
+      if (!stream || pa_stream_connect_record(stream.get(), source, &attr, PA_STREAM_ADJUST_LATENCY) < 0) {
+        return pa_context_errno(ctx.get());
+      }
+      for (auto state = pa_stream_get_state(stream.get()); state != PA_STREAM_READY; state = pa_stream_get_state(stream.get())) {
+        if (!PA_STREAM_IS_GOOD(state)) {
+          return pa_context_errno(ctx.get());
+        }
+        if (!wait_until(deadline)) {
+          return PA_ERR_TIMEOUT;
+        }
+      }
+      return 0;
+    }
+
     capture_e sample(std::vector<float> &sample_buf) override {
-      auto sample_size = sample_buf.size();
+      // Only a server that hangs sends nothing for this long.
+      const auto deadline = std::chrono::steady_clock::now() + 1s;
+      auto buf = reinterpret_cast<std::uint8_t *>(sample_buf.data());
+      auto wanted = sample_buf.size() * sizeof(float);
+      while (wanted) {
+        if (!fragment_left) {
+          const void *data;
+          if (pa_stream_peek(stream.get(), &data, &fragment_left) < 0) {
+            BOOST_LOG(error) << "Couldn't read from the sound server: "sv << pa_strerror(pa_context_errno(ctx.get()));
+            return lost;
+          }
+          if (!fragment_left) {
+            if (!wait_until(deadline)) {
+              return capture_e::timeout;
+            }
+            continue;
+          }
+          if (!data) {
+            // A hole in the recording.
+            pa_stream_drop(stream.get());
+            fragment_left = 0;
+            continue;
+          }
+          fragment = static_cast<const std::uint8_t *>(data);
+        }
 
-      auto buf = sample_buf.data();
-      int status;
-      if (pa_simple_read(mic.get(), buf, sample_size * sizeof(float), &status)) {
-        BOOST_LOG(error) << "pa_simple_read() failed: "sv << pa_strerror(status);
-
-        return lost;
+        const auto size = std::min(wanted, fragment_left);
+        buf = std::copy_n(fragment, size, buf);
+        fragment += size;
+        wanted -= size;
+        fragment_left -= size;
+        if (!fragment_left) {
+          pa_stream_drop(stream.get());
+        }
       }
 
       return capture_e::ok;
@@ -103,15 +194,8 @@ namespace platf {
       .fragsize = uint32_t(frame_size * channels * sizeof(float))
     };
 
-    int status;
-
-    mic->mic.reset(
-      pa_simple_new(server, "sunshine", pa_stream_direction_t::PA_STREAM_RECORD, source_name.c_str(), "sunshine-record", &ss, &pa_map, &pa_attr, &status)
-    );
-
-    if (!mic->mic) {
-      auto err_str = pa_strerror(status);
-      BOOST_LOG(error) << "pa_simple_new() failed: "sv << err_str;
+    if (const int status = mic->open(server, source_name.c_str(), ss, pa_map, pa_attr)) {
+      BOOST_LOG(error) << "Couldn't record from the sound server: "sv << pa_strerror(status);
       return nullptr;
     }
 
@@ -274,6 +358,25 @@ namespace platf {
         return true;
       }
 
+      /**
+       * Wait for the answer to an operation that issue() started. A server that
+       * does not give it in time hangs: disconnecting cancels the operation and
+       * makes the next ones fail at once, rather than wait as well, until
+       * reconnect().
+       */
+      int answer(const safe::alarm_t<int> &alarm) {
+        if (!alarm->wait_for(answer_limit)) {
+          lock_t lock {loop.get()};
+          // Still pending under the lock, so it belongs to this connection.
+          if (!alarm->wait_for(0s)) {
+            BOOST_LOG(warning) << "The sound server does not answer"sv;
+            pa_context_disconnect(ctx.get());
+          }
+        }
+        alarm->wait();
+        return *alarm->status();
+      }
+
       int context_errno() {
         lock_t lock {loop.get()};
         return pa_context_errno(ctx.get());
@@ -316,8 +419,8 @@ namespace platf {
         running = true;
 
         // Left in place for the destructor, which waits for the end.
-        auto event = events->view();
-        if (event == failed) {
+        if (events->view(open_limit) != ready) {
+          BOOST_LOG(error) << "Couldn't connect to the sound server"sv;
           return -1;
         }
 
@@ -357,7 +460,7 @@ namespace platf {
         reconnected = true;
         index = {};
         // Bounded, as the end of a session waits for this.
-        if (!connect() && events->view(2s) == ready && sink_info() && (sink.empty() || !set_default_sink(sink))) {
+        if (!connect() && events->view(answer_limit) == ready && sink_info() && (sink.empty() || !set_default_sink(sink))) {
           return true;
         }
 
@@ -377,8 +480,7 @@ namespace platf {
           return static_cast<int>(PA_INVALID_INDEX);
         }
 
-        alarm->wait();
-        return *alarm->status();
+        return answer(alarm);
       }
 
       int unload_null(std::uint32_t i) {
@@ -396,9 +498,7 @@ namespace platf {
           return -1;
         }
 
-        alarm->wait();
-
-        if (*alarm->status()) {
+        if (answer(alarm)) {
           BOOST_LOG(error) << "Couldn't unload null-sink with index ["sv << i << "]: "sv << pa_strerror(context_errno());
           return -1;
         }
@@ -442,8 +542,7 @@ namespace platf {
           return PA_INVALID_INDEX;
         }
 
-        alarm->wait();
-        return *alarm->status() ? PA_INVALID_INDEX : module_index;
+        return answer(alarm) ? PA_INVALID_INDEX : module_index;
       }
 
       /**
@@ -483,11 +582,15 @@ namespace platf {
           return false;
         }
 
-        alarm->wait();
-        return *alarm->status() ? false : found;
+        return answer(alarm) ? false : found;
       }
 
       bool create_session_sink(const std::string &name, const std::uint8_t *mapping, int channels) override {
+        std::lock_guard lock {reconnect_mutex};
+        if (!reconnect(requested_sink)) {
+          return false;
+        }
+
         // One that is already there counts as created. A client reconnecting to
         // a session whose sink outlived it should be given that sink back
         // rather than a second one under a name that is already taken.
@@ -508,6 +611,11 @@ namespace platf {
       }
 
       void remove_session_sink(const std::string &name) override {
+        std::lock_guard lock {reconnect_mutex};
+        if (!reconnect(requested_sink)) {
+          return;
+        }
+
         const auto module = find_sink_module(name);
         if (module == PA_INVALID_INDEX) {
           return;
@@ -567,9 +675,7 @@ namespace platf {
           return std::nullopt;
         }
 
-        alarm->wait();
-
-        if (*alarm->status()) {
+        if (answer(alarm)) {
           return std::nullopt;
         }
 
@@ -637,7 +743,7 @@ namespace platf {
         if (!server_op) {
           return sink_name;
         }
-        alarm->wait();
+        answer(alarm);
         // No need to check status. If it failed just return default name.
         return sink_name;
       }
@@ -672,7 +778,7 @@ namespace platf {
           return monitor_name;
         }
 
-        alarm->wait();
+        answer(alarm);
         // No need to check status. If it failed just return default name.
         BOOST_LOG(info) << "Found default monitor by name: "sv << monitor_name;
         return monitor_name;
@@ -685,8 +791,8 @@ namespace platf {
         }
 
         // PipeWire names no default until its session manager is back. Opening a
-        // recording before that takes 30 seconds to fail and holds up the end of
-        // the session.
+        // recording before that only fails after open_limit and holds up the end
+        // of the session.
         if (reconnected && get_default_sink_name() == "@DEFAULT_SINK@"sv) {
           return nullptr;
         }
@@ -735,6 +841,15 @@ namespace platf {
           return elsewhere;
         }
 
+        {
+          // Asked every few seconds of a stream, so the connection is back soon
+          // after the server hung, and the end of the stream finds it in place.
+          std::lock_guard lock {reconnect_mutex};
+          if (!reconnect(requested_sink)) {
+            return elsewhere;
+          }
+        }
+
         std::map<std::uint32_t, std::string> sink_names;
         {
           auto alarm = safe::make_alarm<int>();
@@ -751,7 +866,7 @@ namespace platf {
           if (!op) {
             return elsewhere;
           }
-          alarm->wait();
+          answer(alarm);
         }
 
         auto alarm = safe::make_alarm<int>();
@@ -773,7 +888,7 @@ namespace platf {
         if (!op) {
           return elsewhere;
         }
-        alarm->wait();
+        answer(alarm);
         return elsewhere;
       }
 
@@ -801,8 +916,7 @@ namespace platf {
           return -1;
         }
 
-        alarm->wait();
-        if (*alarm->status()) {
+        if (answer(alarm)) {
           BOOST_LOG(error) << "Couldn't set default-sink ["sv << sink << "]: "sv << pa_strerror(context_errno());
 
           return -1;
