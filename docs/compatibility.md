@@ -277,7 +277,7 @@ configured backend.
 **Several clients at once, one output each.** With
 `hermes_kms_multi_output` enabled, simultaneous clients do not share one
 headless output on Hyprland: each session is assigned its own session-scoped
-output (`HEADLESS-9`, `HEADLESS-10`, …) in the same host session, so extra
+output (`HERMES-HEADLESS-1`, `HERMES-HEADLESS-2`, …) in the same host session, so extra
 clients joining later behave like extra monitors plugged into the host —
 same seat, same input and audio, workspaces and windows movable between
 outputs, each output removed when its client disconnects. Verified
@@ -490,9 +490,9 @@ needs the `v0.4.0` tag specifically: driver `main` grants only read access to
 the render node, which 0.6.0 opens read-write — see the pairing table in the
 [README](https://github.com/Open-Pantheon/Hermes/blob/e1cbddf53a55578d5d750541219782fa0b29838f/README.md#installing-the-hermes-kms-driver).
 
-Zero-copy capture on AMD/Intel, HDR10, multi-output, independent sessions,
-streaming before login and the driver's capture counters in diagnostics exist
-only on this backend.
+Zero-copy capture on AMD/Intel, HDR10, multi-output (except on Hyprland, which
+makes its own outputs), independent sessions, streaming before login and the
+driver's capture counters in diagnostics exist only on this backend.
 
 ### EVDI (default)
 

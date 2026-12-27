@@ -356,8 +356,8 @@ A virtual display needs a kernel module, installed separately from Hermes:
   fall back to EVDI on its own when Hermes-KMS is selected but unavailable.
 
 Several features exist only on Hermes-KMS: zero-copy capture on AMD/Intel,
-HDR10 on a virtual display, multi-output, independent sessions and streaming
-before login — see
+HDR10 on a virtual display, multi-output (except on Hyprland), independent
+sessions and streaming before login — see
 [What needs Hermes-KMS](https://github.com/Open-Pantheon/Hermes/blob/e1cbddf53a55578d5d750541219782fa0b29838f/README.md#what-needs-hermes-kms).
 
 The Audio/Video settings tab shows a live diagnostic and a step-by-step install

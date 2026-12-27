@@ -6614,7 +6614,8 @@ namespace VDISPLAY {
     // never created.
     const int result = evdi.add_device();
     if (result != 1) {
-      BOOST_LOG(warning) << "[VDISPLAY] No EVDI device is free, and evdi_add_device() failed (returned " << result << ").";
+      BOOST_LOG(warning) << "[VDISPLAY] No EVDI device is free, and evdi_add_device() failed (returned " << result
+                         << "). If another program, such as the driver of a USB dock, uses the EVDI card, load evdi with a higher initial_device_count.";
       return -1;
     }
 

@@ -1422,7 +1422,7 @@ Selects which Linux virtual-display driver Hermes uses for new virtual-display s
 <code>none</code>.
 
 Several features exist only with <code>hermes_kms</code>: zero-copy capture on AMD/Intel,
-HDR10 on a virtual display, <code>hermes_kms_multi_output</code>,
+HDR10 on a virtual display, <code>hermes_kms_multi_output</code> (except on Hyprland),
 <code>hermes_kms_isolated_sessions</code>, streaming before login, and the driver's
 capture counters in diagnostics. It needs Hermes-KMS v0.4.0 or newer; Hermes does not fall
 back to EVDI when it is selected but unavailable.
@@ -1463,16 +1463,16 @@ its output then. Only sessions that ask for a virtual display take
 part; this option never makes a session ask for one.
 
 An output per client can be minted two ways. On a Hermes-KMS device
-it requires UAPI 8 or newer loaded with more than one output, for
+it requires v0.4.0 or newer (UAPI 11) loaded with more than one output, for
 example <code>initial_enabled=0 outputs=2</code>. On Hyprland no
 device is involved at all: the selected backend is Hyprland's own
 headless output whatever backend name is configured, it creates one
 output per request with no fixed pool to exhaust, and each client is
 assigned its own - verified with two Hestia clients connected at
-once, each streaming a different `HEADLESS-n` output of the same
+once, each streaming a different output of the same
 host session. On Hyprland both <code>evdi</code> and
 <code>hermes_kms</code> work, and <code>none</code> opts out as it
-does everywhere else. While multiple host outputs are active,
+does everywhere else. While this option is on, even with one client,
 exclusive mode (<code>isolated_virtual_display_option</code> or an
 app's <code>virtual-display-layout = exclusive</code>) is ignored:
 each client gets its own output, so the physical monitors and other
@@ -1487,6 +1487,15 @@ clients' outputs stay active.
     <tr>
         <td>Example</td>
         <td colSpan={2}>
+
+With a Hermes-KMS device:
+
+```
+virtual_display_backend = hermes_kms
+hermes_kms_multi_output = true
+```
+
+On Hyprland:
 
 ```
 virtual_display_backend = evdi
