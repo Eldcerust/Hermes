@@ -1353,6 +1353,9 @@ namespace VDISPLAY {
   // A legacy driver returns unknown colour state; never infer HDR from fourcc.
   bool hermesKmsCaptureColor(int render_fd, hermes_kms::color_t &color, uint32_t &fourcc);
 
+  /** The fastest refresh rate (in Hz) a new virtual display can have, or 0 for no known limit. */
+  uint32_t maxRefreshHz();
+
   /** Whether the driver behind a capture descriptor reports frame colour (UAPI 14). */
   bool hermesKmsReportsFrameColor(int render_fd);
 

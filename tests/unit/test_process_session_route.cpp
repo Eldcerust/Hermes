@@ -139,6 +139,13 @@ TEST_F(VirtualDisplayMode, HasTheScaleAndTheDoubledRefreshRate) {
   expect(2048, 1152, 120000);
 }
 
+TEST(DoubledRefreshRate, StopsAtTheDriversLimitButNotBelowTheClient) {
+  EXPECT_EQ(proc::doubled_refresh_rate(120000, 240), 240000);
+  EXPECT_EQ(proc::doubled_refresh_rate(144000, 240), 240000);
+  EXPECT_EQ(proc::doubled_refresh_rate(300000, 240), 300000);
+  EXPECT_EQ(proc::doubled_refresh_rate(144000, 0), 288000);
+}
+
 TEST_F(VirtualDisplayMode, IsTheSameWhenTheAppIsResumed) {
   config::video.double_refreshrate = true;
   launch.client_scale_factor = 150;

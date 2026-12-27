@@ -2022,7 +2022,7 @@ Legacy resolution and refresh-rate remapping rules.
   <tbody>
     <tr>
         <td>Description</td>
-        <td colSpan={2}>Double the streamed refresh rate where the client and pipeline support it.</td>
+        <td colSpan={2}>Create virtual displays at twice the refresh rate the client asks for. The streamed frame rate stays the same. With <code>hermes_kms</code>, the display goes no higher than the driver's <code>max_refresh_hz</code> module option (240 Hz by default).</td>
     </tr>
     <tr>
         <td>Default</td>
