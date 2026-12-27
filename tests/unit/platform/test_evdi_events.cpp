@@ -12,11 +12,13 @@
 #include <mutex>
 #include <src/platform/linux/evdi_wait.h>
 #include <src/platform/linux/virtual_display.h>
+#include <src/video.h>
 #include <string>
 #include <string_view>
 #include <sys/eventfd.h>
 #include <thread>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 
 using namespace std::literals;
@@ -26,6 +28,10 @@ namespace VDISPLAY {
   bool remove_evdi_display_for_test(int fd);
   void stop_evdi_events_for_test();
 }  // namespace VDISPLAY
+
+namespace platf {
+  std::shared_ptr<display_t> kms_display(mem_type_e hwdevice_type, const std::string &display_name, const video::config_t &config, display_refusal_t *refusal = nullptr);
+}  // namespace platf
 
 namespace {
   using steady = std::chrono::steady_clock;
@@ -395,6 +401,61 @@ TEST_F(EvdiEvents, ADisplayWhoseFrameStaysOutOfReachAfterACommitIsConnectedAgain
   }));
   std::this_thread::sleep_for(200ms);
   EXPECT_EQ(calls_around("grab_pixels", 0), (std::vector<std::string> {"grab_pixels", "disconnect", "connect"}));
+}
+
+TEST_F(EvdiEvents, ANewSizeGetsABufferOfThatSizeAndANewRateKeepsTheOldOne) {
+  const int fd = event();
+  const auto name = "evdi-test-" + std::to_string(fd);
+  run({fd});
+  const auto old = VDISPLAY::getEvdiBuffer(name);
+  ASSERT_EQ(VDISPLAY::changeDisplaySettings(name.c_str(), 1, 1, 30000), 0);
+  EXPECT_EQ(VDISPLAY::getEvdiBuffer(name), old);
+  EXPECT_FALSE(old->retired());
+
+  ASSERT_EQ(VDISPLAY::changeDisplaySettings(name.c_str(), 4, 2, 30000), 0);
+  const auto buffer = VDISPLAY::getEvdiBuffer(name);
+  EXPECT_EQ(buffer->width(), 4);
+  EXPECT_EQ(buffer->height(), 2);
+  EXPECT_TRUE(old->retired());
+  auto around = calls_around("disconnect", 0);
+  ASSERT_GE(around.size(), 4);
+  around.resize(4);
+  EXPECT_EQ(around, (std::vector<std::string> {"disconnect", "unregister_buffer", "register_buffer", "connect"}));
+
+  ::eventfd_write(fd, 1);
+  EXPECT_TRUE(eventually([&] {
+    return frames(fd) == 1;
+  }));
+  EXPECT_EQ(old->frame_number(), 0);
+}
+
+TEST_F(EvdiEvents, AStreamStartsAgainWhenTheDisplayGetsANewSize) {
+  const int fd = event();
+  const auto name = "evdi-test-" + std::to_string(fd);
+  run({fd});
+  video::config_t config {};
+  config.framerate = 60;
+  const auto display = platf::kms_display(platf::mem_type_e::system, name, config);
+  ASSERT_TRUE(display);
+  EXPECT_EQ(display->width, 1);
+  const auto image = display->alloc_img();
+  const auto end = steady::now() + 5s;
+  bool changed = false;
+  const auto status = display->capture(
+    [&](std::shared_ptr<platf::img_t> &&, bool) {
+      if (!std::exchange(changed, true)) {
+        EXPECT_EQ(VDISPLAY::changeDisplaySettings(name.c_str(), 4, 2, 60000), 0);
+      }
+      return steady::now() < end;
+    },
+    [&](std::shared_ptr<platf::img_t> &out) {
+      out = image;
+      return true;
+    },
+    nullptr
+  );
+  EXPECT_EQ(status, platf::capture_e::reinit);
+  EXPECT_EQ(platf::kms_display(platf::mem_type_e::system, name, config)->width, 4);
 }
 
 TEST(EvdiBuffer, AFrameIsNotCountedWhileAWaiterHoldsTheMutex) {
