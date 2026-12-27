@@ -161,6 +161,18 @@ namespace {
       return current;
     }
 
+    // The default sink has a moment without a name while others are removed.
+    std::string output_becomes(const audio::server_t &server, const std::string &sink) {
+      std::string current;
+      for (const auto deadline = std::chrono::steady_clock::now() + 3s; std::chrono::steady_clock::now() < deadline; std::this_thread::sleep_for(20ms)) {
+        current = query(server, "info").value("default_sink_name", "");
+        if (current == sink) {
+          break;
+        }
+      }
+      return current;
+    }
+
     // The control of the host's sound server that every shared stream uses.
     static std::unique_ptr<platf::audio_control_t> host_control(const audio::server_t &host) {
       setenv("PULSE_SERVER", host.pulse_server().c_str(), 1);
@@ -227,6 +239,19 @@ namespace {
       EXPECT_EQ(getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &size), 0);
       close(fd);
       return peer.pid;
+    }
+
+    void stop_session_manager(const audio::server_t &server) {
+      for (const auto &client : query(server, "list", "clients")) {
+        const auto &props = client.at("properties");
+        if (props.value("application.process.binary", "") == "wireplumber") {
+          kill(std::stoi(props.at("application.process.id").get<std::string>()), SIGKILL);
+        }
+      }
+      for (int i = 0; i < 100 && query(server, "info").at("default_sink_name") != "@DEFAULT_SINK@"; ++i) {
+        std::this_thread::sleep_for(20ms);
+      }
+      ASSERT_EQ(query(server, "info").at("default_sink_name"), "@DEFAULT_SINK@");
     }
 
     std::vector<std::string> sinks(const audio::server_t &server) {
@@ -514,6 +539,95 @@ namespace {
     EXPECT_TRUE(record_host(*control));
   }
 
+  TEST_F(SessionAudioLiveTest, ASinkThatStaysAwayAfterARestartIsNotWaitedForForever) {
+    auto host = start_host();
+    ASSERT_TRUE(host);
+    auto control = host_control(*host);
+    ASSERT_TRUE(control);
+    ASSERT_TRUE(control->sink_info());
+    ASSERT_TRUE(record_host(*control));
+
+    const auto path = fs::path {std::getenv("XDG_RUNTIME_DIR")}.string();
+    host.reset();
+    host = audio::start(path, "sink-other", 2, "source-host");
+    ASSERT_TRUE(host);
+    std::unique_ptr<platf::mic_t> capture;
+    const auto asked = std::chrono::steady_clock::now();
+    while (!(capture = record_host(*control)) && std::chrono::steady_clock::now() - asked < 15s) {
+      std::this_thread::sleep_for(500ms);
+    }
+    EXPECT_GT(std::chrono::steady_clock::now() - asked, 9s);
+    ASSERT_TRUE(capture);
+    const tone_t tone {*host};
+    platf::capture_e result;
+    EXPECT_TRUE(hears_sound(*capture, result));
+    // The client hears it, so it is not reported as playing elsewhere.
+    EXPECT_EQ(control->streams_playing_elsewhere("sink-host"), std::vector<std::string> {});
+  }
+
+  TEST_F(SessionAudioLiveTest, AStreamThatStartsWithoutAServerGetsSoundOnceItIsThere) {
+    for (const bool display_change : {false, true}) {
+      auto host = start_host();
+      ASSERT_TRUE(host);
+      setenv("PULSE_SERVER", host->pulse_server().c_str(), 1);
+      host.reset();
+      if (display_change) {
+        ::audio::hold_host_sink();
+      }
+
+      auto packets = mail::man->queue<::audio::packet_t>(mail::audio_packets);
+      auto session = std::make_shared<safe::mail_raw_t>();
+      auto stream = std::async(std::launch::async, [&] {
+        ::audio::capture(session, {.packetDuration = 5, .channels = 2, .mask = 0x3}, nullptr);
+      });
+      EXPECT_FALSE(packets->pop(1s));
+      host = start_host();
+      EXPECT_TRUE(packets->pop(8s)) << "display change: " << display_change;
+      if (host) {
+        EXPECT_EQ(output_becomes(*host, "sink-sunshine-stereo"), "sink-sunshine-stereo");
+      }
+      session->event<bool>(mail::shutdown)->raise(true);
+      stream.get();
+      ::audio::release_host_sink();
+      if (host) {
+        // The hold is released on a thread of its own.
+        for (int i = 0; i < 100 && sinks(*host).size() > 1; ++i) {
+          std::this_thread::sleep_for(20ms);
+        }
+        EXPECT_EQ(sinks(*host), std::vector<std::string> {"sink-host"});
+        EXPECT_EQ(output_becomes(*host, "sink-host"), "sink-host");
+      }
+    }
+  }
+
+  TEST_F(SessionAudioLiveTest, AStreamThatStartsBeforeTheSessionManagerGetsSoundOnceItIsThere) {
+    for (const bool held : {false, true}) {
+      auto host = start_host();
+      ASSERT_TRUE(host);
+      setenv("PULSE_SERVER", host->pulse_server().c_str(), 1);
+      stop_session_manager(*host);
+      auto context = held ? ::audio::get_audio_ctx_ref() : ::audio::audio_ctx_ref_t {};
+
+      auto packets = mail::man->queue<::audio::packet_t>(mail::audio_packets);
+      auto session = std::make_shared<safe::mail_raw_t>();
+      auto stream = std::async(std::launch::async, [&] {
+        ::audio::capture(session, {.packetDuration = 5, .channels = 2, .mask = 0x3}, nullptr);
+      });
+      EXPECT_FALSE(packets->pop(1s));
+      host.reset();
+      host = start_host();
+      EXPECT_TRUE(packets->pop(8s)) << "held: " << held;
+      if (host) {
+        EXPECT_EQ(output_becomes(*host, "sink-sunshine-stereo"), "sink-sunshine-stereo");
+      }
+      session->event<bool>(mail::shutdown)->raise(true);
+      stream.get();
+      if (host && !held) {
+        EXPECT_EQ(output_becomes(*host, "sink-host"), "sink-host");
+      }
+    }
+  }
+
   TEST_F(SessionAudioLiveTest, ARestartWithoutASessionManagerDoesNotHoldUpTheStream) {
     auto host = start_host();
     ASSERT_TRUE(host);
@@ -524,16 +638,7 @@ namespace {
     host.reset();
     host = start_host();
     ASSERT_TRUE(host);
-    for (const auto &client : query(*host, "list", "clients")) {
-      const auto &props = client.at("properties");
-      if (props.value("application.process.binary", "") == "wireplumber") {
-        kill(std::stoi(props.at("application.process.id").get<std::string>()), SIGKILL);
-      }
-    }
-    for (int i = 0; i < 100 && query(*host, "info").at("default_sink_name") != "@DEFAULT_SINK@"; ++i) {
-      std::this_thread::sleep_for(20ms);
-    }
-    ASSERT_EQ(query(*host, "info").at("default_sink_name"), "@DEFAULT_SINK@");
+    stop_session_manager(*host);
     const auto asked = std::chrono::steady_clock::now();
     EXPECT_FALSE(record_host(*control));
     EXPECT_LT(std::chrono::steady_clock::now() - asked, 5s);
@@ -609,6 +714,25 @@ namespace {
     EXPECT_LT(std::chrono::steady_clock::now() - asked, 6s);
     asked = std::chrono::steady_clock::now();
     EXPECT_FALSE(audio::microphone("unix:" + path, "sink-host", platf::speaker::map_stereo, 2, 48000, 480));
+    EXPECT_LT(std::chrono::steady_clock::now() - asked, 6s);
+
+    // Several streams that start then end in time as well.
+    std::vector<std::shared_ptr<safe::mail_raw_t>> sessions;
+    std::vector<std::future<void>> streams;
+    for (int i = 0; i < 3; ++i) {
+      sessions.push_back(std::make_shared<safe::mail_raw_t>());
+      streams.push_back(std::async(std::launch::async, [session = sessions.back()] {
+        ::audio::capture(session, {.packetDuration = 5, .channels = 2, .mask = 0x3}, nullptr);
+      }));
+    }
+    std::this_thread::sleep_for(200ms);
+    asked = std::chrono::steady_clock::now();
+    for (const auto &session : sessions) {
+      session->event<bool>(mail::shutdown)->raise(true);
+    }
+    for (auto &stream : streams) {
+      stream.get();
+    }
     EXPECT_LT(std::chrono::steady_clock::now() - asked, 6s);
     close(fd);
   }

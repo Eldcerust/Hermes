@@ -140,7 +140,8 @@ namespace audio {
 
   /**
    * @brief Get the reference to the audio context.
-   * @returns A shared pointer reference to audio context.
+   * @returns A shared pointer reference to audio context, or an empty one while
+   *          the sound server cannot be used.
    * @note Aside from the configuration purposes, it can be used to extend the
    *       audio sink lifetime to capture sink earlier and restore it later.
    *
