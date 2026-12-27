@@ -2433,6 +2433,9 @@ namespace nvhttp {
       host_audio = util::from_view(get_arg(args, "localAudioPlayMode"));
     }
     auto launch_session = make_launch_session(host_audio, false, args, named_cert_p);
+    if (!launch_session->client_scale_factor) {
+      launch_session->client_scale_factor = prepared_scale_factor(named_cert_p->uuid);
+    }
     launch_session->paired_client = request_client(request->userp);
     const auto &apps = proc::proc.get_apps();
     const auto current_app = std::ranges::find(apps, std::to_string(current_appid), &proc::ctx_t::id);
@@ -2482,10 +2485,10 @@ namespace nvhttp {
       // own mode. Without this, the first client's geometry outlives it: A
       // streams at 1440p and disconnects, B resumes the same app at 1080p and
       // gets A's mode.
-      int target_fps = launch_session->fps ? launch_session->fps : 60000;
-      if (target_fps < 1000) {
-        target_fps *= 1000;
-      }
+      // The scale and the doubled refresh rate that launch applies belong to
+      // that mode, but not in launch_session: a display for this client alone
+      // is scaled from it below.
+      const auto display_mode = proc::proc.resumed_display_mode(*launch_session);
       if (launch_session->width > 0 && launch_session->height > 0) {
         // No activateVirtualDisplayOutput() here, unlike the launch path in
         // process.cpp: reaching this branch requires a running app that still
@@ -2496,16 +2499,16 @@ namespace nvhttp {
         // stalls; on failure the stream simply keeps the display's active mode.
         const int change_result = VDISPLAY::changeDisplaySettings(
           proc::proc.display_name.c_str(),
-          launch_session->width,
-          launch_session->height,
-          target_fps,
+          display_mode.width,
+          display_mode.height,
+          display_mode.fps,
           1500
         );
         if (change_result != 0) {
           // Capture re-reads the active scanout geometry on init, so the
           // encoders below follow the display's real mode, not the request.
           BOOST_LOG(warning) << "Virtual display did not reach "sv
-                             << launch_session->width << 'x' << launch_session->height
+                             << display_mode.width << 'x' << display_mode.height
                              << "; streaming the display's active mode instead."sv;
         }
       }
@@ -2877,6 +2880,15 @@ namespace nvhttp {
     auto prepare = std::move(it->second.prepare);
     pending_hestia_session_prepares.erase(it);
     return prepare;
+  }
+
+  std::optional<int> prepared_scale_factor(const std::string &client_uuid) {
+    std::lock_guard lock(pending_hestia_session_prepares_mutex);
+    const auto it = pending_hestia_session_prepares.find(client_uuid);
+    if (it == pending_hestia_session_prepares.end() || it->second.expires_at < std::chrono::steady_clock::now()) {
+      return std::nullopt;
+    }
+    return static_cast<int>(it->second.prepare.scale_factor);
   }
 
   void clear_hestia_session_prepare(const std::string &client_uuid) {

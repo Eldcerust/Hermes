@@ -157,6 +157,13 @@ namespace nvhttp {
   std::optional<hestia_session_prepare_t> take_hestia_session_prepare(const std::string &client_uuid);
 
   /**
+   * The resolution scale in a paired client's unexpired preparation hints,
+   * which stay for the next launch. A resume needs it: the client may state its
+   * scale only there.
+   */
+  std::optional<int> prepared_scale_factor(const std::string &client_uuid);
+
+  /**
    * What the next launch of app `app_id` will apply for the settings a client
    * asks for, and who decides each one: {"virtual_display": {"requested",
    * "effective", "source"}, "scale_factor": {...}, "hdr": {...}}. Sources: "client",

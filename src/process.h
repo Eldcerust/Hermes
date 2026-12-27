@@ -231,6 +231,19 @@ namespace proc {
 
   std::string_view describe(scale_factor_source_e source);
 
+  struct virtual_display_mode_t {
+    uint32_t width;
+    uint32_t height;
+    int fps;  ///< In mHz.
+  };
+
+  /**
+   * The mode a client's virtual display gets: the size it asked for with the
+   * resolution scale applied, and its frame rate, doubled when the host is set
+   * to. Launch and resume must agree on it, or a reconnect changes the display.
+   */
+  virtual_display_mode_t virtual_display_mode(const ctx_t &app, const rtsp_stream::launch_session_t &launch_session);
+
   /**
    * Resolve a launch to the host session or an independent private session.
    *
@@ -400,6 +413,9 @@ namespace proc {
 
     /// The app's state when it is running and this client can resume it.
     std::optional<running_app_t> running_app(const std::string &app_id, const std::string &client_uuid);
+
+    /// virtual_display_mode() for a client that resumes the running app.
+    virtual_display_mode_t resumed_display_mode(const rtsp_stream::launch_session_t &launch_session) const;
     boost::process::v1::environment get_env();
     void resume();
     void pause();
