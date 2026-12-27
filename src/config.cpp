@@ -434,6 +434,7 @@ namespace config {
       "platform",
       "powerInhibitors",
       "preloginInfo",
+      "sessionCompositor",
       "status",
       "streamPorts",
       "vdisplayStatus",
