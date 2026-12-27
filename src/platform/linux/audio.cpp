@@ -5,6 +5,7 @@
 // standard includes
 #include <bitset>
 #include <map>
+#include <mutex>
 #include <sstream>
 #include <thread>
 
@@ -54,6 +55,8 @@ namespace platf {
 
   struct mic_attr_t: public mic_t {
     util::safe_ptr<pa_simple, pa_simple_free> mic;
+    /// What sample() returns once the recording is lost.
+    capture_e lost = capture_e::error;
 
     capture_e sample(std::vector<float> &sample_buf) override {
       auto sample_size = sample_buf.size();
@@ -63,14 +66,14 @@ namespace platf {
       if (pa_simple_read(mic.get(), buf, sample_size * sizeof(float), &status)) {
         BOOST_LOG(error) << "pa_simple_read() failed: "sv << pa_strerror(status);
 
-        return capture_e::error;
+        return lost;
       }
 
       return capture_e::ok;
     }
   };
 
-  std::unique_ptr<mic_t> microphone([[maybe_unused]] const std::uint8_t *mapping, int channels, std::uint32_t sample_rate, std::uint32_t frame_size, std::string source_name, const char *server = nullptr) {
+  std::unique_ptr<mic_t> microphone([[maybe_unused]] const std::uint8_t *mapping, int channels, std::uint32_t sample_rate, std::uint32_t frame_size, std::string source_name, const char *server = nullptr, capture_e lost = capture_e::error) {
     // Capture in the canonical layout, never in the order the Opus mapping
     // describes: the multistream encoder applies that mapping and the client
     // undoes it, so the two cancel. Handing it to PulseAudio as well made
@@ -83,6 +86,7 @@ namespace platf {
     }
 
     auto mic = std::make_unique<mic_attr_t>();
+    mic->lost = lost;
 
     pa_sample_spec ss {PA_SAMPLE_FLOAT32, sample_rate, (std::uint8_t) channels};
     pa_channel_map pa_map;
@@ -190,6 +194,13 @@ namespace platf {
       alarm->ring(status ? 0 : 1);
     }
 
+    void cancel_cb(pa_operation *op, void *userdata) {
+      // The alarm may be gone once the operation is done.
+      if (pa_operation_get_state(op) == PA_OPERATION_CANCELLED) {
+        ((safe::alarm_raw_t<int> *) userdata)->ring(-1);
+      }
+    }
+
     class server_t: public audio_control_t {
       enum ctx_event_e : int {
         ready,
@@ -201,6 +212,14 @@ namespace platf {
       loop_t loop;
       ctx_t ctx;
       std::string requested_sink;
+
+      /// The default sink recorded last, before the sound server restarted.
+      std::string default_sink;
+
+      /// Held by whoever may have to connect again. Everything else reaches
+      /// ctx through issue(), under the loop's lock.
+      std::mutex reconnect_mutex;
+      bool reconnected = false;
 
       struct {
         std::uint32_t stereo = PA_INVALID_INDEX;
@@ -239,16 +258,18 @@ namespace platf {
       /**
        * Start an operation under the lock and let go of it there. The
        * operation still completes, and its callback rings the caller's alarm,
-       * which the caller waits on without the lock.
+       * which the caller waits on without the lock. A lost connection cancels
+       * the operation without its callback, so that rings the alarm here.
        * @return Whether the operation started.
        */
       template<class Make>
-      bool issue(Make make) {
+      bool issue(const safe::alarm_t<int> &alarm, Make make) {
         lock_t lock {loop.get()};
         pa_operation *op = make();
         if (!op) {
           return false;
         }
+        pa_operation_set_state_callback(op, cancel_cb, alarm.get());
         pa_operation_unref(op);
         return true;
       }
@@ -261,7 +282,6 @@ namespace platf {
       int init() {
         events = std::make_unique<safe::event_t<ctx_event_e>>();
         loop.reset(pa_threaded_mainloop_new());
-        ctx.reset(pa_context_new(pa_threaded_mainloop_get_api(loop.get()), "sunshine"));
 
         events_cb = std::make_unique<std::function<void(ctx_t::pointer)>>([this](ctx_t::pointer ctx) {
           switch (pa_context_get_state(ctx)) {
@@ -285,11 +305,7 @@ namespace platf {
           }
         });
 
-        pa_context_set_state_callback(ctx.get(), ctx_state_cb, events_cb.get());
-
-        auto status = pa_context_connect(ctx.get(), nullptr, PA_CONTEXT_NOFLAGS, nullptr);
-        if (status) {
-          BOOST_LOG(error) << "Couldn't connect to pulseaudio: "sv << pa_strerror(status);
+        if (connect()) {
           return -1;
         }
 
@@ -299,7 +315,8 @@ namespace platf {
         }
         running = true;
 
-        auto event = events->pop();
+        // Left in place for the destructor, which waits for the end.
+        auto event = events->view();
         if (event == failed) {
           return -1;
         }
@@ -307,10 +324,52 @@ namespace platf {
         return 0;
       }
 
+      /// Start connecting; events tells how it went.
+      int connect() {
+        lock_t lock {loop.get()};
+        events->reset();
+        ctx.reset(pa_context_new(pa_threaded_mainloop_get_api(loop.get()), "sunshine"));
+        pa_context_set_state_callback(ctx.get(), ctx_state_cb, events_cb.get());
+
+        auto status = pa_context_connect(ctx.get(), nullptr, PA_CONTEXT_NOFLAGS, nullptr);
+        if (status) {
+          BOOST_LOG(error) << "Couldn't connect to pulseaudio: "sv << pa_strerror(status);
+          return -1;
+        }
+
+        return 0;
+      }
+
+      /**
+       * @brief Connect again if the sound server restarted, and put back the
+       *        sinks and the default sink that went with it.
+       * @return Whether the connection is usable. If not, the next call starts over.
+       */
+      bool reconnect(const std::string &sink) {
+        {
+          lock_t lock {loop.get()};
+          if (pa_context_get_state(ctx.get()) == PA_CONTEXT_READY) {
+            return true;
+          }
+        }
+
+        BOOST_LOG(info) << "Connecting to the sound server again"sv;
+        reconnected = true;
+        index = {};
+        // Bounded, as the end of a session waits for this.
+        if (!connect() && events->view(2s) == ready && sink_info() && (sink.empty() || !set_default_sink(sink))) {
+          return true;
+        }
+
+        lock_t lock {loop.get()};
+        pa_context_disconnect(ctx.get());
+        return false;
+      }
+
       int load_null(const char *name, const std::uint8_t *channel_mapping, int channels) {
         auto alarm = safe::make_alarm<int>();
 
-        const bool op = issue([&] {
+        const bool op = issue(alarm, [&] {
           return pa_context_load_module(ctx.get(), "module-null-sink", to_string(name, channel_mapping, channels).c_str(), cb_i, alarm.get());
         });
         if (!op) {
@@ -329,7 +388,7 @@ namespace platf {
 
         auto alarm = safe::make_alarm<int>();
 
-        const bool op = issue([&] {
+        const bool op = issue(alarm, [&] {
           return pa_context_unload_module(ctx.get(), i, success_cb, alarm.get());
         });
         if (!op) {
@@ -375,7 +434,7 @@ namespace platf {
           }
         };
 
-        const bool op = issue([&] {
+        const bool op = issue(alarm, [&] {
           return pa_context_get_sink_info_list(ctx.get(), cb<pa_sink_info *>, &f);
         });
         if (!op) {
@@ -416,7 +475,7 @@ namespace platf {
           }
         };
 
-        const bool op = issue([&] {
+        const bool op = issue(alarm, [&] {
           return pa_context_get_sink_info_list(ctx.get(), cb<pa_sink_info *>, &f);
         });
         if (!op) {
@@ -498,7 +557,7 @@ namespace platf {
           }
         };
 
-        const bool op = issue([&] {
+        const bool op = issue(alarm, [&] {
           return pa_context_get_sink_info_list(ctx.get(), cb<pa_sink_info *>, &f);
         });
 
@@ -563,6 +622,7 @@ namespace platf {
           if (!server_info) {
             BOOST_LOG(error) << "Couldn't get pulseaudio server info: "sv << pa_strerror(pa_context_errno(ctx));
             alarm->ring(-1);
+            return;
           }
 
           if (server_info->default_sink_name) {
@@ -571,7 +631,7 @@ namespace platf {
           alarm->ring(0);
         };
 
-        const bool server_op = issue([&] {
+        const bool server_op = issue(alarm, [&] {
           return pa_context_get_server_info(ctx.get(), cb<pa_server_info *>, &server_f);
         });
         if (!server_op) {
@@ -605,7 +665,7 @@ namespace platf {
           monitor_name = sink_info->monitor_source_name;
         };
 
-        const bool sink_op = issue([&] {
+        const bool sink_op = issue(alarm, [&] {
           return pa_context_get_sink_info_by_name(ctx.get(), sink_name.c_str(), cb<pa_sink_info *>, &sink_f);
         });
         if (!sink_op) {
@@ -619,6 +679,18 @@ namespace platf {
       }
 
       std::unique_ptr<mic_t> microphone(const std::uint8_t *mapping, int channels, std::uint32_t sample_rate, std::uint32_t frame_size) override {
+        std::lock_guard lock {reconnect_mutex};
+        if (!reconnect(requested_sink)) {
+          return nullptr;
+        }
+
+        // PipeWire names no default until its session manager is back. Opening a
+        // recording before that takes 30 seconds to fail and holds up the end of
+        // the session.
+        if (reconnected && get_default_sink_name() == "@DEFAULT_SINK@"sv) {
+          return nullptr;
+        }
+
         // Sink choice priority:
         // 1. Config sink
         // 2. Last sink swapped to (Usually virtual in this case)
@@ -631,10 +703,14 @@ namespace platf {
           sink_name = requested_sink;
         }
         if (sink_name.empty()) {
-          sink_name = get_default_sink_name();
+          // A restarted server may name another default until all sinks are back.
+          if (!reconnected || default_sink.empty()) {
+            default_sink = get_default_sink_name();
+          }
+          sink_name = default_sink;
         }
 
-        return ::platf::microphone(mapping, channels, sample_rate, frame_size, get_monitor_name(sink_name));
+        return ::platf::microphone(mapping, channels, sample_rate, frame_size, get_monitor_name(sink_name), nullptr, capture_e::reinit);
       }
 
       std::unique_ptr<mic_t> microphone_from(const std::string &sink, const std::uint8_t *mapping, int channels, std::uint32_t sample_rate, std::uint32_t frame_size) override {
@@ -669,7 +745,7 @@ namespace platf {
             }
             sink_names.emplace(info->index, info->name ? info->name : "");
           };
-          const bool op = issue([&] {
+          const bool op = issue(alarm, [&] {
             return pa_context_get_sink_info_list(ctx.get(), cb<pa_sink_info *>, &f);
           });
           if (!op) {
@@ -691,7 +767,7 @@ namespace platf {
           const char *application = pa_proplist_gets(info->proplist, PA_PROP_APPLICATION_NAME);
           elsewhere.push_back(std::string {application ? application : (info->name ? info->name : "?")} + " -> " + target->second);
         };
-        const bool op = issue([&] {
+        const bool op = issue(alarm, [&] {
           return pa_context_get_sink_input_info_list(ctx.get(), cb<pa_sink_input_info *>, &f);
         });
         if (!op) {
@@ -702,10 +778,21 @@ namespace platf {
       }
 
       int set_sink(const std::string &sink) override {
+        std::lock_guard lock {reconnect_mutex};
+        if (!reconnect({}) || set_default_sink(sink)) {
+          return -1;
+        }
+
+        requested_sink = sink;
+
+        return 0;
+      }
+
+      int set_default_sink(const std::string &sink) {
         auto alarm = safe::make_alarm<int>();
 
         BOOST_LOG(info) << "Setting default sink to: ["sv << sink << "]"sv;
-        const bool op = issue([&] {
+        const bool op = issue(alarm, [&] {
           return pa_context_set_default_sink(ctx.get(), sink.c_str(), success_cb, alarm.get());
         });
 
@@ -720,8 +807,6 @@ namespace platf {
 
           return -1;
         }
-
-        requested_sink = sink;
 
         return 0;
       }
