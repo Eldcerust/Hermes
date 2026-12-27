@@ -184,6 +184,21 @@ namespace nvhttp {
           // To respond with an error message, a connection must be established
           return 1;
         });
+
+        // A server that asks for client certificates needs a session id context.
+        // Without one, OpenSSL 3 still hands out sessions but ends the connection
+        // of a client that resumes one, instead of doing a full handshake.
+        // A resumed session keeps the certificate of its first handshake, and
+        // accept() runs verify() on every connection, resumed or not.
+        static const unsigned char session_id_context[] = "hermes-nvhttp";
+        SSL_CTX_set_session_id_context(
+          context.native_handle(),
+          session_id_context,
+          sizeof(session_id_context) - 1
+        );
+        // Resume with tickets only. The client keeps those, so this server stores
+        // nothing for a client after its connection ends.
+        SSL_CTX_set_session_cache_mode(context.native_handle(), SSL_SESS_CACHE_OFF);
       }
     }
 
