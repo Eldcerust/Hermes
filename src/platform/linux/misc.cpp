@@ -1006,15 +1006,15 @@ std::string get_local_ip_for_gateway() {
     uninhibit_screen_lock();
   }
 
-  void restart_on_exit() {
-    char executable[PATH_MAX];
-    ssize_t len = readlink("/proc/self/exe", executable, PATH_MAX - 1);
-    if (len == -1) {
-      BOOST_LOG(fatal) << "readlink() failed: "sv << errno;
-      return;
+  std::string restart_executable(std::string exe_link) {
+    constexpr auto deleted = " (deleted)"sv;
+    if (exe_link.ends_with(deleted)) {
+      exe_link.resize(exe_link.size() - deleted.size());
     }
-    executable[len] = '\0';
+    return exe_link;
+  }
 
+  void exec_or_fail(const std::string &executable) {
     // ASIO doesn't use O_CLOEXEC, so we have to close all fds ourselves
     int openmax = (int) sysconf(_SC_OPEN_MAX);
     for (int fd = STDERR_FILENO + 1; fd < openmax; fd++) {
@@ -1033,11 +1033,26 @@ std::string get_local_ip_for_gateway() {
         envp.push_back(const_cast<char *>(assignment.c_str()));
       }
       envp.push_back(nullptr);
-      execve(executable, lifetime::get_argv(), envp.data());
+      execve(executable.c_str(), lifetime::get_argv(), envp.data());
     } else {
-      execv(executable, lifetime::get_argv());
+      execv(executable.c_str(), lifetime::get_argv());
     }
     BOOST_LOG(fatal) << "execv() failed: "sv << errno;
+
+    // main() has already returned 0, which systemd takes for a wanted stop.
+    // Only a restart gets here, so ask Restart=on-failure to do it instead.
+    _exit(EXIT_FAILURE);
+  }
+
+  void restart_on_exit() {
+    char executable[PATH_MAX];
+    ssize_t len = readlink("/proc/self/exe", executable, PATH_MAX - 1);
+    if (len == -1) {
+      BOOST_LOG(fatal) << "readlink() failed: "sv << errno;
+      _exit(EXIT_FAILURE);
+    }
+
+    exec_or_fail(restart_executable({executable, static_cast<std::size_t>(len)}));
   }
 
   void restart() {
