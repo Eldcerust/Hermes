@@ -138,6 +138,7 @@ namespace wl {
         // connector, so it resolves first and by a different route - but from
         // here on it is matched, selected and captured like any other output.
         auto connector = VDISPLAY::getHyprlandOutputName(display_name);
+        const bool hyprland_headless = !connector.empty();
         const char *backend_label = "Hyprland headless";
         if (connector.empty()) {
           connector = VDISPLAY::getHermesKmsConnectorName(display_name);
@@ -155,7 +156,17 @@ namespace wl {
                            << " is not enabled by the compositor; refusing to capture a physical monitor."sv;
           return -1;
         }
+        // Take the monitor pointer before any roundtrip below: a new output
+        // appearing during the roundtrip can reallocate interface.monitors,
+        // invalidating an iterator into that vector.
         monitor = monitor_it->get();
+        if (hyprland_headless) {
+          // A Hyprland config reload drops the runtime monitor rule that pins
+          // this output to the client's mode, resetting it to 1080p. Restore
+          // the rule before measuring the output for capture.
+          VDISPLAY::ensureHyprlandOutputMode(display_name);
+          display.roundtrip();
+        }
         BOOST_LOG(info) << "Selected Wayland "sv << backend_label << " output " << connector;
       }
 

@@ -654,6 +654,38 @@ namespace VDISPLAY {
       return reply;
     }
 
+    struct monitor_state_t {
+      int width {0};
+      int height {0};
+      double refresh_hz {0};
+      bool disabled {false};
+    };
+
+    /** Current geometry of one output, as Hyprland reports it. */
+    static std::optional<monitor_state_t> monitor_state(const std::string &name) {
+      const auto reply = request("j/monitors");
+      if (!reply) {
+        return std::nullopt;
+      }
+      try {
+        const auto monitors = nlohmann::json::parse(*reply);
+        for (const auto &monitor : monitors) {
+          if (monitor.value("name", std::string {}) != name) {
+            continue;
+          }
+          monitor_state_t state;
+          state.width = monitor.value("width", 0);
+          state.height = monitor.value("height", 0);
+          state.refresh_hz = monitor.value("refreshRate", 0.0);
+          state.disabled = monitor.value("disabled", false);
+          return state;
+        }
+      } catch (const nlohmann::json::exception &e) {
+        BOOST_LOG(warning) << "[VDISPLAY] Could not read Hyprland's monitor list: " << e.what();
+      }
+      return std::nullopt;
+    }
+
     /** Names of every output Hyprland currently drives. */
     static std::vector<std::string> monitor_names() {
       std::vector<std::string> names;
@@ -729,14 +761,16 @@ namespace VDISPLAY {
      * that matches the output, but that state lives in the requesting
      * client's manager object and is erased when the client disconnects.
      * configure_virtual_output() destroys its connection on return, so the
-     * next rule reload - a physical display powering off is enough, and so is
-     * a config reload - finds nothing of what Hermes applied and puts the
-     * headless output back on the catch-all rule: on a scaled desktop that
-     * means a different mode, a different scale and an auto position, while
-     * the stream keeps encoding the size it negotiated. A rule keyed by the
-     * output's name is what `hyprctl keyword monitor` adds by hand, and it is
-     * what the reload finds. Rules replace by name, so the rule of an earlier
-     * session only holds until this one is set.
+     * next rule reload - a physical display powering off is enough - finds
+     * nothing of what Hermes applied and puts the headless output back on the
+     * catch-all rule: on a scaled desktop that means a different mode, a
+     * different scale and an auto position, while the stream keeps encoding
+     * the size it negotiated. A rule keyed by the output's name is what
+     * `hyprctl keyword monitor` adds by hand, and it is what the reload finds.
+     * Rules replace by name, so the rule of an earlier session only holds
+     * until this one is set. A full Hyprland config reload also clears runtime
+     * rules; ensureHyprlandOutputMode() re-pins this one when capture notices
+     * the output was reset.
      *
      * The rule goes through `eval hl.monitor({...})` first, the only form
      * Hyprland main still registers, and through `keyword monitor` when eval
@@ -751,14 +785,14 @@ namespace VDISPLAY {
      * future `mirror` layout on Hyprland belongs in this rule too, through
      * Hyprland's `mirror` option, not in overlapping positions.
      */
-    static void pin_output(const std::string &name, int width, int height, int refresh_mhz) {
+    static bool pin_output(const std::string &name, int width, int height, int refresh_mhz) {
       if (width <= 0 || height <= 0) {
-        return;
+        return false;
       }
       // The name is interpolated into a Lua expression and a config line.
       if (!safe_output_name(name)) {
         BOOST_LOG(warning) << "[VDISPLAY] Refusing to pin a Hyprland monitor rule for an unsafe output name.";
-        return;
+        return false;
       }
       std::string mode = std::to_string(width) + "x" + std::to_string(height);
       if (refresh_mhz > 0) {
@@ -778,9 +812,10 @@ namespace VDISPLAY {
       if (!reply || reply->rfind("ok", 0) != 0) {
         BOOST_LOG(warning) << "[VDISPLAY] Hyprland refused the monitor rule '" << rule << "'"
                            << (reply ? ": " + *reply : " (no reply from its socket).");
-        return;
+        return false;
       }
       BOOST_LOG(info) << "[VDISPLAY] Pinned Hyprland monitor rule '" << rule << "'";
+      return true;
     }
 
     static bool remove_output(const std::string &name) {
@@ -1980,6 +2015,23 @@ namespace VDISPLAY {
         return name;
       }
     }
+  }
+
+  bool hyprlandHeadlessModeMatches(
+    int current_width,
+    int current_height,
+    double current_refresh_hz,
+    int requested_width,
+    int requested_height,
+    int requested_refresh_mhz
+  ) {
+    if (current_width != requested_width || current_height != requested_height) {
+      return false;
+    }
+    if (current_refresh_hz <= 0 || requested_refresh_mhz <= 0) {
+      return true;
+    }
+    return std::abs(current_refresh_hz - requested_refresh_mhz / 1000.0) <= 0.5;
   }
 
   compositor_e compositorFromDesktopNames(const std::string &desktop_names) {
@@ -8360,6 +8412,60 @@ namespace VDISPLAY {
     (void) connector;
     return false;
 #endif
+  }
+
+  bool ensureHyprlandOutputMode(const std::string &display_name) {
+    std::string connector;
+    int width = 0;
+    int height = 0;
+    int refresh_mhz = 0;
+    {
+      std::lock_guard<std::mutex> lock(vdisplay_mutex);
+      for (const auto &[guid, display] : virtual_displays) {
+        if (display.name == display_name && display.using_hyprland_headless) {
+          connector = display.connector_name;
+          width = static_cast<int>(display.width);
+          height = static_cast<int>(display.height);
+          refresh_mhz = static_cast<int>(display.fps);
+          break;
+        }
+      }
+    }
+    if (connector.empty() || width <= 0 || height <= 0 || refresh_mhz <= 0) {
+      return false;
+    }
+
+    const auto current = hyprland::monitor_state(connector);
+    if (!current) {
+      return false;
+    }
+    if (!current->disabled &&
+        hyprlandHeadlessModeMatches(current->width, current->height, current->refresh_hz, width, height, refresh_mhz)) {
+      return true;
+    }
+
+    BOOST_LOG(info) << "[VDISPLAY] Hyprland reset headless output " << connector << " to " << current->width << 'x'
+                    << current->height << '@' << current->refresh_hz << "Hz; restoring " << width << 'x' << height
+                    << '@' << refresh_mhz / 1000.0 << "Hz";
+    if (!hyprland::pin_output(connector, width, height, refresh_mhz)) {
+      return false;
+    }
+
+    // The eval reply only queues the rule refresh. Wait for Hyprland to publish
+    // the restored geometry so the new capture connection measures the output
+    // at the mode the client actually negotiated.
+    for (int attempt = 0; attempt < 20; ++attempt) {
+      std::this_thread::sleep_for(std::chrono::milliseconds {50});
+      const auto updated = hyprland::monitor_state(connector);
+      if (updated && !updated->disabled &&
+          hyprlandHeadlessModeMatches(updated->width, updated->height, updated->refresh_hz, width, height, refresh_mhz)) {
+        BOOST_LOG(info) << "[VDISPLAY] Restored Hyprland headless output " << connector << " to " << width << 'x'
+                        << height << '@' << refresh_mhz / 1000.0 << "Hz";
+        return true;
+      }
+    }
+    BOOST_LOG(warning) << "[VDISPLAY] Hyprland did not restore headless output " << connector << " within the wait";
+    return false;
   }
 
   void placeWindowsOnVirtualDisplay(const std::string &displayName, const std::vector<std::string> &windowClasses, const std::vector<std::uint32_t> &gamescopePids) {

@@ -117,3 +117,22 @@ TEST(HyprlandHeadlessName, IsLeftToHyprlandBefore042) {
   EXPECT_EQ(VDISPLAY::hyprlandHeadlessName(R"({"tag": "unknown"})", {}), "");
   EXPECT_EQ(VDISPLAY::hyprlandHeadlessName("", {}), "");
 }
+
+TEST(HyprlandHeadlessMode, MatchesTheRequestedResolutionAndRefresh) {
+  EXPECT_TRUE(VDISPLAY::hyprlandHeadlessModeMatches(2560, 1440, 120.0, 2560, 1440, 120000));
+  // Hyprland reports a refresh rounded to a couple of decimals; 59.94 Hz and a
+  // client's 60000 mHz must not flap between matching and reconfiguring.
+  EXPECT_TRUE(VDISPLAY::hyprlandHeadlessModeMatches(1920, 1080, 59.94, 1920, 1080, 60000));
+  // A missing refresh on either side leaves the decision to the dimensions.
+  EXPECT_TRUE(VDISPLAY::hyprlandHeadlessModeMatches(1920, 1080, 0, 1920, 1080, 60000));
+  EXPECT_TRUE(VDISPLAY::hyprlandHeadlessModeMatches(1920, 1080, 60, 1920, 1080, 0));
+}
+
+TEST(HyprlandHeadlessMode, DetectsAConfigReloadResetTo1080p) {
+  // What a Hyprland config reload leaves behind: the client asked for 1440p
+  // at 120 Hz, the output falls back to Hyprland's 1080p mode.
+  EXPECT_FALSE(VDISPLAY::hyprlandHeadlessModeMatches(1920, 1080, 60.0, 2560, 1440, 120000));
+  EXPECT_FALSE(VDISPLAY::hyprlandHeadlessModeMatches(1920, 1080, 120.0, 2560, 1440, 120000));
+  // A right resolution with the wrong refresh still needs restoring.
+  EXPECT_FALSE(VDISPLAY::hyprlandHeadlessModeMatches(2560, 1440, 60.0, 2560, 1440, 120000));
+}
