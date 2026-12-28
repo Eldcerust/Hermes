@@ -115,6 +115,22 @@ TEST(SessionAssessment, HyprlandDrivesAVirtualDisplayThroughItsOwnHeadlessOutput
     << "Hermes-KMS is not what backs a headless output: " << multiple.detail;
 }
 
+TEST(SessionAssessment, SharedMultiOutputAcceptsHyprlandWhateverBackendIsNamed) {
+  // The session-scoped path used to key on the configured backend name alone,
+  // so on Hyprland - where the selected backend is the compositor's own
+  // headless output regardless of that name - enabling multi-output did
+  // nothing unless the user also renamed their backend to hermes_kms.
+  using VDISPLAY::compositor_e;
+  EXPECT_TRUE(VDISPLAY::sharedMultiOutputBackendSelected("hermes_kms", compositor_e::kwin));
+  EXPECT_TRUE(VDISPLAY::sharedMultiOutputBackendSelected("evdi", compositor_e::hyprland));
+  EXPECT_TRUE(VDISPLAY::sharedMultiOutputBackendSelected("hermes_kms", compositor_e::hyprland));
+  EXPECT_FALSE(VDISPLAY::sharedMultiOutputBackendSelected("evdi", compositor_e::kwin));
+  EXPECT_FALSE(VDISPLAY::sharedMultiOutputBackendSelected("evdi", compositor_e::wlroots));
+  // Asking for no backend is a decision, including on Hyprland.
+  EXPECT_FALSE(VDISPLAY::sharedMultiOutputBackendSelected("none", compositor_e::hyprland));
+  EXPECT_FALSE(VDISPLAY::sharedMultiOutputBackendSelected("none", compositor_e::kwin));
+}
+
 TEST(SessionAssessment, HyprlandWithoutItsControlSocketSaysWhyAndHowToFixIt) {
   const auto facts = hyprlandSession(false);
 

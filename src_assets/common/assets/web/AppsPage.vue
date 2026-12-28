@@ -67,6 +67,7 @@ const newApp = {
   "limit-fps": false,
   "dolby-vision-game": false,
   "game-hdr-mapping": false,
+  "hdr": "client",
   "gamepad": ""
 }
 
@@ -916,6 +917,14 @@ export default defineComponent({
                   v-model="editForm['limit-fps']"
                   default="false"
         ></Checkbox>
+        <div class="mb-3" v-if="platform === 'linux'">
+          <label for="appHdr" class="form-label">{{ $t('apps.hdr') }}</label>
+          <select id="appHdr" class="form-select" v-model="editForm['hdr']">
+            <option value="client">{{ $t('apps.hdr_client') }}</option>
+            <option value="off">{{ $t('apps.hdr_off') }}</option>
+          </select>
+          <div class="form-text">{{ $t('apps.hdr_desc') }}</div>
+        </div>
         <Checkbox v-if="platform === 'linux'"
                   class="mb-3"
                   id="dolbyVisionGame"

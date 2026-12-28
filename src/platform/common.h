@@ -11,6 +11,7 @@
 #include <functional>
 #include <mutex>
 #include <string>
+#include <string_view>
 
 // lib includes
 #include <boost/core/noncopyable.hpp>
@@ -21,6 +22,7 @@
 
 // local includes
 #include "src/config.h"
+#include "src/display_refusal.h"
 #include "src/hevc_dolby_vision.h"
 #include "src/logging.h"
 #include "src/thread_safe.h"
@@ -346,6 +348,13 @@ namespace platf {
     virtual ~deinit_t() = default;
   };
 
+  /// Where an image's pixels are held.
+  enum class pixel_memory_e {
+    unknown,  ///< Not stated by the capture backend.
+    gpu,  ///< GPU memory: a DMA-BUF or a CUDA texture.
+    cpu,  ///< A copy in CPU memory, at `data`.
+  };
+
   struct img_t: std::enable_shared_from_this<img_t> {
   public:
     img_t() = default;
@@ -362,6 +371,18 @@ namespace platf {
     std::int32_t row_pitch {};
 
     std::optional<std::chrono::steady_clock::time_point> frame_timestamp;
+
+    /**
+     * @brief Where this image's pixels live. Capture backends say so for
+     * their own image types; anything that does not stays unknown, and
+     * unknown is never taken for GPU memory.
+     */
+    virtual pixel_memory_e pixel_memory() const {
+      return pixel_memory_e::unknown;
+    }
+
+    /// A stand-in picture (from dummy_img) converted before any capture.
+    bool synthetic {false};
 
     virtual ~img_t() = default;
   };
@@ -383,8 +404,21 @@ namespace platf {
   struct encode_device_t {
     virtual bool enable_game_hdr_mapping(std::uint16_t, std::uint16_t) { return false; }
     std::uint16_t game_hdr_output_peak_nits {};
+
+    /**
+     * @brief Show PQ frames to an SDR client in SDR. Called before the encoder's frame is set.
+     * @param source_peak_nits The brightest light the captured output shows.
+     * @return false when this device cannot convert them.
+     */
+    virtual bool enable_sdr_tone_map(float source_peak_nits) { return false; }
     virtual ~encode_device_t() = default;
 
+    /**
+     * @brief Prepare `img` for the encoder.
+     * @return 0 when converted; a negative value on failure; a positive value
+     *         when the frame is not ready yet and the previous one should be
+     *         encoded again.
+     */
     virtual int convert(platf::img_t &img) = 0;
 
     video::sunshine_colorspace_t colorspace;
@@ -521,14 +555,11 @@ namespace platf {
     }
 
     /**
-     * @brief Whether this capture backend requires an HDR encoder when the display is in HDR mode.
-     *
-     * Capture backends that cannot downconvert or tone-map an HDR/PQ scanout to SDR (such as
-     * KMS grab and Hermes-KMS) return true. Backends that can deliver an SDR frame
-     * from an HDR desktop return false.
+     * @brief Why an HDR client can't get HDR from this display while it is in HDR.
+     * @details The stream is then converted to SDR. Empty when HDR works.
      */
-    virtual bool requires_hdr_for_hdr_output() const {
-      return false;
+    virtual std::string_view hdr_stream_refusal() {
+      return {};
     }
 
     virtual bool get_hdr_metadata(SS_HDR_METADATA &metadata) {
@@ -683,9 +714,11 @@ namespace platf {
    * If you require to use this parameter in a separate thread, make a copy of it.
    * @param display_name The name of the monitor that SHOULD be displayed
    * @param config Stream configuration
+   * @param refusal Set when the display is there but can't be captured as it is
+   * set up. Without it, the reason is logged.
    * @return The display_t instance based on hwdevice_type.
    */
-  std::shared_ptr<display_t> display(mem_type_e hwdevice_type, const std::string &display_name, const video::config_t &config);
+  std::shared_ptr<display_t> display(mem_type_e hwdevice_type, const std::string &display_name, const video::config_t &config, display_refusal_t *refusal = nullptr);
 
   /**
    * @brief A display with no screen behind it, for validating encoders.

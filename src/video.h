@@ -5,6 +5,8 @@
 #pragma once
 
 // standard includes
+#include <chrono>
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -68,6 +70,8 @@ namespace video {
     std::string display_name;
     // Internal capability probing encodes synthetic frames, never a stream.
     bool encoder_probe {false};
+    // The client asked for strict GPU-only for this stream.
+    bool strict_gpu_only {false};
     // Explicit native detached endpoints; empty preserves existing capture.
     std::string kwin_wayland_socket;
     std::string kwin_pipewire_socket;
@@ -77,6 +81,13 @@ namespace video {
     bool hevc_dolby_vision {false};
     // Peak HDR luminance reported by the client for host game tone mapping.
     std::uint16_t game_hdr_peak_nits {};
+    // The app is set to SDR: no HDR, whatever the client and the display say.
+    bool force_sdr {false};
+
+    /// The client takes HDR when the display has it.
+    bool accepts_hdr() const {
+      return dynamicRange > 0 && !force_sdr;
+    }
   };
 
   platf::mem_type_e map_base_dev_type(AVHWDeviceType type);
@@ -91,6 +102,9 @@ namespace video {
   using avcodec_buffer_t = util::safe_ptr<AVBufferRef, free_buffer>;
   using sws_t = util::safe_ptr<SwsContext, sws_freeContext>;
   using img_event_t = std::shared_ptr<safe::event_t<std::shared_ptr<platf::img_t>>>;
+
+  /// Frees the captured image that the encoder has not taken yet, if there is one. Never waits.
+  void discard_waiting_image(img_event_t::element_type &images);
 
   struct encoder_platform_formats_t {
     virtual ~encoder_platform_formats_t() = default;
@@ -236,8 +250,60 @@ namespace video {
     uint32_t flags;
   };
 
+  /**
+   * @brief Where the pixels of each frame an encode session converted came from.
+   * @details A frame in GPU memory stays on the GPU through conversion and
+   * hardware encode. A frame in CPU memory was copied there by capture and is
+   * uploaded again for the encoder, or encoded in software.
+   */
+  struct pixel_trace_t {
+    std::uint64_t gpu_frames {0};  ///< Captured frames converted from GPU memory.
+    std::uint64_t cpu_frames {0};  ///< Captured frames whose pixels were in CPU memory.
+    std::uint64_t unknown_frames {0};  ///< Captured frames whose backend did not say.
+    bool software_encode {false};  ///< Whether the encoder runs on the CPU.
+    bool strict {false};  ///< Whether strict_gpu_only refuses frames that are not GPU only.
+
+    void note(const platf::img_t &img) {
+      if (img.synthetic) {
+        return;  // A stand-in picture says nothing about the capture route.
+      }
+      switch (img.pixel_memory()) {
+        case platf::pixel_memory_e::gpu:
+          ++gpu_frames;
+          break;
+        case platf::pixel_memory_e::cpu:
+          ++cpu_frames;
+          break;
+        case platf::pixel_memory_e::unknown:
+          ++unknown_frames;
+          break;
+      }
+    }
+
+    /// Nothing seen so far rules GPU only out.
+    bool clean() const {
+      return !software_encode && cpu_frames == 0 && unknown_frames == 0;
+    }
+
+    /// At least one captured frame came from GPU memory, and none from
+    /// CPU memory or an unknown place, into a hardware encoder.
+    bool gpu_only() const {
+      return clean() && gpu_frames > 0;
+    }
+
+    std::string summary() const;
+
+    /// "gpu", "cpu" or "unknown", as the readiness record reports it.
+    std::string path() const;
+  };
+
   struct encode_session_t {
-    virtual ~encode_session_t() = default;
+    virtual ~encode_session_t();
+
+    /// Checked against strict_gpu_only before every frame is converted.
+    int note_frame(const platf::img_t &img);
+
+    pixel_trace_t pixel_trace;
 
     virtual int convert(platf::img_t &img) = 0;
 
@@ -252,8 +318,13 @@ namespace video {
   extern encoder_t software;
 
   // True only when this build has a compatible PyroWave C API and a usable
-  // Vulkan device. The probe is cached for the process lifetime.
+  // Vulkan device for the capture a session would use. Probed once per kind
+  // of capture and process.
   bool pyrowave_available();
+
+  /// Whether to offer and accept 10-bit PyroWave: off without the developer
+  /// switch, see pyrowave_ten_bit.h. The GPU is probed once, and only then.
+  bool pyrowave_ten_bit_available();
 
   /**
    * @brief The most bytes one PyroWave frame may take.
@@ -395,6 +466,9 @@ namespace video {
 
   bool validate_encoder(encoder_t &encoder, bool expect_failure);
 
+  /// The device that turns this display's frames into what the client asked for.
+  std::unique_ptr<platf::encode_device_t> make_encode_device(platf::display_t &disp, const encoder_t &encoder, const config_t &config);
+
   /**
    * @brief Whether the host has a display to capture without creating one.
    *
@@ -478,10 +552,37 @@ namespace video {
     int framerate {0};
     std::string encoder;  ///< The encoder, such as vaapi or nvenc.
     std::string gpu;  ///< The GPU it encodes on, where the platform can say.
+    std::string pixel_path;  ///< "gpu", "cpu" or "unknown" for the frame checked; empty when no frame was.
     std::string failure;  ///< The failed step and its reason, when not ok.
     std::int64_t checked_at {0};  ///< Unix time of the check, in seconds.
     std::string client;  ///< The paired client whose launch ran the check.
   };
+
+  namespace detail {
+    /// What capture_checked_frame() saw.
+    struct checked_frame_t {
+      bool checked {false};  ///< A frame was checked to a verdict.
+      bool frame_seen {false};  ///< Capture delivered at least one real frame.
+      bool late {false};  ///< The last frame offered was still being drawn.
+      bool timed_out {false};  ///< The deadline passed first.
+      platf::capture_e status {platf::capture_e::ok};  ///< What capture returned.
+    };
+
+    /**
+     * @brief Check frames from one capture until one reaches a verdict.
+     * @details check returns true for a frame that was still being drawn; it
+     * is released and the next frame of the same capture is checked. The
+     * deadline is the budget for starting a check on a new frame: a frame
+     * that arrives after it is not checked, while a check already started
+     * runs to its own limits. Capture is started once, so a backend that
+     * allows one capture at a time is never asked for a second.
+     */
+    checked_frame_t capture_checked_frame(
+      platf::display_t &disp,
+      std::chrono::steady_clock::time_point deadline,
+      const std::function<bool(platf::img_t &)> &check
+    );
+  }  // namespace detail
 
   /**
    * @brief The result of the last check_capture_path().

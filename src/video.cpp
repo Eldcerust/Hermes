@@ -7,11 +7,13 @@
 #include <array>
 #include <atomic>
 #include <bitset>
-#include <deque>
 #include <cstdio>
+#include <deque>
+#include <filesystem>
 #include <limits>
 #include <list>
 #include <mutex>
+#include <sstream>
 #include <thread>
 #include <tuple>
 
@@ -33,6 +35,7 @@ extern "C" {
 #include "process.h"
 #include "amd_encoder_focus.h"
 #include "annexb_filler.h"
+#include "capture_clients.h"
 #include "cbs.h"
 #include "config.h"
 #include "display_device.h"
@@ -43,8 +46,11 @@ extern "C" {
 #include "logging.h"
 #include "nvenc/nvenc_base.h"
 #include "platform/common.h"
+#include "pyrowave_ten_bit.h"
 #include "sync.h"
 #include "video.h"
+#include "video_encoder_retry.h"
+#include "video_frame_limiter.h"
 #include "video_rate_control.h"
 
 #ifdef HAVE_PYROWAVE
@@ -58,6 +64,10 @@ extern "C" {
 
 
 using namespace std::literals;
+
+namespace wl {
+  std::string private_compositor_render_node(const std::string &socket);
+}  // namespace wl
 
 namespace video {
 
@@ -375,7 +385,8 @@ namespace video {
       pyrowave_device pyrowave_device_handle,
       bool owns_device,
       pyrowave_encoder pyrowave_encoder_handle,
-      size_t maximum_frame_bytes
+      size_t maximum_frame_bytes,
+      uint8_t colour_tag
     ):
         device {std::move(encode_device)},
         gpu {gpu},
@@ -383,6 +394,7 @@ namespace video {
         owns_device {owns_device},
         pyrowave_encoder_handle {pyrowave_encoder_handle},
         maximum_frame_bytes {maximum_frame_bytes},
+        colour_tag {colour_tag},
         bitstream(maximum_frame_bytes) {
     }
 
@@ -398,6 +410,9 @@ namespace video {
     }
 
     int convert(platf::img_t &img) override {
+      if (note_frame(img)) {
+        return -1;
+      }
       return device ? device->convert(img) : -1;
     }
 
@@ -417,6 +432,8 @@ namespace video {
     bool owns_device {};
     pyrowave_encoder pyrowave_encoder_handle {};
     size_t maximum_frame_bytes {};
+    /// A display that changes its colours gets a new session.
+    uint8_t colour_tag {};
     /// Reused every frame; only the bytes a frame actually used are copied out.
     std::vector<uint8_t> bitstream;
   };
@@ -430,50 +447,58 @@ namespace video {
     return std::min(raw_frame_bytes, std::max<std::size_t>(16u * 1024u, bitrate_frame_bytes));
   }
 
+#ifdef HAVE_PYROWAVE
+  static bool pyrowave_api_compatible() {
+    uint32_t major = 0;
+    uint32_t minor = 0;
+    uint32_t patch = 0;
+    pyrowave_get_api_version(&major, &minor, &patch);
+    // Every 0.x release shares the soname, yet 0.x promises no ABI
+    // stability, so until 1.0 only the minor version Hermes was built
+    // against is safe to call into.
+    const bool compatible = major == PYROWAVE_API_VERSION_MAJOR &&
+                            (major == 0 ? minor == PYROWAVE_API_VERSION_MINOR : minor >= PYROWAVE_API_VERSION_MINOR);
+    if (!compatible) {
+      BOOST_LOG(error) << "Incompatible PyroWave API "sv
+                       << major << '.' << minor << '.' << patch
+                       << " (need "sv << PYROWAVE_API_VERSION_MAJOR << '.'
+                       << PYROWAVE_API_VERSION_MINOR << ".x)"sv;
+    }
+    return compatible;
+  }
+
+  // Whether a PyroWave session captures into system memory. Other threads read
+  // it while an encoder probe runs, so it only changes once that has settled.
+  static std::atomic<bool> pyrowave_captures_to_memory {true};
+#endif
+
   bool pyrowave_available() {
 #ifdef HAVE_PYROWAVE
-    static std::once_flag probe_once;
-    static bool available = false;
-    std::call_once(probe_once, []() {
-      uint32_t major = 0;
-      uint32_t minor = 0;
-      uint32_t patch = 0;
-      pyrowave_get_api_version(&major, &minor, &patch);
-      // Every 0.x release shares the soname, yet 0.x promises no ABI
-      // stability, so until 1.0 only the minor version Hermes was built
-      // against is safe to call into.
-      const bool compatible = major == PYROWAVE_API_VERSION_MAJOR &&
-                              (major == 0 ? minor == PYROWAVE_API_VERSION_MINOR : minor >= PYROWAVE_API_VERSION_MINOR);
-      if (!compatible) {
-        BOOST_LOG(error) << "Incompatible PyroWave API "sv
-                         << major << '.' << minor << '.' << patch
-                         << " (need "sv << PYROWAVE_API_VERSION_MAJOR << '.'
-                         << PYROWAVE_API_VERSION_MINOR << ".x)"sv;
-        return;
-      }
-
-      pyrowave_device device {};
-      if (!pyrowave_succeeded(pyrowave_create_default_device(&device), "Vulkan device probe"sv)) {
-        return;
-      }
-      auto cleanup_device = util::fail_guard([device]() {
-        pyrowave_device_destroy(device);
-      });
-      // A Vulkan device alone does not imply encoder support (for example,
-      // subgroup requirements can reject an otherwise usable Vulkan driver).
-      pyrowave_encoder_create_info probe_info {};
-      probe_info.device = device;
-      probe_info.width = 64;
-      probe_info.height = 64;
-      probe_info.chroma = PYROWAVE_CHROMA_SUBSAMPLING_420;
-      pyrowave_encoder encoder {};
-      if (!pyrowave_succeeded(pyrowave_encoder_create(&probe_info, &encoder), "Vulkan encoder probe"sv)) {
-        return;
-      }
-      pyrowave_encoder_destroy(encoder);
-      available = true;
-    });
+    static const bool compatible = pyrowave_api_compatible();
+    if (!compatible) {
+      return false;
+    }
+    if (pyrowave_captures_to_memory) {
+      static const bool available = pyrowave::probe(true);
+      return available;
+    }
+    static const bool available = pyrowave::probe(false);
     return available;
+#else
+    return false;
+#endif
+  }
+
+  bool pyrowave_ten_bit_available() {
+#ifdef HAVE_PYROWAVE
+    return pyrowave_ten_bit::offered(std::getenv(pyrowave_ten_bit::SWITCH), config::video.pyrowave, active_hevc_mode, active_av1_mode, []() {
+      static const bool passed = []() {
+        const bool works = pyrowave_available() && pyrowave::probe_ten_bit();
+        BOOST_LOG(info) << pyrowave_ten_bit::SWITCH << " is set. 10-bit PyroWave: "sv << (works ? "offered"sv : "not possible on this GPU"sv);
+        return works;
+      }();
+      return passed;
+    });
 #else
     return false;
 #endif
@@ -528,7 +553,7 @@ namespace video {
     }
 
     int convert(platf::img_t &img) override {
-      if (!device) {
+      if (!device || note_frame(img)) {
         return -1;
       }
       return device->convert(img);
@@ -616,7 +641,7 @@ namespace video {
     }
 
     int convert(platf::img_t &img) override {
-      if (!device) {
+      if (!device || note_frame(img)) {
         return -1;
       }
       return device->convert(img);
@@ -1312,7 +1337,7 @@ namespace video {
   // Scoped to encoder probes that use a synthetic image.
   bool probe_without_display = false;
 
-  void reset_display(std::shared_ptr<platf::display_t> &disp, const platf::mem_type_e &type, const std::string &display_name, const config_t &config) {
+  void reset_display(std::shared_ptr<platf::display_t> &disp, const platf::mem_type_e &type, const std::string &display_name, const config_t &config, platf::display_refusal_t *refusal = nullptr, const std::function<bool()> &keep_trying = {}) {
     if (probe_without_display && config.encoder_probe) {
       disp = platf::encoder_probe_display(type, config);
       return;
@@ -1320,13 +1345,24 @@ namespace video {
     // We try this twice, in case we still get an error on reinitialization
     for (int x = 0; x < 2; ++x) {
       disp.reset();
-      disp = platf::display(type, display_name, config);
+      if (refusal) {
+        refusal->begin_attempt();
+      }
+      disp = platf::display(type, display_name, config, refusal);
       if (disp) {
+        if (refusal && refusal->lasting()) {
+          BOOST_LOG(info) << "The display can be streamed again."sv;
+        }
         break;
+      }
+      if (refusal && refusal->report()) {
+        BOOST_LOG(error) << refusal->reason() << " The client's picture stands still until this changes; Hermes keeps trying."sv;
       }
 
       // The capture code depends on us to sleep between failures
-      std::this_thread::sleep_for(200ms);
+      if (!platf::pause_between_attempts(refusal ? refusal->delay() : platf::display_refusal_t::NOT_READY_DELAY, keep_trying)) {
+        return;
+      }
     }
   }
 
@@ -1426,6 +1462,12 @@ namespace video {
   bool refresh_displays(platf::mem_type_e dev_type, std::vector<std::string> &display_names, int &current_display_index) {
     static std::string empty_str = "";
     return refresh_displays(dev_type, display_names, current_display_index, empty_str);
+  }
+
+  void discard_waiting_image(img_event_t::element_type &images) {
+    // The encoder may take the image first: a pop without a timeout would then wait for a new
+    // image, and the capture thread is the one that makes them.
+    images.pop(0ms);
   }
 
   void captureThread(
@@ -1652,9 +1694,7 @@ namespace video {
                   continue;
                 }
 
-                while (capture_ctx->images->peek()) {
-                  capture_ctx->images->pop();
-                }
+                discard_waiting_image(*capture_ctx->images);
 
                 ++capture_ctx;
               });
@@ -1662,6 +1702,7 @@ namespace video {
               std::this_thread::sleep_for(20ms);
             }
 
+            platf::display_refusal_t refusal;
             while (capture_ctx_queue->running()) {
               // Release the display before reenumerating displays, since some capture backends
               // only support a single display session per device/application.
@@ -1678,12 +1719,25 @@ namespace video {
                 // Process any pending display switch with the new list of displays
                 if (switch_display_event->peek()) {
                   display_p = std::clamp(*switch_display_event->pop(), 0, (int) display_names.size() - 1);
+                  refusal = {};
                 }
                 capture_display_name = display_names[display_p];
               }
 
-              // reset_display() will sleep between retries
-              reset_display(disp, encoder.platform_formats->dev_type, capture_display_name, capture_ctxs.front().config);
+              // Clients can leave while the display is away. One that has must not decide how it is
+              // opened for the others.
+              if (!update_capture_clients(capture_ctxs, *capture_ctx_queue)) {
+                break;
+              }
+
+              // reset_display() will sleep between retries, but not once every stream here is over,
+              // the client it opens the display for has left or the user has picked another display.
+              // Nothing above takes that pick for a session's own display, so there it must not end
+              // the sleep.
+              reset_display(disp, encoder.platform_formats->dev_type, capture_display_name, capture_ctxs.front().config, &refusal, [&]() {
+                return capture_ctx_queue->running() && capture_ctxs.front().images->running() &&
+                       (session_scoped_display || !switch_display_event->peek());
+              });
               if (disp) {
                 if (!session_scoped_display) {
                   proc::proc.display_name = capture_display_name;
@@ -2040,6 +2094,8 @@ namespace video {
       return -1;
     }
 
+    pyrowave_ten_bit::tag_frame({session.bitstream.data(), encoded_size}, session.colour_tag);
+
     // Every PyroWave frame is intra, so every frame is a key frame.
     auto packet = std::make_unique<packet_raw_generic>(
       std::vector<uint8_t>(session.bitstream.begin(), session.bitstream.begin() + static_cast<std::ptrdiff_t>(encoded_size)),
@@ -2153,10 +2209,6 @@ namespace video {
     if (vulkan_encoder && !config.encoder_probe) {
       if (!encode_device->vulkan_dma_buf_input) {
         BOOST_LOG(error) << "Live Vulkan Video requires a supported GPU DMA-BUF input."sv;
-        return nullptr;
-      }
-      if (disp->is_hdr() && !colorspace_is_hdr(colorspace)) {
-        BOOST_LOG(error) << "Vulkan Video needs an SDR scanout for an SDR stream."sv;
         return nullptr;
       }
       if (colorspace_is_hdr(colorspace) && !supports_vulkan_hdr_input(encode_device->host_input_format)) {
@@ -2620,8 +2672,8 @@ namespace video {
     int height,
     std::unique_ptr<platf::avcodec_encode_device_t> encode_device
   ) {
-    if (!pyrowave_available() || config.dynamicRange || config.chromaSamplingType != 0 || config.width <= 0 || config.height <= 0 || (config.width & 1) || (config.height & 1)) {
-      BOOST_LOG(error) << "PyroWave requires even dimensions and 8-bit YUV 4:2:0 input"sv;
+    if (!pyrowave_available() || config.chromaSamplingType != 0 || config.width <= 0 || config.height <= 0 || (config.width & 1) || (config.height & 1)) {
+      BOOST_LOG(error) << "PyroWave requires even dimensions and YUV 4:2:0 input"sv;
       return nullptr;
     }
 
@@ -2631,7 +2683,7 @@ namespace video {
     if (!frame) {
       return nullptr;
     }
-    frame->format = AV_PIX_FMT_YUV420P;
+    frame->format = config.dynamicRange ? AV_PIX_FMT_P010 : AV_PIX_FMT_YUV420P;
     frame->width = config.width;
     frame->height = config.height;
     frame->color_range = avcodec_colorspace.range;
@@ -2646,6 +2698,9 @@ namespace video {
     if (gpu) {
       // The frame only carries the output size; the planes are the device's.
       conversion_device = std::move(encode_device);
+    } else if (config.dynamicRange) {
+      BOOST_LOG(error) << "PyroWave has no 10-bit conversion on the CPU"sv;
+      return nullptr;
     } else if (!encode_device->data) {
       auto software_device = std::make_unique<avcodec_software_encode_device_t>();
       if (software_device->init(width, height, frame.get(), AV_PIX_FMT_YUV420P, false)) {
@@ -2672,13 +2727,12 @@ namespace video {
       pyrowave_device_handle = gpu.device->device();
     }
     if (!pyrowave_device_handle) {
-      if (!pyrowave_succeeded(pyrowave_create_default_device(&pyrowave_device_handle), "device creation"sv)) {
+      pyrowave_device_handle = pyrowave::open_encoder_device(config.width, config.height);
+      if (!pyrowave_device_handle) {
+        BOOST_LOG(error) << "No GPU can encode PyroWave at "sv << config.width << 'x' << config.height;
         return nullptr;
       }
       owns_device = true;
-      // The game renders in another process; async compute keeps the encode
-      // from queueing behind its graphics work.
-      pyrowave_device_set_queue_type(pyrowave_device_handle, VK_QUEUE_COMPUTE_BIT);
     }
 
     pyrowave_encoder_create_info encoder_info {};
@@ -2704,12 +2758,62 @@ namespace video {
       pyrowave_device_handle,
       owns_device,
       pyrowave_encoder_handle,
-      maximum_frame_bytes
+      maximum_frame_bytes,
+      pyrowave_ten_bit::colour_tag(colorspace).value_or(0)
     );
   }
 #endif
 
-  std::unique_ptr<encode_session_t> make_encode_session(platf::display_t *disp, const encoder_t &encoder, const config_t &config, int width, int height, std::unique_ptr<platf::encode_device_t> encode_device) {
+  std::string pixel_trace_t::summary() const {
+    std::ostringstream out;
+    out << gpu_frames << " frames from GPU memory, " << cpu_frames << " from CPU memory, " << unknown_frames
+        << " from an unknown place, " << (software_encode ? "software encoder" : "hardware encoder") << " - "
+        << (gpu_only() ? "GPU only" : "not GPU only");
+    return out.str();
+  }
+
+  std::string pixel_trace_t::path() const {
+    if (gpu_only()) {
+      return "gpu";
+    }
+    if (software_encode || cpu_frames > 0) {
+      return "cpu";
+    }
+    return "unknown";
+  }
+
+  namespace {
+    // The readiness check runs its encode session on the calling thread, so
+    // what that session saw is read back from here once it is gone.
+    thread_local pixel_trace_t last_pixel_trace;
+    thread_local bool strict_refused = false;
+  }  // namespace
+
+  encode_session_t::~encode_session_t() {
+    const auto frames = pixel_trace.gpu_frames + pixel_trace.cpu_frames + pixel_trace.unknown_frames;
+    if (frames > 1) {
+      BOOST_LOG(info) << "Pixel path: "sv << pixel_trace.summary();
+    }
+    last_pixel_trace = pixel_trace;
+  }
+
+  int encode_session_t::note_frame(const platf::img_t &img) {
+    pixel_trace.note(img);
+    if (pixel_trace.strict && !pixel_trace.clean()) {
+      if (!strict_refused) {
+        BOOST_LOG(error) << "Strict GPU-only: refusing this stream ("sv
+                         << (pixel_trace.software_encode ? "software encoder"sv :
+                             pixel_trace.cpu_frames ? "capture copied the frame to CPU memory"sv :
+                                                      "capture cannot say where the frame is held"sv)
+                         << ')';
+      }
+      strict_refused = true;
+      return -1;
+    }
+    return 0;
+  }
+
+  static std::unique_ptr<encode_session_t> make_encode_session_impl(platf::display_t *disp, const encoder_t &encoder, const config_t &config, int width, int height, std::unique_ptr<platf::encode_device_t> encode_device) {
 #ifdef HAVE_PYROWAVE
     if (config.videoFormat == PYROWAVE_VIDEO_FORMAT) {
       auto avcodec_encode_device = boost::dynamic_pointer_cast<platf::avcodec_encode_device_t>(std::move(encode_device));
@@ -2731,7 +2835,22 @@ namespace video {
     return nullptr;
   }
 
-  void encode_run(
+  std::unique_ptr<encode_session_t> make_encode_session(platf::display_t *disp, const encoder_t &encoder, const config_t &config, int width, int height, std::unique_ptr<platf::encode_device_t> encode_device) {
+    auto session = make_encode_session_impl(disp, encoder, config, width, height, std::move(encode_device));
+    if (session) {
+      session->pixel_trace.software_encode = &encoder == &software;
+      // Encoder probes use stand-in frames; only real streams are held to it.
+      session->pixel_trace.strict = (config::video.strict_gpu_only || config.strict_gpu_only) && !config.encoder_probe;
+    }
+    return session;
+  }
+
+  /**
+   * @brief Encode one display until it, the session or the encoder stops.
+   * @return How long it had worked when the encoder failed (zero when it could
+   *         not start), or nothing when the display or session ended.
+   */
+  std::optional<std::chrono::steady_clock::duration> encode_run(
     int &frame_nr,  // Store progress of the frame number
     safe::mail_t mail,
     img_event_t images,
@@ -2744,7 +2863,7 @@ namespace video {
   ) {
     auto session = make_encode_session(disp.get(), encoder, config, disp->width, disp->height, std::move(encode_device));
     if (!session) {
-      return;
+      return 0ns;
     }
 
     // Record the stream resolution so diagnostics can report the real output
@@ -2770,12 +2889,10 @@ namespace video {
 
     // set max frame time based on client-requested target framerate.
     double minimum_fps_target = (config::video.minimum_fps_target > 0.0) ? config::video.minimum_fps_target * 1000 : std::max(config.encodingFramerate / 5, 10000);
-    auto max_frametime = std::chrono::nanoseconds(1000ms) * 1000 / minimum_fps_target;
-    auto encode_frame_threshold = std::chrono::nanoseconds(1000ms) * 1000 / config.encodingFramerate;
-    auto frame_variation_threshold = encode_frame_threshold / 4;
-    auto min_frame_diff = encode_frame_threshold - frame_variation_threshold;
-    BOOST_LOG(info) << "Minimum FPS target set to ~"sv << (minimum_fps_target / 2000) << "fps ("sv << max_frametime * 2 << ")"sv;
-    BOOST_LOG(info) << "Encoding Frame threshold: "sv << encode_frame_threshold;
+    const auto max_frametime = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::nanoseconds(1000ms) * 1000 / minimum_fps_target);
+    const auto encode_frame_period = std::chrono::nanoseconds(1000ms) * 1000 / config.encodingFramerate;
+    BOOST_LOG(info) << "Minimum FPS target set to ~"sv << (minimum_fps_target / 1000) << "fps ("sv << max_frametime << ")"sv;
+    BOOST_LOG(info) << "Encoding frame period: "sv << encode_frame_period;
 
     auto shutdown_event = mail->event<bool>(mail::shutdown);
     auto packets = mail::man->queue<packet_t>(mail::video_packets);
@@ -2788,10 +2905,15 @@ namespace video {
       // allocation which can be freed immediately after convert(), so we do this
       // in a separate scope.
       auto dummy_img = disp->alloc_img();
+      if (dummy_img) {
+        dummy_img->synthetic = true;
+      }
       if (!dummy_img || disp->dummy_img(dummy_img.get()) || session->convert(*dummy_img)) {
-        return;
+        return 0ns;
       }
     }
+
+    encoder_run_t run;
 
     if (config.input_only) {
       BOOST_LOG(info) << "Input only session, video will not be captured."sv;
@@ -2799,19 +2921,20 @@ namespace video {
       // Encode the dummy img only once
       if (encode(frame_nr++, *session, packets, channel_data, std::chrono::steady_clock::now())) {
         BOOST_LOG(error) << "Could not encode dummy video packet"sv;
-        return;
+        return run.worked_for();
       }
 
       while (true) {
         if (shutdown_event->peek() || !images->running() || (reinit_event.peek())) {
-          return;
+          return std::nullopt;
         } else {
           std::this_thread::sleep_for(300ms);
         }
       }
     }
 
-    std::chrono::steady_clock::time_point encode_frame_timestamp;
+    using limiter_t = frame_limiter_t<std::shared_ptr<platf::img_t>>;
+    limiter_t limiter {encode_frame_period};
     bool missing_frame_timestamp_warning_logged = false;
 
     while (true) {
@@ -2844,51 +2967,53 @@ namespace video {
       }
 
       std::optional<std::chrono::steady_clock::time_point> frame_timestamp;
+      auto picture = encoder_run_t::picture_e::repeated;
 
       // Encode at a minimum FPS to avoid image quality issues with static content
-      if (!requested_idr_frame || images->peek()) {
-        if (auto img = images->pop(max_frametime)) {
-          frame_timestamp = img->frame_timestamp;
-          if (!frame_timestamp) {
-            if (!missing_frame_timestamp_warning_logged) {
-              BOOST_LOG(warning) << "Encoder received image without frame timestamp; substituting steady_clock::now()"sv;
-              missing_frame_timestamp_warning_logged = true;
-            }
-            frame_timestamp = std::chrono::steady_clock::now();
+      if (!requested_idr_frame || images->peek() || limiter.holding()) {
+        const auto now = std::chrono::steady_clock::now();
+        std::optional<limiter_t::frame_t> arrived;
+        if (auto img = images->pop(requested_idr_frame ? 0ns : limiter.wait(now, max_frametime))) {
+          if (!img->frame_timestamp && !missing_frame_timestamp_warning_logged) {
+            BOOST_LOG(warning) << "Encoder received image without frame timestamp; substituting steady_clock::now()"sv;
+            missing_frame_timestamp_warning_logged = true;
           }
-
-          auto current_timestamp = *frame_timestamp;
-          auto time_diff = current_timestamp - encode_frame_timestamp;
-
-          // If new frame comes in way too fast, just drop
-          if (time_diff < -frame_variation_threshold) {
-            continue;
-          }
-
-          if (session->convert(*img)) {
-            BOOST_LOG(error) << "Could not convert image"sv;
-            break;
-          }
-
-          if (time_diff < frame_variation_threshold) {
-            *frame_timestamp = encode_frame_timestamp;
-          } else {
-            encode_frame_timestamp = current_timestamp;
-          }
-
-          encode_frame_timestamp += encode_frame_threshold;
+          const auto captured = img->frame_timestamp.value_or(std::chrono::steady_clock::now());
+          arrived = limiter_t::frame_t {std::move(img), captured};
         } else if (!images->running()) {
           break;
+        }
+
+        // Newest picture first, but no more of them than the client asked for
+        if (auto frame = limiter.next(std::move(arrived), std::chrono::steady_clock::now(), requested_idr_frame)) {
+          const int converted = session->convert(*frame->picture);
+          if (converted < 0) {
+            BOOST_LOG(error) << "Could not convert image"sv;
+            return run.worked_for();
+          }
+
+          if (converted > 0) {
+            // Not ready: encode the previous picture again, as on a timeout.
+            picture = encoder_run_t::picture_e::late;
+          } else {
+            picture = encoder_run_t::picture_e::captured;
+            frame_timestamp = frame->captured;
+          }
+        } else if (limiter.holding()) {
+          continue;
         }
       }
 
       if (encode(frame_nr++, *session, packets, channel_data, frame_timestamp)) {
         BOOST_LOG(error) << "Could not encode video packet"sv;
-        break;
+        return run.worked_for();
       }
+      run.encoded(picture);
 
       session->request_normal_frame();
     }
+
+    return std::nullopt;
   }
 
   input::touch_port_t make_port(platf::display_t *display, const config_t &config) {
@@ -2930,10 +3055,64 @@ namespace video {
     };
   }
 
-  std::unique_ptr<platf::encode_device_t> make_encode_device(platf::display_t &disp, const encoder_t &encoder, const config_t &config) {
+#ifdef HAVE_PYROWAVE
+  /** Whether @p device can carry this 10-bit PyroWave stream; logs why not. */
+  static bool takes_ten_bit_pyrowave(platf::encode_device_t *device, const config_t &config, const sunshine_colorspace_t &colorspace) {
+    if (!pyrowave_ten_bit::colour_tag(colorspace)) {
+      BOOST_LOG(error) << "Refusing 10-bit PyroWave: it needs limited range, and Rec. 709 or HDR10 colours"sv;
+      return false;
+    }
+    auto *gpu = dynamic_cast<pyrowave::gpu_encode_device_t *>(device);
+    if (!gpu) {
+      BOOST_LOG(error) << "Refusing 10-bit PyroWave: the frames of this capture cannot be converted on the GPU, and there is no 10-bit conversion on the CPU"sv;
+      return false;
+    }
+    if (!gpu->can_encode_ten_bit(config.width, config.height)) {
+      BOOST_LOG(error) << "Refusing 10-bit PyroWave: this GPU cannot encode it at "sv << config.width << 'x' << config.height;
+      return false;
+    }
+    return true;
+  }
+#endif
+
+  /**
+   * An SDR client can meet a PQ capture: a physical monitor in HDR mode, or a
+   * shared display that another client set to HDR. Each client has its own
+   * encode device, so each gets the picture it asked for.
+   */
+  static void tone_map_for_sdr_client(platf::display_t &disp, platf::encode_device_t &device, const config_t &config) {
+    SS_HDR_METADATA metadata {};
+    const bool known = disp.get_hdr_metadata(metadata);
+    const auto peak = sdr_tone_map_peak(known ? metadata.maxDisplayLuminance : 0, known ? metadata.maxContentLightLevel : 0);
+    const bool converts = device.enable_sdr_tone_map(peak);
+    if (config.encoder_probe) {
+      return;
+    }
+    if (converts) {
+      BOOST_LOG(info) << "Tone mapping the HDR display ("sv << peak << " nits) to SDR for this client"sv;
+    } else {
+      BOOST_LOG(warning) << "The display is in HDR, the client asked for SDR and this encoder cannot convert it: "
+                            "colours will look washed out. "sv
+                         << (config.force_sdr ? "Turn HDR off on the host's display."sv : "Turn HDR on in the client, or off on the host."sv);
+    }
+  }
+
+  std::unique_ptr<platf::encode_device_t> make_encode_device(platf::display_t &disp, const encoder_t &encoder, const config_t &client_config) {
     std::unique_ptr<platf::encode_device_t> result;
 
-    auto colorspace = colorspace_from_client_config(config, disp.is_hdr());
+    const bool display_hdr = disp.is_hdr();
+    auto config = client_config;
+    if (display_hdr && config.accepts_hdr()) {
+      if (const auto refusal = disp.hdr_stream_refusal(); !refusal.empty()) {
+        // As for an app set to SDR: the stream keeps its bit depth, so this
+        // also works when HDR is turned on during it.
+        config.force_sdr = true;
+        if (!config.encoder_probe) {
+          BOOST_LOG(warning) << "Streaming this HDR display in SDR: "sv << refusal << '.';
+        }
+      }
+    }
+    auto colorspace = colorspace_from_client_config(config, display_hdr);
 
     platf::pix_fmt_e pix_fmt;
     if (config.chromaSamplingType == 1) {
@@ -2976,6 +3155,12 @@ namespace video {
       // RAM; one into system memory converts on the GPU when it can and on the
       // CPU otherwise.
       result = disp.make_pyrowave_encode_device();
+#ifdef HAVE_PYROWAVE
+      // Here and not when the encoder starts, which would be tried again.
+      if (colorspace.bit_depth == 10 && !takes_ten_bit_pyrowave(result.get(), config, colorspace)) {
+        return nullptr;
+      }
+#endif
       if (!result && encoder.platform_formats->dev_type == platf::mem_type_e::system) {
         result = disp.make_avcodec_encode_device(platf::pix_fmt_e::yuv420p);
       }
@@ -2990,6 +3175,10 @@ namespace video {
 
     if (result) {
       result->colorspace = colorspace;
+      // Before the encoder's frame is set, which decides the textures.
+      if (needs_sdr_tone_map(display_hdr, colorspace)) {
+        tone_map_for_sdr_client(disp, *result, config);
+      }
     }
 
     return result;
@@ -3048,6 +3237,7 @@ namespace video {
       synced_session_ctxs.emplace_back(std::make_unique<sync_session_ctx_t>(std::move(*ctx)));
     }
 
+    platf::display_refusal_t refusal;
     while (encode_session_ctx_queue.running()) {
       // Refresh display names since a display removal might have caused the reinitialization
       const auto streamed_display = display_p >= 0 && display_p < (int) display_names.size() ? display_names[display_p] : std::string {};
@@ -3063,7 +3253,7 @@ namespace video {
       }
 
       // reset_display() will sleep between retries
-      reset_display(disp, encoder.platform_formats->dev_type, display_names[display_p], synced_session_ctxs.front()->config);
+      reset_display(disp, encoder.platform_formats->dev_type, display_names[display_p], synced_session_ctxs.front()->config, &refusal);
       if (disp) {
         break;
       }
@@ -3080,7 +3270,11 @@ namespace video {
 
     std::vector<sync_session_t> synced_sessions;
     for (auto &ctx : synced_session_ctxs) {
+      // The stand-in picture primes the encoder; the same image then holds
+      // real captures, which count.
+      img->synthetic = true;
       auto synced_session = make_synced_session(disp.get(), encoder, *img, *ctx);
+      img->synthetic = false;
       if (!synced_session) {
         return encode_e::error;
       }
@@ -3131,7 +3325,8 @@ namespace video {
             ctx->idr_events->pop();
           }
 
-          if (frame_captured && pos->session->convert(*img)) {
+          const int converted = frame_captured ? pos->session->convert(*img) : 0;
+          if (converted < 0) {
             BOOST_LOG(error) << "Could not convert image"sv;
             ctx->shutdown_event->raise(true);
 
@@ -3139,7 +3334,8 @@ namespace video {
           }
 
           std::optional<std::chrono::steady_clock::time_point> frame_timestamp;
-          if (img) {
+          // A frame that was not ready encodes the previous picture again.
+          if (img && converted == 0) {
             frame_timestamp = img->frame_timestamp;
           }
 
@@ -3239,6 +3435,9 @@ namespace video {
     // Encoding takes place on this thread
     platf::adjust_thread_priority(platf::thread_priority_e::high);
 
+    encoder_retry_t retry;
+    std::weak_ptr<platf::display_t> retry_display;
+
     while (!shutdown_event->peek() && images->running()) {
       // Wait for the main capture event when the display is being reinitialized
       if (capture_context.reinit_event.peek()) {
@@ -3256,6 +3455,12 @@ namespace video {
         display = capture_context.display_wp->lock();
       }
 
+      // Failures while a display was going away don't count against the next.
+      if (retry_display.owner_before(display) || display.owner_before(retry_display)) {
+        retry = {};
+        retry_display = display;
+      }
+
       auto &encoder = *capture_context.encoder_p;
 
       auto encode_device = make_encode_device(*display, encoder, config);
@@ -3269,7 +3474,7 @@ namespace video {
       // Update client with our current HDR display state
       hdr_event->raise(prepare_hdr_info(*display, *encode_device, config));
 
-      encode_run(
+      const auto failed_after = encode_run(
         frame_nr,
         mail,
         images,
@@ -3280,6 +3485,17 @@ namespace video {
         *capture_context.encoder_p,
         channel_data
       );
+
+      if (!failed_after || shutdown_event->peek() || !images->running()) {
+        continue;
+      }
+      if (!retry.failed(*failed_after)) {
+        BOOST_LOG(error) << "The video encoder ["sv << encoder.name << "] failed "sv << encoder_retry_t::MAX_FAILURES << " times in a row. Ending the session."sv;
+        return;
+      }
+      // The capture thread can't replace the display while this holds it.
+      display.reset();
+      std::this_thread::sleep_for(encoder_retry_t::DELAY);
     }
   }
 
@@ -3381,6 +3597,9 @@ namespace video {
     {
       // Image buffers are large, so we use a separate scope to free it immediately after convert()
       auto img = disp->alloc_img();
+      if (img) {
+        img->synthetic = true;
+      }
       if (!img || disp->dummy_img(img.get()) || session->convert(*img)) {
         return -1;
       }
@@ -3693,6 +3912,90 @@ namespace video {
     return true;
   }
 
+  /**
+   * @brief Point Vulkan Video at the GPU a private KWin desktop renders on.
+   *
+   * KWin's virtual backend renders on the first DRM device it can open, and
+   * the encoder probe ranks adapters on its own, so on a host with two GPUs
+   * they can disagree and the desktop's DMA-BUFs cannot be imported. When
+   * they do, use the Vulkan adapter on the desktop's GPU if it passes the
+   * encoder probe; otherwise keep the probed adapter and let the capture
+   * check report the mismatch. Only called while no stream is running.
+   */
+#ifdef HERMES_BUILD_WAYLAND
+  static void follow_private_compositor_gpu(const std::string &wayland_socket) {
+    using namespace std::literals;
+    const auto producer = wl::private_compositor_render_node(wayland_socket);
+    if (producer.empty()) {
+      return;
+    }
+    const auto renders_on = [&](const std::string &node) {
+      std::error_code ec;
+      return !node.empty() && std::filesystem::equivalent(producer, node, ec);
+    };
+    if (const auto options = vulkan_capture_options(); options && renders_on(options->render_node)) {
+      return;
+    }
+
+    const auto probed = selected_vulkan_adapter;
+    const auto h264 = vulkan.h264.capabilities;
+    const auto hevc = vulkan.hevc.capabilities;
+    const auto av1 = vulkan.av1.capabilities;
+    const bool intra_refresh = probe_saw_intra_refresh;
+    const int hevc_mode = active_hevc_mode;
+    const int av1_mode = active_av1_mode;
+    const bool old_probe_without_display = std::exchange(probe_without_display, true);
+    const auto restore_display_probe = util::fail_guard([&] { probe_without_display = old_probe_without_display; });
+    for (const auto &adapter : vulkan_adapters()) {
+      if (probed.uuid && adapter.uuid == probed.uuid) {
+        continue;
+      }
+      selected_vulkan_adapter = adapter;
+      const auto options = vulkan_capture_options();
+      if (!options || !renders_on(options->render_node)) {
+        continue;
+      }
+      // Probe this GPU against the configured modes, not the ones the first
+      // probe resolved from another GPU's capabilities.
+      active_hevc_mode = config::video.hevc_mode;
+      active_av1_mode = config::video.av1_mode;
+      if (validate_encoder(vulkan, false)) {
+        // As the encoder probe does: keep the encoder if it lacks a required
+        // mode, then resolve Auto from this GPU.
+        if ((active_hevc_mode == 3 && !vulkan.hevc[encoder_t::DYNAMIC_RANGE]) ||
+            (active_hevc_mode == 2 && !vulkan.hevc[encoder_t::PASSED])) {
+          BOOST_LOG(warning) << "Encoder [vulkan] does not support the configured HEVC mode on ["sv << adapter.name << ']';
+          active_hevc_mode = 0;
+        }
+        if ((active_av1_mode == 3 && !vulkan.av1[encoder_t::DYNAMIC_RANGE]) ||
+            (active_av1_mode == 2 && !vulkan.av1[encoder_t::PASSED])) {
+          BOOST_LOG(warning) << "Encoder [vulkan] does not support the configured AV1 mode on ["sv << adapter.name << ']';
+          active_av1_mode = 0;
+        }
+        if (active_hevc_mode == 0) {
+          active_hevc_mode = vulkan.hevc[encoder_t::PASSED] ? (vulkan.hevc[encoder_t::DYNAMIC_RANGE] ? 3 : 2) : 1;
+        }
+        if (active_av1_mode == 0) {
+          active_av1_mode = vulkan.av1[encoder_t::PASSED] ? (vulkan.av1[encoder_t::DYNAMIC_RANGE] ? 3 : 2) : 1;
+        }
+        BOOST_LOG(info) << "Vulkan Video uses ["sv << adapter.name << "], the GPU the private KWin desktop renders on ("sv
+                        << producer << ")."sv;
+        return;
+      }
+      break;
+    }
+    selected_vulkan_adapter = probed;
+    vulkan.h264.capabilities = h264;
+    vulkan.hevc.capabilities = hevc;
+    vulkan.av1.capabilities = av1;
+    probe_saw_intra_refresh = intra_refresh;
+    active_hevc_mode = hevc_mode;
+    active_av1_mode = av1_mode;
+    BOOST_LOG(warning) << "The private KWin desktop renders on "sv << producer
+                       << ", and no Vulkan Video adapter on that GPU passed the encoder probe."sv;
+  }
+#endif
+
   std::optional<capture_readiness_mode_t> choose_capture_readiness_mode(
     bool client_hdr_requested, bool display_hdr, bool hevc_hdr_supported, bool av1_hdr_supported
   ) {
@@ -3714,22 +4017,30 @@ namespace video {
   }
 
   static capture_readiness_status_e check_capture_frame(
-    platf::display_t &disp, const encoder_t &encoder, const config_t &config,
-    platf::img_t &frame, bool client_hdr_requested, const std::string &label,
-    std::string &failure, capture_readiness_t &result
+    platf::display_t &disp,
+    const encoder_t &encoder,
+    const config_t &config,
+    platf::img_t &frame,
+    bool client_hdr_requested,
+    const std::string &label,
+    std::string &failure,
+    capture_readiness_t &result,
+    bool &frame_not_ready
   ) {
     using namespace std::literals;
+    frame_not_ready = false;
     platf::note_vaapi_encode_gpu(-1);
+    if (client_hdr_requested && disp.is_hdr()) {
+      if (const auto refusal = disp.hdr_stream_refusal(); !refusal.empty()) {
+        // A running stream goes on in SDR. A launch can still choose.
+        failure = refusal;
+        return capture_readiness_status_e::retry_sdr;
+      }
+    }
     auto encode_device = make_encode_device(disp, encoder, config);
     if (!encode_device) {
       failure = "The " + std::string {encoder.name} + " encoder cannot take frames from " + label;
       return capture_readiness_status_e::failed;
-    }
-    const auto *avcodec_device = dynamic_cast<const platf::avcodec_encode_device_t *>(encode_device.get());
-    if (encoder.name == vulkan.name && client_hdr_requested && disp.is_hdr() && avcodec_device &&
-        !supports_vulkan_hdr_input(avcodec_device->host_input_format)) {
-      failure = "Vulkan Video HDR requires an active 10-bit PQ Hermes-KMS scanout";
-      return capture_readiness_status_e::retry_sdr;
     }
     auto session = make_encode_session(&disp, encoder, config, disp.width, disp.height, std::move(encode_device));
     if (!session) {
@@ -3739,8 +4050,13 @@ namespace video {
     if (&encoder == &vulkan) {
       BOOST_LOG(debug) << "Vulkan capture check: converting the first live DMA-BUF frame"sv;
     }
-    if (session->convert(frame)) {
-      failure = "A frame from " + label + " could not be imported or converted on the " + std::string {encoder.name} + " encoder's GPU";
+    if (const auto converted = session->convert(frame); converted != 0) {
+      // Not ready (the producer is still drawing it): the caller retries
+      // with a fresh frame instead of judging the path on this one.
+      frame_not_ready = converted > 0;
+      failure = frame_not_ready ?
+                  "The frame from " + label + " was still being drawn when the " + std::string {encoder.name} + " encoder needed it" :
+                  "A frame from " + label + " could not be imported or converted on the " + std::string {encoder.name} + " encoder's GPU";
       return capture_readiness_status_e::failed;
     }
     if (&encoder == &vulkan) {
@@ -3774,6 +4090,54 @@ namespace video {
     return capture_readiness_status_e::ready;
   }
 
+  namespace detail {
+    checked_frame_t capture_checked_frame(
+      platf::display_t &disp,
+      std::chrono::steady_clock::time_point deadline,
+      const std::function<bool(platf::img_t &)> &check
+    ) {
+      checked_frame_t seen;
+      std::vector<std::shared_ptr<platf::img_t>> pool;
+      bool cursor = false;
+      seen.status = disp.capture(
+        [&](std::shared_ptr<platf::img_t> &&img, bool frame_captured) {
+          // The deadline bounds when a new frame may still be checked; a
+          // frame arriving after it is not started on.
+          if (std::chrono::steady_clock::now() >= deadline) {
+            seen.timed_out = true;
+            return false;
+          }
+          if (frame_captured && img) {
+            seen.frame_seen = true;
+            seen.late = check(*img);
+            // Release the frame (and its lease) before waiting for the next.
+            img.reset();
+            if (!seen.late) {
+              seen.checked = true;
+              return false;
+            }
+          }
+          return true;
+        },
+        [&](std::shared_ptr<platf::img_t> &img_out) {
+          for (auto &img : pool) {
+            if (img.use_count() == 1) {
+              img_out = img;
+              return true;
+            }
+          }
+          if (pool.size() >= 3) {
+            return false;
+          }
+          img_out = pool.emplace_back(disp.alloc_img());
+          return static_cast<bool>(img_out);
+        },
+        &cursor
+      );
+      return seen;
+    }
+  }  // namespace detail
+
   static capture_readiness_status_e check_capture_path_impl(const config_t &stream, std::string &failure, capture_readiness_t &result) {
     using namespace std::literals;
     if (!chosen_encoder) {
@@ -3781,6 +4145,11 @@ namespace video {
       return capture_readiness_status_e::failed;
     }
     const auto &encoder = *chosen_encoder;
+#ifdef HERMES_BUILD_WAYLAND
+    if (&encoder == &vulkan && !stream.kwin_wayland_socket.empty()) {
+      follow_private_compositor_gpu(stream.kwin_wayland_socket);
+    }
+#endif
     // The display the stream's capture will open, chosen the same way: the
     // session's own, else the one this launch set up, else the configured
     // output among those present.
@@ -3801,8 +4170,8 @@ namespace video {
     result.capture = label;
 
     // First open a probe-only display to learn the effective output mode;
-    // virtual displays may legitimately fall back to SDR despite an HDR request,
-    // and standard Moonlight clients do not pass hdrMode on HTTP /launch.
+    // virtual displays may legitimately fall back to SDR despite an HDR request.
+    // An SDR request is checked in SDR on an HDR output too, tone-mapped.
     config_t config = stream;
     config.width = 1920;
     config.height = 1080;
@@ -3824,8 +4193,7 @@ namespace video {
     }
 
     const bool display_hdr = disp->is_hdr();
-    const bool requires_hdr = disp->requires_hdr_for_hdr_output();
-    const bool validate_hdr = stream.dynamicRange || (display_hdr && requires_hdr);
+    const bool validate_hdr = stream.dynamicRange;
     if (validate_hdr) {
       const auto mode = choose_capture_readiness_mode(
         true, display_hdr,
@@ -3848,8 +4216,10 @@ namespace video {
     disp.reset();
     disp = platf::display(encoder.platform_formats->dev_type, name, config);
     if (!disp) {
-      failure = "Capture could not open " + label +
-                (validate_hdr && display_hdr ? " in HDR mode" : "");
+      failure = display_hdr && !validate_hdr ?
+                  "The display is in HDR and encoder [" + std::string {encoder.name} +
+                    "] cannot stream it in SDR. Turn HDR on in the client, or off on the host" :
+                  "Capture could not open " + label + (display_hdr ? " in HDR mode" : "");
       return capture_readiness_status_e::failed;
     }
     if (disp->is_hdr() != display_hdr) {
@@ -3870,42 +4240,57 @@ namespace video {
       result.gpu = platf::encode_gpu_description(encoder.platform_formats->dev_type == platf::mem_type_e::cuda);
     }
 
-    // One real frame. Capture backends call back on every poll, with
-    // frame_captured false when nothing changed, so a deadline here ends it.
-    std::shared_ptr<platf::img_t> frame;
+    // One real frame that the encoder can take, from one capture. Capture
+    // backends call back on every poll, with frame_captured false when nothing
+    // changed, so a deadline here ends it. A frame still being drawn when the
+    // encoder needs it says nothing about the path: it is released and the
+    // next frame of the same capture is checked, within the same 5 seconds.
+    // Capturing again instead would ask some backends (private KWin) for a
+    // second screencast while the first is still open.
     const auto deadline = std::chrono::steady_clock::now() + 5s;
-    bool timed_out = false;
-    std::vector<std::shared_ptr<platf::img_t>> pool;
-    bool cursor = false;
-    const auto status = disp->capture(
-      [&](std::shared_ptr<platf::img_t> &&img, bool frame_captured) {
-        if (frame_captured && img) {
-          frame = std::move(img);
-          return false;
-        }
-        if (std::chrono::steady_clock::now() >= deadline) {
-          timed_out = true;
-          return false;
-        }
-        return true;
-      },
-      [&](std::shared_ptr<platf::img_t> &img_out) {
-        for (auto &img : pool) {
-          if (img.use_count() == 1) {
-            img_out = img;
-            return true;
+    const auto preferred_format = config.videoFormat;
+    auto readiness = capture_readiness_status_e::failed;
+    const auto check_frame = [&](platf::img_t &frame) {
+      bool frame_not_ready = false;
+      config.videoFormat = preferred_format;
+      readiness = check_capture_frame(*disp, encoder, config, frame, stream.dynamicRange, label, failure, result, frame_not_ready);
+      if (!frame_not_ready && readiness == capture_readiness_status_e::failed) {
+        // The requested display mode can exceed an individual codec's usable
+        // limits (H.264 often stops at 4096 pixels) even when the adapter
+        // passed the general codec probe. Try the
+        // other advertised codecs at the same color depth on this scanout.
+        for (const auto format : {1, 2}) {
+          const auto &codec = format == 1 ? encoder.hevc : encoder.av1;
+          const auto active_mode = format == 1 ? active_hevc_mode : active_av1_mode;
+          if (format == preferred_format || active_mode < (config.dynamicRange ? 3 : 2) || !codec[encoder_t::PASSED] ||
+              (config.dynamicRange && !codec[encoder_t::DYNAMIC_RANGE])) {
+            continue;
+          }
+
+          BOOST_LOG(info) << "Capture readiness: "sv << failure << "; trying ["sv << codec.name << ']';
+          config.videoFormat = format;
+          readiness = check_capture_frame(*disp, encoder, config, frame, stream.dynamicRange, label, failure, result, frame_not_ready);
+          if (frame_not_ready || readiness != capture_readiness_status_e::failed) {
+            break;
           }
         }
-        if (pool.size() >= 3) {
-          return false;
-        }
-        img_out = pool.emplace_back(disp->alloc_img());
-        return static_cast<bool>(img_out);
-      },
-      &cursor
-    );
-    if (!frame) {
-      if (timed_out || status == platf::capture_e::timeout) {
+      }
+      return frame_not_ready;
+    };
+    const auto captured = detail::capture_checked_frame(*disp, deadline, [&](platf::img_t &frame) {
+      const bool not_ready = check_frame(frame);
+      if (not_ready) {
+        BOOST_LOG(info) << "Capture readiness: "sv << failure << "; trying a newer frame"sv;
+      }
+      return not_ready;
+    });
+    if (!captured.checked) {
+      const bool timed_out = captured.timed_out || captured.status == platf::capture_e::timeout;
+      if (captured.late && timed_out) {
+        failure = std::string {encoder.name} + " could not get a finished frame from " + label + " within 5 seconds";
+        return capture_readiness_status_e::failed;
+      }
+      if (!captured.frame_seen && timed_out) {
         if (&encoder == &vulkan) {
           failure = "Vulkan Video could not verify a frame from " + label + " within 5 seconds";
           return capture_readiness_status_e::failed;
@@ -3916,29 +4301,6 @@ namespace video {
       }
       failure = "Capture failed on " + label;
       return capture_readiness_status_e::failed;
-    }
-
-    const auto preferred_format = config.videoFormat;
-    auto readiness = check_capture_frame(*disp, encoder, config, *frame, stream.dynamicRange, label, failure, result);
-    if (&encoder == &vulkan && readiness == capture_readiness_status_e::failed) {
-      // The requested display mode can exceed an individual codec's usable
-      // limits even when the adapter passed the general codec probe. Try the
-      // other advertised codecs at the same color depth on this scanout.
-      for (const auto format : {1, 2}) {
-        const auto &codec = format == 1 ? encoder.hevc : encoder.av1;
-        const auto active_mode = format == 1 ? active_hevc_mode : active_av1_mode;
-        if (format == preferred_format || active_mode < (config.dynamicRange ? 3 : 2) || !codec[encoder_t::PASSED] ||
-            (config.dynamicRange && !codec[encoder_t::DYNAMIC_RANGE])) {
-          continue;
-        }
-
-        BOOST_LOG(info) << "Capture readiness: "sv << failure << "; trying ["sv << codec.name << ']';
-        config.videoFormat = format;
-        readiness = check_capture_frame(*disp, encoder, config, *frame, stream.dynamicRange, label, failure, result);
-        if (readiness != capture_readiness_status_e::failed) {
-          break;
-        }
-      }
     }
     if (readiness != capture_readiness_status_e::ready) {
       return readiness;
@@ -3959,7 +4321,19 @@ namespace video {
   capture_readiness_status_e check_capture_path(const config_t &stream, std::string &failure, const std::string &client) {
     capture_readiness_t result;
     result.client = client;
-    const auto status = check_capture_path_impl(stream, failure, result);
+    last_pixel_trace = {};
+    strict_refused = false;
+    auto status = check_capture_path_impl(stream, failure, result);
+    if (strict_refused) {
+      failure = "Strict GPU-only is on, and " + (result.encoder.empty() ? "this host"s : result.encoder) +
+                (last_pixel_trace.software_encode ? " encodes in software" :
+                 last_pixel_trace.cpu_frames      ? " gets this screen's frames through CPU memory" :
+                                                    " cannot confirm this screen's frames stay in GPU memory");
+      status = capture_readiness_status_e::failed;
+    }
+    if (status == capture_readiness_status_e::ready && result.frame_seen) {
+      result.pixel_path = last_pixel_trace.path();
+    }
     result.checked = true;
     result.ok = status == capture_readiness_status_e::ready;
     result.failure = result.ok ? std::string {} : failure;
@@ -4135,6 +4509,10 @@ namespace video {
         break;
       });
     }
+
+#ifdef HAVE_PYROWAVE
+    pyrowave_captures_to_memory = pyrowave_capture_encoder() == &software;
+#endif
 
     if (chosen_encoder == nullptr) {
       const auto output_name {display_device::map_output_name(config::video.output_name)};

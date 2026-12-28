@@ -61,6 +61,7 @@
 // local includes
 #include "bounded_command.h"
 #include "card_broker.h"
+#include "evdi_wait.h"
 #include "hermes_kms_capture.h"
 #include "misc.h"
 #include "src/config.h"
@@ -412,7 +413,6 @@ namespace VDISPLAY {
                                    const unsigned int edid_length,
                                    const uint32_t sku_area_limit);
   typedef void (*fn_evdi_disconnect)(evdi_handle handle);
-  typedef void (*fn_evdi_grab_pixels)(evdi_handle handle, struct evdi_rect *rects, int *num_rects);
   typedef void (*fn_evdi_register_buffer)(evdi_handle handle, struct evdi_buffer buffer);
   typedef void (*fn_evdi_unregister_buffer)(evdi_handle handle, int bufferId);
   typedef bool (*fn_evdi_request_update)(evdi_handle handle, int bufferId);
@@ -429,7 +429,7 @@ namespace VDISPLAY {
     fn_evdi_close close;
     fn_evdi_connect connect;
     fn_evdi_disconnect disconnect;
-    fn_evdi_grab_pixels grab_pixels;
+    bool (*grab_pixels)(evdi_handle handle, EvdiBuffer &buffer);  // ours, see grab_evdi_pixels()
     fn_evdi_register_buffer register_buffer;
     fn_evdi_unregister_buffer unregister_buffer;
     fn_evdi_request_update request_update;
@@ -532,6 +532,31 @@ namespace VDISPLAY {
     return config::video.virtual_display_backend == "hermes_kms" ? VirtualDisplayBackend::HERMES_KMS : VirtualDisplayBackend::EVDI;
   }
 
+  bool sharedMultiOutputBackendSelected(const std::string &backend_name, compositor_e compositor) {
+    if (backend_name == "none") {
+      return false;
+    }
+    if (compositor == compositor_e::hyprland) {
+      return true;
+    }
+    return backend_name == "hermes_kms";
+  }
+
+  bool sharedMultiOutputBackendSelected() {
+    return sharedMultiOutputBackendSelected(config::video.virtual_display_backend, sessionCompositor());
+  }
+
+  sdr_display_e sdrVirtualDisplay() {
+    switch (selected_backend()) {
+      case VirtualDisplayBackend::EVDI:
+        return sdr_display_e::evdi;
+      case VirtualDisplayBackend::HYPRLAND_HEADLESS:
+        return sdr_display_e::hyprland;
+      default:
+        return sdr_display_e::none;
+    }
+  }
+
   static const char *backend_name(VirtualDisplayBackend backend) {
     switch (backend) {
       case VirtualDisplayBackend::HERMES_KMS:
@@ -600,7 +625,8 @@ namespace VDISPLAY {
 
       size_t written = 0;
       while (written < command.size()) {
-        const ssize_t n = write(fd, command.data() + written, command.size() - written);
+        // Hyprland may close the connection first; that must not raise SIGPIPE.
+        const ssize_t n = ::send(fd, command.data() + written, command.size() - written, MSG_NOSIGNAL);
         if (n <= 0) {
           if (n < 0 && errno == EINTR) {
             continue;
@@ -628,6 +654,38 @@ namespace VDISPLAY {
       return reply;
     }
 
+    struct monitor_state_t {
+      int width {0};
+      int height {0};
+      double refresh_hz {0};
+      bool disabled {false};
+    };
+
+    /** Current geometry of one output, as Hyprland reports it. */
+    static std::optional<monitor_state_t> monitor_state(const std::string &name) {
+      const auto reply = request("j/monitors");
+      if (!reply) {
+        return std::nullopt;
+      }
+      try {
+        const auto monitors = nlohmann::json::parse(*reply);
+        for (const auto &monitor : monitors) {
+          if (monitor.value("name", std::string {}) != name) {
+            continue;
+          }
+          monitor_state_t state;
+          state.width = monitor.value("width", 0);
+          state.height = monitor.value("height", 0);
+          state.refresh_hz = monitor.value("refreshRate", 0.0);
+          state.disabled = monitor.value("disabled", false);
+          return state;
+        }
+      } catch (const nlohmann::json::exception &e) {
+        BOOST_LOG(warning) << "[VDISPLAY] Could not read Hyprland's monitor list: " << e.what();
+      }
+      return std::nullopt;
+    }
+
     /** Names of every output Hyprland currently drives. */
     static std::vector<std::string> monitor_names() {
       std::vector<std::string> names;
@@ -651,6 +709,11 @@ namespace VDISPLAY {
     /**
      * @brief Create a headless output and return the name Hyprland gave it.
      *
+     * Hyprland and desktop setups on top of it keep workspaces and rules by
+     * output name, and HEADLESS-N is a new name every time, so the output is
+     * asked for by name where hyprlandHeadlessName() gives one. A refused name
+     * is one an output that is not listed holds, such as a disabled one.
+     *
      * The reply to `output create` is just "ok" - it does not name what was
      * created - and the HEADLESS counter does not reset when an output is
      * removed, so the second output of a session is HEADLESS-2 even when it is
@@ -663,7 +726,13 @@ namespace VDISPLAY {
         before.insert(std::move(name));
       }
 
-      const auto reply = request("/output create headless");
+      const auto wanted = hyprlandHeadlessName(request("j/version").value_or(""), before);
+      auto reply = request(wanted.empty() ? "/output create headless" : "/output create headless " + wanted);
+      if (!wanted.empty() && reply && reply->rfind("ok", 0) != 0) {
+        BOOST_LOG(info) << "[VDISPLAY] Hyprland did not take the output name " << wanted << " (" << *reply
+                        << "); letting it pick one.";
+        reply = request("/output create headless");
+      }
       if (!reply || reply->rfind("ok", 0) != 0) {
         BOOST_LOG(error) << "[VDISPLAY] Hyprland refused to create a headless output"
                          << (reply ? ": " + *reply : " (no reply from its socket).");
@@ -692,15 +761,16 @@ namespace VDISPLAY {
      * that matches the output, but that state lives in the requesting
      * client's manager object and is erased when the client disconnects.
      * configure_virtual_output() destroys its connection on return, so the
-     * next rule reload - a physical display powering off is enough, and so is
-     * a config reload - finds nothing of what Hermes applied and puts the
-     * headless output back on the catch-all rule: on a scaled desktop that
-     * means a different mode, a different scale and an auto position, while
-     * the stream keeps encoding the size it negotiated. A rule keyed by the
-     * output's name is what `hyprctl keyword monitor` adds by hand, and it is
-     * what the reload finds. Rules replace by name and HEADLESS-N names are
-     * not reused, so one stale rule per session name remains until the next
-     * config reload; it matches nothing once its output is gone.
+     * next rule reload - a physical display powering off is enough - finds
+     * nothing of what Hermes applied and puts the headless output back on the
+     * catch-all rule: on a scaled desktop that means a different mode, a
+     * different scale and an auto position, while the stream keeps encoding
+     * the size it negotiated. A rule keyed by the output's name is what
+     * `hyprctl keyword monitor` adds by hand, and it is what the reload finds.
+     * Rules replace by name, so the rule of an earlier session only holds
+     * until this one is set. A full Hyprland config reload also clears runtime
+     * rules; ensureHyprlandOutputMode() re-pins this one when capture notices
+     * the output was reset.
      *
      * The rule goes through `eval hl.monitor({...})` first, the only form
      * Hyprland main still registers, and through `keyword monitor` when eval
@@ -715,14 +785,14 @@ namespace VDISPLAY {
      * future `mirror` layout on Hyprland belongs in this rule too, through
      * Hyprland's `mirror` option, not in overlapping positions.
      */
-    static void pin_output(const std::string &name, int width, int height, int refresh_mhz) {
+    static bool pin_output(const std::string &name, int width, int height, int refresh_mhz) {
       if (width <= 0 || height <= 0) {
-        return;
+        return false;
       }
       // The name is interpolated into a Lua expression and a config line.
       if (!safe_output_name(name)) {
         BOOST_LOG(warning) << "[VDISPLAY] Refusing to pin a Hyprland monitor rule for an unsafe output name.";
-        return;
+        return false;
       }
       std::string mode = std::to_string(width) + "x" + std::to_string(height);
       if (refresh_mhz > 0) {
@@ -742,9 +812,10 @@ namespace VDISPLAY {
       if (!reply || reply->rfind("ok", 0) != 0) {
         BOOST_LOG(warning) << "[VDISPLAY] Hyprland refused the monitor rule '" << rule << "'"
                            << (reply ? ": " + *reply : " (no reply from its socket).");
-        return;
+        return false;
       }
       BOOST_LOG(info) << "[VDISPLAY] Pinned Hyprland monitor rule '" << rule << "'";
+      return true;
     }
 
     static bool remove_output(const std::string &name) {
@@ -1867,6 +1938,7 @@ namespace VDISPLAY {
     std::array<uint64_t, 2> session_token;
     std::shared_ptr<EvdiBuffer> evdi_buffer;
     int evdi_buffer_id;
+    bool evdi_power_event {false};  // the last look at the EVDI display found a power event
     virtual_display_layout_e layout {virtual_display_layout_e::extend};
   };
 
@@ -1921,6 +1993,46 @@ namespace VDISPLAY {
     }
 
   }  // namespace
+
+  std::string hyprlandHeadlessName(const std::string &version, const std::set<std::string> &taken) {
+    int major = 0;
+    int minor = 0;
+    try {
+      const auto reply = nlohmann::json::parse(version);
+      // "version" came in 0.45; before that only the git tag says it.
+      const auto number = reply.value("version", reply.value("tag", ""));
+      std::sscanf(number.c_str(), number.starts_with('v') ? "v%d.%d" : "%d.%d", &major, &minor);
+    } catch (const nlohmann::json::exception &) {
+      // An unknown version gets no name.
+    }
+    if (major == 0 && minor < 42) {
+      return {};
+    }
+
+    for (int slot = 1;; ++slot) {
+      auto name = "HERMES-HEADLESS-" + std::to_string(slot);
+      if (!taken.contains(name)) {
+        return name;
+      }
+    }
+  }
+
+  bool hyprlandHeadlessModeMatches(
+    int current_width,
+    int current_height,
+    double current_refresh_hz,
+    int requested_width,
+    int requested_height,
+    int requested_refresh_mhz
+  ) {
+    if (current_width != requested_width || current_height != requested_height) {
+      return false;
+    }
+    if (current_refresh_hz <= 0 || requested_refresh_mhz <= 0) {
+      return true;
+    }
+    return std::abs(current_refresh_hz - requested_refresh_mhz / 1000.0) <= 0.5;
+  }
 
   compositor_e compositorFromDesktopNames(const std::string &desktop_names) {
     // "wlroots" is a family name, not a compositor: Hyprland advertises it too,
@@ -4129,6 +4241,9 @@ namespace VDISPLAY {
       std::string product;
       std::string serial;
       std::vector<mode_t> modes;
+      /// Settings a config has to repeat, as ApplyMonitorsConfig takes them:
+      /// Mutter resets what is left out, which turns a monitor's HDR off.
+      std::string properties;
     };
 
     /// Values of Mutter's "layout-mode" property.
@@ -4146,6 +4261,15 @@ namespace VDISPLAY {
       // in use, so that is the default rather than a guess.
       layout_mode_e layout_mode {layout_mode_e::logical};
       bool global_scale_required {false};
+
+      /// For the output Hermes drives, which starts from Mutter's defaults.
+      void drop_properties(const std::string &connector) {
+        for (auto &monitor : monitors) {
+          if (monitor.connector == connector) {
+            monitor.properties.clear();
+          }
+        }
+      }
 
       const monitor_t *find_monitor(const std::string &connector) const {
         for (const auto &monitor : monitors) {
@@ -4321,6 +4445,41 @@ namespace VDISPLAY {
       return literal;
     }
 
+    /**
+     * The monitor settings in @p properties that a config can carry, without
+     * the ones at their default. Mutter reports "is-underscanning" where a
+     * config takes "underscanning".
+     */
+    static std::string kept_monitor_properties(std::string properties) {
+      std::string kept;
+      if (!strip_variant(properties, '{', '}')) {
+        return kept;
+      }
+      const auto keep = [&kept](const std::string &entry) {
+        kept += (kept.empty() ? "" : ", ") + entry;
+      };
+      for (const auto &entry : split_variant(properties)) {
+        const size_t colon = entry.find(':');
+        if (colon == std::string::npos) {
+          continue;
+        }
+        const std::string key = unquote_variant(trim_variant(entry.substr(0, colon)));
+        std::string value = trim_variant(entry.substr(colon + 1));
+        strip_variant(value, '<', '>');
+        value = numeric_variant(value);
+        if (key == "is-underscanning") {
+          if (value == "true") {
+            keep("'underscanning': <true>");
+          }
+        } else if (key == "color-mode" || key == "rgb-range") {
+          if (!value.empty() && value != "0" && std::ranges::all_of(value, [](unsigned char c) { return std::isdigit(c); })) {
+            keep("'" + key + "': <uint32 " + value + ">");
+          }
+        }
+      }
+      return kept;
+    }
+
     static bool parse_current_state(const std::string &reply, state_t &out) {
       std::string body = trim_variant(reply);
       if (!strip_variant(body, '(', ')')) {
@@ -4392,6 +4551,9 @@ namespace VDISPLAY {
             out.current_mode[connector] = parsed_mode.id;
           }
           parsed_monitor.modes.emplace_back(std::move(parsed_mode));
+        }
+        if (fields.size() >= 3) {
+          parsed_monitor.properties = kept_monitor_properties(fields[2]);
         }
         out.monitors.emplace_back(std::move(parsed_monitor));
       }
@@ -4496,7 +4658,8 @@ namespace VDISPLAY {
             return false;
           }
           argument += (j ? ", ('" : "('");
-          argument += connector + "', '" + mode_id + "', @a{sv} {})";
+          const auto *monitor = state.find_monitor(connector);
+          argument += connector + "', '" + mode_id + "', @a{sv} {" + (monitor ? monitor->properties : std::string {}) + "})";
         }
         argument += "])";
       }
@@ -4686,6 +4849,7 @@ namespace VDISPLAY {
       if (chosen->current) {
         return mode_push::already_set;
       }
+      state.drop_properties(connector);
 
       std::vector<logical_monitor_t> layout = state.logical_monitors;
       const auto owner = std::find_if(layout.begin(), layout.end(), [&connector](const logical_monitor_t &lm) {
@@ -4950,7 +5114,7 @@ namespace VDISPLAY {
 
     /**
      * Every character a config built by build_apply_argument() can contain.
-     * The argument is interpolated into a gdbus command line, and one read back
+     * The argument is interpolated into a gdbus command line, in double quotes, and one read back
      * from disk has not been through that builder, so it is checked before use.
      */
     static bool safe_apply_argument(const std::string &argument) {
@@ -4960,7 +5124,7 @@ namespace VDISPLAY {
       return std::all_of(argument.begin(), argument.end(), [](unsigned char c) {
         return std::isalnum(c) || c == '(' || c == ')' || c == '[' || c == ']' || c == '{' || c == '}' ||
                c == '\'' || c == ',' || c == ' ' || c == '.' || c == '-' || c == '_' || c == '@' ||
-               c == '+' || c == ':';
+               c == '+' || c == ':' || c == '<' || c == '>';
       });
     }
 
@@ -5136,6 +5300,7 @@ namespace VDISPLAY {
       only.primary = "true";
       only.connectors.emplace_back(connector);
 
+      state.drop_properties(connector);
       return build_apply_argument(state, {only}, argument) ? layout_change::ready :
                                                              layout_change::unavailable;
     }
@@ -5241,6 +5406,7 @@ namespace VDISPLAY {
         return layout_change::unavailable;
       }
 
+      state.drop_properties(connector);
       return build_apply_argument(state, layout, argument, {{connector, chosen->id}}) ?
                layout_change::ready :
                layout_change::unavailable;
@@ -5613,8 +5779,13 @@ namespace VDISPLAY {
     static std::string layout_signature() {
       state_t state;
       std::string signature;
-      if (!parse_current_state(command_output(get_current_state_command), state) ||
-          !build_restore_layout(state, signature)) {
+      if (!parse_current_state(command_output(get_current_state_command), state)) {
+        return {};
+      }
+      for (auto &monitor : state.monitors) {
+        monitor.properties.clear();  // Colour settings do not move an output.
+      }
+      if (!build_restore_layout(state, signature)) {
         return {};
       }
       return signature;
@@ -5742,7 +5913,9 @@ namespace VDISPLAY {
 
   uint64_t EvdiBuffer::wait_for_update(uint64_t last_frame, std::chrono::milliseconds timeout) {
     std::unique_lock<std::mutex> lock(mutex_);
-    condition_.wait_for(lock, timeout, [&] { return frame_number() > last_frame; });
+    condition_.wait_for(lock, timeout, [&] {
+      return frame_number() > last_frame || retired();
+    });
     return frame_number();
   }
 
@@ -5755,13 +5928,58 @@ namespace VDISPLAY {
   }
 
   void EvdiBuffer::mark_updated() {
-    frame_number_.fetch_add(1, std::memory_order_release);
+    {
+      // Without the mutex, a waiter that has just checked the number but does
+      // not sleep yet would miss this frame's notification.
+      std::lock_guard<std::mutex> lock(mutex_);
+      frame_number_.fetch_add(1, std::memory_order_release);
+    }
+    condition_.notify_all();
+  }
+
+  void EvdiBuffer::retire() {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      retired_.store(true, std::memory_order_release);
+    }
     condition_.notify_all();
   }
 
   // ============================================================================
   // EVDI Library Loading
   // ============================================================================
+
+  /**
+   * Fetch the picture that is waiting, in one try. evdi_grab_pixels() repeats
+   * the call for as long as the driver answers EAGAIN. The driver does that when
+   * a picture is left over from before a disconnect. Only the desktop can end
+   * that, and the event pump would wait for it with vdisplay_mutex held.
+   *
+   * @return false if the picture can't be fetched yet.
+   */
+  static bool grab_evdi_pixels(evdi_handle handle, EvdiBuffer &buffer) {
+    // From evdi_drm.h. Its ABI is the same in every version libevdi accepts.
+    struct {
+      int32_t mode;
+      int32_t width, height, stride;
+      void *pixels;
+      int32_t rect_count;
+      drm_clip_rect *rects;
+    } grab {};
+    drm_clip_rect rects[16];
+    grab.mode = 1;  // EVDI_GRABPIX_MODE_DIRTY
+    grab.width = static_cast<int32_t>(buffer.width());
+    grab.height = static_cast<int32_t>(buffer.height());
+    grab.stride = static_cast<int32_t>(buffer.stride());
+    grab.pixels = buffer.raw_buffer();
+    grab.rect_count = std::size(rects);
+    grab.rects = rects;
+    int result;
+    do {
+      result = ::ioctl(evdi.get_event_ready(handle), DRM_IOWR(DRM_COMMAND_BASE + 0x02, decltype(grab)), &grab);
+    } while (result != 0 && errno == EINTR);
+    return result == 0 || errno != EAGAIN;
+  }
 
   static bool load_evdi_library() {
     if (evdi.loaded) {
@@ -5809,7 +6027,7 @@ namespace VDISPLAY {
     LOAD_EVDI_FUNC(close);
     LOAD_EVDI_FUNC(connect);
     LOAD_EVDI_FUNC(disconnect);
-    LOAD_EVDI_FUNC(grab_pixels);
+    evdi.grab_pixels = grab_evdi_pixels;
     LOAD_EVDI_FUNC(register_buffer);
     LOAD_EVDI_FUNC(unregister_buffer);
     LOAD_EVDI_FUNC(request_update);
@@ -6407,10 +6625,32 @@ namespace VDISPLAY {
 
   constexpr int EVDI_DEVICE_SEARCH_LIMIT = 64;
 
-  static int find_available_evdi_device() {
+  /**
+   * Whether nobody shows a screen on this EVDI device. libevdi reports every
+   * device that exists as available, also one that a dock's driver, another
+   * Hermes or another display of this one is connected to. The driver would let
+   * us take it over, and their screen would go dark.
+   */
+  static bool evdi_device_free(int device, const fs::path &drm_class) {
+    if (evdi.check_device(device) != EVDI_AVAILABLE) {
+      return false;
+    }
+    std::error_code ec;
+    const auto connectors = "card" + std::to_string(device) + '-';
+    for (const auto &entry : fs::directory_iterator(drm_class, ec)) {
+      std::string status;
+      if (entry.path().filename().string().starts_with(connectors) &&
+          std::ifstream {entry.path() / "status"} >> status && status == "connected") {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  static int find_available_evdi_device(const fs::path &drm_class = "/sys/class/drm") {
     // First use an already-created EVDI device, if one is available.
     for (int i = 0; i < EVDI_DEVICE_SEARCH_LIMIT; i++) {
-      if (evdi.check_device(i) == EVDI_AVAILABLE) {
+      if (evdi_device_free(i, drm_class)) {
         return i;
       }
     }
@@ -6427,14 +6667,15 @@ namespace VDISPLAY {
     // never created.
     const int result = evdi.add_device();
     if (result != 1) {
-      BOOST_LOG(warning) << "[VDISPLAY] evdi_add_device() failed (returned " << result << ").";
+      BOOST_LOG(warning) << "[VDISPLAY] No EVDI device is free, and evdi_add_device() failed (returned " << result
+                         << "). If another program, such as the driver of a USB dock, uses the EVDI card, load evdi with a higher initial_device_count.";
       return -1;
     }
 
     BOOST_LOG(info) << "[VDISPLAY] Added EVDI device; waiting for its device index.";
     for (int attempt = 0; attempt < 125; ++attempt) {
       for (int i = 0; i < EVDI_DEVICE_SEARCH_LIMIT; ++i) {
-        if (evdi.check_device(i) == EVDI_AVAILABLE) {
+        if (evdi_device_free(i, drm_class)) {
           BOOST_LOG(info) << "[VDISPLAY] EVDI device available at index " << i;
           return i;
         }
@@ -6753,25 +6994,87 @@ namespace VDISPLAY {
     return edid;
   }
 
+  /** Fetch the picture that is waiting. False if it can't be fetched yet. */
+  static bool fetch_evdi_frame(VirtualDisplayInfo &display) {
+    display.evdi_buffer->begin_write();
+    const bool fetched = evdi.grab_pixels(display.handle, *display.evdi_buffer);
+    display.evdi_buffer->end_write();
+    if (fetched) {
+      display.evdi_buffer->mark_updated();
+    }
+    return fetched;
+  }
+
+  /**
+   * Disconnect an EVDI display. The driver drops its screen buffer then, but
+   * still counts a picture that is waiting. That one can't be fetched until the
+   * desktop sets a mode, so fetch it first.
+   */
+  static void disconnect_evdi_display(VirtualDisplayInfo &display) {
+    if (display.evdi_buffer_id > 0 && evdi.request_update(display.handle, display.evdi_buffer_id)) {
+      fetch_evdi_frame(display);
+    }
+    evdi.disconnect(display.handle);
+  }
+
+  /** Connect an EVDI display with an EDID for its size and rate. */
+  static void connect_evdi_display(const VirtualDisplayInfo &display) {
+    unsigned char *edid = generate_edid_for_resolution(display.width, display.height, display.fps / 1000);
+    const unsigned int edid_size = (display.width > 1920 || display.height > 1080) ? 256 : 128;
+    BOOST_LOG(info) << "[VDISPLAY] Reconnecting with " << edid_size << "-byte EDID for " << display.width << "x" << display.height;
+    evdi.connect(display.handle, edid, edid_size, 0);
+  }
+
+  /**
+   * Give an EVDI display a buffer of its size. The driver only copies a picture
+   * into a buffer that has exactly the picture's size.
+   */
+  static void register_evdi_buffer(VirtualDisplayInfo &display) {
+    display.evdi_buffer = std::make_shared<EvdiBuffer>(display.width, display.height);
+    display.evdi_buffer_id = 1;
+    evdi_buffer buffer {};
+    buffer.id = display.evdi_buffer_id;
+    buffer.buffer = display.evdi_buffer->raw_buffer();
+    buffer.width = static_cast<int>(display.width);
+    buffer.height = static_cast<int>(display.height);
+    buffer.stride = static_cast<int>(display.evdi_buffer->stride());
+    evdi.register_buffer(display.handle, buffer);
+  }
+
   // Drain libevdi events promptly. Besides delivering pixels into EvdiBuffer,
-  // evdi_grab_pixels acknowledges the pageflip to the EVDI kernel driver; if
+  // grabbing acknowledges the pageflip to the EVDI kernel driver; if
   // no consumer does that, compositors can stall on timed-out pageflips.
   static void evdi_events_loop() {
+    struct events_t {
+      bool update_ready;
+      bool power_event;
+    } events {};
     evdi_event_context event_context {};
-    event_context.update_ready_handler = [](int, void *) {};
-    constexpr int max_rects = 16;
+    event_context.user_data = &events;
+    event_context.update_ready_handler = [](int, void *events) {
+      static_cast<events_t *>(events)->update_ready = true;
+    };
+    event_context.dpms_handler = [](int, void *events) {
+      static_cast<events_t *>(events)->power_event = true;
+    };
     constexpr auto min_grab_interval = std::chrono::microseconds {4167};
     constexpr auto max_grab_interval = std::chrono::microseconds {16667};
-    evdi_rect rects[max_rects];
     std::map<evdi_handle, std::chrono::steady_clock::time_point> next_grab_by_handle;
     constexpr auto max_pending = std::chrono::seconds {1};
     std::map<evdi_handle, std::chrono::steady_clock::time_point> pending_since;
+    constexpr auto max_held = std::chrono::milliseconds {100};
+    // New displays, shutdown and max_pending don't signal a descriptor.
+    constexpr auto max_wait = std::chrono::milliseconds {5};
+    std::vector<pollfd> waiting;
 
     while (evdi_events_running) {
+      std::chrono::steady_clock::time_point wake_at;
+      waiting.clear();
       {
         std::lock_guard<std::mutex> lock(vdisplay_mutex);
         std::set<evdi_handle> active_handles;
         const auto now = std::chrono::steady_clock::now();
+        wake_at = now + max_wait;
 
         for (auto &[guid, display] : virtual_displays) {
           if (!display.using_evdi || !display.handle || !display.evdi_buffer || display.evdi_buffer_id <= 0) {
@@ -6781,44 +7084,63 @@ namespace VDISPLAY {
 
           const auto next_grab = next_grab_by_handle.find(display.handle);
           if (next_grab != next_grab_by_handle.end() && next_grab->second > now) {
+            wake_at = std::min(wake_at, next_grab->second);
             continue;
           }
 
           pollfd poll_fd {};
           poll_fd.fd = evdi.get_event_ready(display.handle);
           poll_fd.events = POLLIN;
+          events = {};
           if (poll_fd.fd >= 0 && ::poll(&poll_fd, 1, 0) > 0 && (poll_fd.revents & POLLIN)) {
             evdi.handle_events(display.handle, &event_context);
-            pending_since.erase(display.handle);
           } else {
             // While a request is pending the driver answers it with an event,
             // and logs a warning for every repeated request, so ask again only
             // if the answer seems lost.
             const auto pending = pending_since.find(display.handle);
             if (pending != pending_since.end() && now - pending->second < max_pending) {
+              waiting.push_back(poll_fd);
               continue;
             }
-            if (!evdi.request_update(display.handle, display.evdi_buffer_id)) {
-              pending_since[display.handle] = now;
-              continue;
-            }
-            pending_since.erase(display.handle);
           }
+          const bool power_event_before = std::exchange(display.evdi_power_event, events.power_event);
+          // A mode set sends its power and mode events before its first picture.
+          // Grabbing on those would publish an empty frame, and the limit below
+          // would then hold back the picture. Ask again instead of only waiting:
+          // reconnecting the display drops the request.
+          if (!events.update_ready && !evdi.request_update(display.handle, display.evdi_buffer_id)) {
+            pending_since[display.handle] = now;
+            waiting.push_back(poll_fd);
+            continue;
+          }
+          pending_since.erase(display.handle);
           // A true return means a frame is already waiting. The driver sends no
           // event for it, so it has to be grabbed now: otherwise its pageflip is
           // never acknowledged and the display server stalls on every commit.
-
-          int rect_count = max_rects;
-          display.evdi_buffer->begin_write();
-          evdi.grab_pixels(display.handle, rects, &rect_count);
-          display.evdi_buffer->end_write();
-          display.evdi_buffer->mark_updated();
+          if (!fetch_evdi_frame(display)) {
+            // Left over from before the display was connected. The desktop's next
+            // commit sends a power event. A new picture makes this one fetchable.
+            // But if it only moves the cursor or switches the output off, the
+            // driver holds back its page flip until the picture is fetched, and
+            // refuses every mode set with EBUSY. Only a disconnect lets go of the
+            // page flip. So look again a moment after the last power event.
+            if (power_event_before && !events.power_event) {
+              evdi.disconnect(display.handle);
+              connect_evdi_display(display);
+            }
+            pending_since[display.handle] = events.power_event ? now - max_pending + max_held : now;
+            waiting.push_back(poll_fd);
+            continue;
+          }
           if (!evdi.request_update(display.handle, display.evdi_buffer_id)) {
             pending_since[display.handle] = now;
           }
           const auto refresh_rate = std::max<uint32_t>(display.fps, 1);
           const auto session_interval = std::chrono::microseconds {1000000 / refresh_rate};
-          next_grab_by_handle[display.handle] = now + std::clamp(session_interval, min_grab_interval, max_grab_interval);
+          const auto grab_again_at = now + std::clamp(session_interval, min_grab_interval, max_grab_interval);
+          next_grab_by_handle[display.handle] = grab_again_at;
+          wake_at = std::min(wake_at, grab_again_at);
         }
 
         for (auto it = next_grab_by_handle.begin(); it != next_grab_by_handle.end();) {
@@ -6833,9 +7155,10 @@ namespace VDISPLAY {
         });
       }
 
-      // A 1 ms pump keeps pageflip-to-capture wakeup below one millisecond
-      // without busy-spinning when no virtual session is active.
-      std::this_thread::sleep_for(std::chrono::milliseconds {1});
+      // The mutex is free here, so a display can be removed and its descriptor
+      // number reused meanwhile. That only wakes the pump early: every pass
+      // looks at the displays again and trusts nothing from this wait.
+      wait_for_evdi_event(waiting, wake_at);
     }
   }
 
@@ -6852,6 +7175,106 @@ namespace VDISPLAY {
       evdi_events_thread.join();
     }
   }
+
+#ifdef HERMES_TESTS
+  static std::function<bool(std::string_view call, int fd)> evdi_call_for_test;
+
+  // Run the real event pump on made-up displays, one for each descriptor. The
+  // descriptor doubles as the display's handle, and must be an eventfd to be
+  // read. on_call sees the library calls, answers evdi_request_update(), says
+  // whether an event it reads is update-ready ("handle_events") or a power event
+  // ("power_event"), and whether a grab got the picture.
+  void set_evdi_displays_for_test(const std::vector<int> &fds, std::function<bool(std::string_view, int)> on_call) {
+    static constexpr auto descriptor = [](evdi_handle handle) {
+      return static_cast<int>(reinterpret_cast<std::intptr_t>(handle));
+    };
+    {
+      std::lock_guard<std::mutex> lock(vdisplay_mutex);
+      evdi_call_for_test = std::move(on_call);
+      evdi.get_event_ready = [](evdi_handle handle) {
+        evdi_call_for_test("get_event_ready", descriptor(handle));
+        return descriptor(handle);
+      };
+      evdi.handle_events = [](evdi_handle handle, evdi_event_context *context) {
+        std::uint64_t count;
+        [[maybe_unused]] const auto size = ::read(descriptor(handle), &count, sizeof(count));
+        if (evdi_call_for_test("handle_events", descriptor(handle))) {
+          context->update_ready_handler(1, context->user_data);
+        }
+        if (evdi_call_for_test("power_event", descriptor(handle))) {
+          context->dpms_handler(DRM_MODE_DPMS_ON, context->user_data);
+        }
+      };
+      evdi.request_update = [](evdi_handle handle, int) {
+        return evdi_call_for_test("request_update", descriptor(handle));
+      };
+      evdi.grab_pixels = [](evdi_handle handle, EvdiBuffer &) {
+        return evdi_call_for_test("grab_pixels", descriptor(handle));
+      };
+      evdi.connect = [](evdi_handle handle, const unsigned char *, unsigned int, uint32_t) {
+        evdi_call_for_test("connect", descriptor(handle));
+      };
+      evdi.disconnect = [](evdi_handle handle) {
+        evdi_call_for_test("disconnect", descriptor(handle));
+      };
+      evdi.register_buffer = [](evdi_handle handle, evdi_buffer) {
+        evdi_call_for_test("register_buffer", descriptor(handle));
+      };
+      evdi.unregister_buffer = [](evdi_handle handle, int) {
+        evdi_call_for_test("unregister_buffer", descriptor(handle));
+      };
+      evdi.close = [](evdi_handle handle) {
+        evdi_call_for_test("close", descriptor(handle));
+      };
+      evdi_available = true;
+      virtual_displays.clear();
+      for (const int fd : fds) {
+        VirtualDisplayInfo display {};
+        display.name = "evdi-test-" + std::to_string(fd);
+        display.fps = 60000;
+        display.handle = reinterpret_cast<evdi_handle>(static_cast<std::intptr_t>(fd));
+        display.drm_fd = -1;
+        display.using_evdi = true;
+        display.evdi_buffer = std::make_shared<EvdiBuffer>(1, 1);
+        display.evdi_buffer_id = 1;
+        virtual_displays.emplace(display.name, display);
+      }
+    }
+    start_evdi_events_thread();
+  }
+
+  bool remove_evdi_display_for_test(int fd) {
+    std::unique_lock<std::mutex> lock(vdisplay_mutex);
+    return remove_virtual_display_locked("evdi-test-" + std::to_string(fd), lock);
+  }
+
+  // count EVDI devices exist, and add_device() makes one more if it may.
+  int find_evdi_device_for_test(int count, bool can_add, const std::filesystem::path &drm_class) {
+    static int devices;
+    static bool addable;
+    devices = count;
+    addable = can_add;
+    evdi.check_device = [](int device) {
+      return device < devices ? EVDI_AVAILABLE : EVDI_NOT_PRESENT;
+    };
+    evdi.add_device = [] {
+      devices += addable;
+      return addable ? 1 : 0;
+    };
+    const int device = find_available_evdi_device(drm_class);
+    evdi = {};
+    return device;
+  }
+
+  void stop_evdi_events_for_test() {
+    stop_evdi_events_thread();
+    std::lock_guard<std::mutex> lock(vdisplay_mutex);
+    virtual_displays.clear();
+    evdi_available = false;
+    evdi = {};
+    evdi_call_for_test = nullptr;
+  }
+#endif
 
   // ============================================================================
   // Public API Implementation
@@ -7414,17 +7837,7 @@ namespace VDISPLAY {
             display_name = "VIRTUAL-card" + std::to_string(vdinfo.drm_card_index);
             vdinfo.name = display_name;
 
-            vdinfo.evdi_buffer = std::make_shared<EvdiBuffer>(width, height);
-            vdinfo.evdi_buffer_id = 1;
-            evdi_buffer buffer {};
-            buffer.id = vdinfo.evdi_buffer_id;
-            buffer.buffer = vdinfo.evdi_buffer->raw_buffer();
-            buffer.width = static_cast<int>(width);
-            buffer.height = static_cast<int>(height);
-            buffer.stride = static_cast<int>(vdinfo.evdi_buffer->stride());
-            buffer.rects = nullptr;
-            buffer.rect_count = 0;
-            evdi.register_buffer(handle, buffer);
+            register_evdi_buffer(vdinfo);
             evdi.request_update(handle, vdinfo.evdi_buffer_id);
             BOOST_LOG(info) << "[VDISPLAY] Created EVDI virtual display on device " << device
                             << " (" << card_path << ')';
@@ -7504,11 +7917,20 @@ namespace VDISPLAY {
     }
 
     if (vdinfo.using_evdi && vdinfo.handle) {
+      disconnect_evdi_display(vdinfo);
       if (vdinfo.evdi_buffer_id > 0) {
         evdi.unregister_buffer(vdinfo.handle, vdinfo.evdi_buffer_id);
       }
-      evdi.disconnect(vdinfo.handle);
       evdi.close(vdinfo.handle);
+      // evdi_close() frees the handle, but this entry stays in
+      // virtual_displays while the lock is released below for the compositor
+      // to restore its layout. Left set, the event pump keeps using the freed
+      // handle in that window, and once its 1 s re-request interval passes it
+      // calls evdi_request_update() on it: libevdi logs EBADF and writes into
+      // freed memory, which is the crash in #249. The pump, the watchdog and
+      // changeDisplaySettings() all test these fields before using the handle.
+      vdinfo.handle = nullptr;
+      vdinfo.evdi_buffer_id = 0;
     }
     if (vdinfo.using_hermes_kms && vdinfo.drm_fd >= 0) {
       // Cut every consumer loose before the output goes down. Disabling ends
@@ -7651,11 +8073,13 @@ namespace VDISPLAY {
 
         if (vdinfo.using_evdi && vdinfo.handle) {
           // Reconnect with new EDID for new resolution
-          evdi.disconnect(vdinfo.handle);
-          unsigned char *edid = generate_edid_for_resolution(width, height, refresh_hz);
-          unsigned int edid_size = (width > 1920 || height > 1080) ? 256 : 128;
-          BOOST_LOG(info) << "[VDISPLAY] Reconnecting with " << edid_size << "-byte EDID for " << width << "x" << height;
-          evdi.connect(vdinfo.handle, edid, edid_size, 0);
+          disconnect_evdi_display(vdinfo);
+          if (vdinfo.evdi_buffer->width() != vdinfo.width || vdinfo.evdi_buffer->height() != vdinfo.height) {
+            evdi.unregister_buffer(vdinfo.handle, vdinfo.evdi_buffer_id);
+            vdinfo.evdi_buffer->retire();
+            register_evdi_buffer(vdinfo);
+          }
+          connect_evdi_display(vdinfo);
         } else if (vdinfo.using_hermes_kms && vdinfo.drm_fd >= 0) {
           if (!hermes_kms::set_output(vdinfo.drm_fd, true, width, height, refresh_hz, vdinfo.session_id,
                                       true, vdinfo.hermes_kms_sdr_only)) {
@@ -7989,6 +8413,60 @@ namespace VDISPLAY {
     (void) connector;
     return false;
 #endif
+  }
+
+  bool ensureHyprlandOutputMode(const std::string &display_name) {
+    std::string connector;
+    int width = 0;
+    int height = 0;
+    int refresh_mhz = 0;
+    {
+      std::lock_guard<std::mutex> lock(vdisplay_mutex);
+      for (const auto &[guid, display] : virtual_displays) {
+        if (display.name == display_name && display.using_hyprland_headless) {
+          connector = display.connector_name;
+          width = static_cast<int>(display.width);
+          height = static_cast<int>(display.height);
+          refresh_mhz = static_cast<int>(display.fps);
+          break;
+        }
+      }
+    }
+    if (connector.empty() || width <= 0 || height <= 0 || refresh_mhz <= 0) {
+      return false;
+    }
+
+    const auto current = hyprland::monitor_state(connector);
+    if (!current) {
+      return false;
+    }
+    if (!current->disabled &&
+        hyprlandHeadlessModeMatches(current->width, current->height, current->refresh_hz, width, height, refresh_mhz)) {
+      return true;
+    }
+
+    BOOST_LOG(info) << "[VDISPLAY] Hyprland reset headless output " << connector << " to " << current->width << 'x'
+                    << current->height << '@' << current->refresh_hz << "Hz; restoring " << width << 'x' << height
+                    << '@' << refresh_mhz / 1000.0 << "Hz";
+    if (!hyprland::pin_output(connector, width, height, refresh_mhz)) {
+      return false;
+    }
+
+    // The eval reply only queues the rule refresh. Wait for Hyprland to publish
+    // the restored geometry so the new capture connection measures the output
+    // at the mode the client actually negotiated.
+    for (int attempt = 0; attempt < 20; ++attempt) {
+      std::this_thread::sleep_for(std::chrono::milliseconds {50});
+      const auto updated = hyprland::monitor_state(connector);
+      if (updated && !updated->disabled &&
+          hyprlandHeadlessModeMatches(updated->width, updated->height, updated->refresh_hz, width, height, refresh_mhz)) {
+        BOOST_LOG(info) << "[VDISPLAY] Restored Hyprland headless output " << connector << " to " << width << 'x'
+                        << height << '@' << refresh_mhz / 1000.0 << "Hz";
+        return true;
+      }
+    }
+    BOOST_LOG(warning) << "[VDISPLAY] Hyprland did not restore headless output " << connector << " within the wait";
+    return false;
   }
 
   void placeWindowsOnVirtualDisplay(const std::string &displayName, const std::vector<std::string> &windowClasses, const std::vector<std::uint32_t> &gamescopePids) {
@@ -9096,6 +9574,15 @@ namespace VDISPLAY {
     return true;
   }
 
+  uint32_t maxRefreshHz() {
+    hermes_kms::device_t device {};
+    if (selected_backend() != VirtualDisplayBackend::HERMES_KMS || !hermes_kms::open_device(device, false)) {
+      return 0;
+    }
+    hermes_kms::close_device(device);
+    return device.caps.max_refresh_hz;
+  }
+
   bool hermesKmsReportsFrameColor(int render_fd) {
     hermes_kms::caps_t caps {};
     return ::ioctl(render_fd, hermes_kms::ioctl_get_caps, &caps) == 0 &&
@@ -9199,6 +9686,7 @@ namespace VDISPLAY {
     out.modifier = frame.modifier;
     out.plane_count = frame.plane_count;
     out.sequence = frame.sequence;
+    out.commit_ns = frame.timestamp_ns;
     out.sync_file_fd = frame.sync_file_fd;
     for (uint32_t i = 0; i < 4; ++i) {
       out.dma_buf_fd[i] = frame.dma_buf_fd[i];

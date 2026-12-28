@@ -27,7 +27,11 @@
 namespace audio {
   using namespace std::literals;
   using opus_t = util::safe_ptr<OpusMSEncoder, opus_multistream_encoder_destroy>;
-  using sample_queue_t = std::shared_ptr<safe::queue_t<std::vector<float>>>;
+  struct sample_frame_t {
+    std::vector<float> data;
+    std::chrono::steady_clock::time_point source_timestamp;
+  };
+  using sample_queue_t = std::shared_ptr<safe::queue_t<sample_frame_t>>;
 
   static int start_audio_control(audio_ctx_t &ctx);
   static void stop_audio_control(audio_ctx_t &);
@@ -121,7 +125,7 @@ namespace audio {
     while (auto sample = samples->pop()) {
       buffer_t packet {1400};
 
-      int bytes = opus_multistream_encode_float(opus.get(), sample->data(), frame_size, std::begin(packet), packet.size());
+      int bytes = opus_multistream_encode_float(opus.get(), sample->data.data(), frame_size, std::begin(packet), packet.size());
       if (bytes < 0) {
         BOOST_LOG(error) << "Couldn't encode audio: "sv << opus_strerror(bytes);
         packets->stop();
@@ -130,7 +134,7 @@ namespace audio {
       }
 
       packet.fake_resize(bytes);
-      packets->raise(channel_data, std::move(packet));
+      packets->raise(channel_data, std::move(packet), sample->source_timestamp);
     }
   }
 
@@ -168,10 +172,10 @@ namespace audio {
       };
     }
 
-    if (!open_microphone) {
+    const auto use_host_server = [&]() {
       ref = get_audio_ctx_ref();
-      if (!ref || !ref->control) {
-        return;
+      if (!ref) {
+        return false;
       }
       auto &control = ref->control;
 
@@ -224,7 +228,9 @@ namespace audio {
         ref->restore_sink = ref->sink.host != *sink;
         if (ref->restore_sink) {
           if (control->set_sink(*sink)) {
-            return;
+            // Still to be done by the next stream or the next try.
+            ref->sink_flag->store(false, std::memory_order_release);
+            return false;
           }
         }
       }
@@ -234,11 +240,40 @@ namespace audio {
                  ref->control->microphone(stream.mapping, stream.channelCount, stream.sampleRate, frame_size) :
                  ref->control->microphone_from(config.session_sink, stream.mapping, stream.channelCount, stream.sampleRate, frame_size);
       };
-    }
+      return true;
+    };
 
-    auto mic = open_microphone();
-    if (!mic) {
-      return;
+    std::unique_ptr<platf::mic_t> mic;
+    const auto start = [&]() {
+      if (config.session_server.empty() && !use_host_server()) {
+        return false;
+      }
+      mic = open_microphone();
+      return mic != nullptr;
+    };
+
+    if (!start()) {
+      if (!config::audio.auto_capture || !config.session_server.empty() || !config.session_sink.empty()) {
+        return;
+      }
+
+      BOOST_LOG(error) << "Unable to initialize audio capture. The stream will not have audio until it can be recorded."sv;
+      init_failure_fg.disable();
+
+      // Soon enough for a server that restarts or starts with the desktop, and
+      // seldom on a host that has none.
+      for (auto wait = 5s; !mic; wait = std::min(wait * 2, 30s)) {
+        // The next try reads the host's default sink again if it was not known.
+        // Otherwise keep the virtual sinks: dropping them moves the host's sound
+        // back and forth at every try when only the configured sink is missing.
+        if (!ref || ref->sink.host.empty() || ref->sink.host == "@DEFAULT_SINK@"sv) {
+          ref = audio_ctx_ref_t {};
+        }
+        if (shutdown_event->view(wait)) {
+          return;
+        }
+        start();
+      }
     }
 
     // Audio is initialized, so we don't want to print the failure message
@@ -280,6 +315,8 @@ namespace audio {
     });
 
     int samples_per_frame = frame_size * stream.channelCount;
+    const auto packet_duration = std::chrono::milliseconds(config.packetDuration);
+    std::optional<std::chrono::steady_clock::time_point> next_source_timestamp;
 
     while (!shutdown_event->peek()) {
       std::vector<float> sample_buffer;
@@ -292,6 +329,7 @@ namespace audio {
         case platf::capture_e::timeout:
           continue;
         case platf::capture_e::reinit:
+          next_source_timestamp.reset();
           if (config::audio.auto_capture) {
             BOOST_LOG(info) << "Reinitializing audio capture"sv;
             mic.reset();
@@ -301,6 +339,8 @@ namespace audio {
                 BOOST_LOG(warning) << "Couldn't re-initialize audio input"sv;
               }
             } while (!mic && !shutdown_event->view(5s));
+          } else {
+            return;
           }
 
           continue;
@@ -308,7 +348,13 @@ namespace audio {
           return;
       }
 
-      samples->raise(std::move(sample_buffer));
+      // Anchor the first block to its estimated capture time, then keep the
+      // sample cadence even when buffered reads complete in a burst.
+      if (!next_source_timestamp) {
+        next_source_timestamp = std::chrono::steady_clock::now() - packet_duration;
+      }
+      samples->raise(std::move(sample_buffer), *next_source_timestamp);
+      *next_source_timestamp += packet_duration;
     }
   }
 
@@ -451,7 +497,7 @@ namespace audio {
       return;
     }
 
-    if (!hold.ref) {
+    if (!hold.ref && ref) {
       hold.ref = std::move(ref);
       lock.unlock();
       BOOST_LOG(debug) << "Holding the host audio sink across the display change"sv;
@@ -482,7 +528,7 @@ namespace audio {
 
   bool create_session_sink(const std::string &name, int channels) {
     auto ref = get_audio_ctx_ref();
-    if (!ref || !ref->control) {
+    if (!ref) {
       return false;
     }
 
@@ -495,7 +541,7 @@ namespace audio {
 
   void remove_session_sink(const std::string &name) {
     auto ref = get_audio_ctx_ref();
-    if (!ref || !ref->control) {
+    if (!ref) {
       return;
     }
     ref->control->remove_session_sink(name);
@@ -578,7 +624,16 @@ namespace audio {
   }
 
   int start_audio_control(audio_ctx_t &ctx) {
+    // Whoever waited for a try that failed fails with it. Trying one after the
+    // other, streams would wait for a hung server longer than they may take to
+    // end. Runs under the lock of the context.
+    static std::optional<std::chrono::steady_clock::time_point> failed;
+    if (failed && std::chrono::steady_clock::now() - *failed < 1s) {
+      return -1;
+    }
+
     auto fg = util::fail_guard([]() {
+      failed = std::chrono::steady_clock::now();
       BOOST_LOG(warning) << "There will be no audio"sv;
     });
 
@@ -587,15 +642,14 @@ namespace audio {
     // The default sink has not been replaced yet.
     ctx.restore_sink = false;
 
+    // A failed context is not kept, so that the next user tries again.
     if (!(ctx.control = platf::audio_control())) {
-      return 0;
+      return -1;
     }
 
     auto sink = ctx.control->sink_info();
     if (!sink) {
-      // Let the calling code know it failed
-      ctx.control.reset();
-      return 0;
+      return -1;
     }
 
     ctx.sink = std::move(*sink);

@@ -26,6 +26,7 @@ body:
       options:
         - makepkg from this repository
         - AUR helper (paru, yay)
+        - The install script (scripts/install.sh)
         - Installing a prebuilt package from a CI or nightly build
         - .deb package
         - .rpm package
@@ -91,7 +92,8 @@ body:
           echo "== tools =="; mcpp --version; gcc --version | head -1; ninja --version; bun --version
           echo "== deps ==";  pacman -Q base-devel ninja git git-lfs bun cuda 2>&1
           echo "== hermes =="
-          pacman -Q hermes-streaming 2>/dev/null; ls -l /usr/bin/hermes 2>/dev/null
+          pacman -Q hermes-streaming 2>/dev/null; rpm -q hermes 2>/dev/null; dpkg-query -W hermes 2>/dev/null
+          ls -l /usr/bin/hermes 2>/dev/null
           echo "== git ==";   git -C . rev-parse --short HEAD 2>/dev/null; git -C . status --short | head -20
         } 2>&1
         ```

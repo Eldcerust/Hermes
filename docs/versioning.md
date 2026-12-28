@@ -74,11 +74,12 @@ meant to be stable.
 ### The commit is part of the version
 
 A stable release (a `v*` tag) ships the bare `VERSION` number. Every other
-build — nightly, PR, manual dispatch — appends its short commit:
+build — nightly, PR, manual dispatch — appends the UTC time of its commit and
+its short hash:
 
 ```
-0.5.1          # the v0.5.1 tag
-0.5.1+abc1234  # a nightly built from commit abc1234
+0.5.1                         # the v0.5.1 tag
+0.5.1+20261224105536.abc1234  # a nightly built from commit abc1234
 ```
 
 That version is what the boot log prints, what `/api/config` returns, and what
@@ -86,7 +87,8 @@ the Web UI home page shows, so a bug report from a nightly identifies the exact
 source it was built from. `+` is SemVer build metadata: it sorts *equal* to the
 plain version rather than below it, which is correct — a nightly is 0.5.1 plus
 commits, not a 0.5.1 pre-release. It is also the one separator that Arch
-`pkgver`, `dpkg` and `rpm` all accept.
+`pkgver`, `dpkg` and `rpm` all accept. The time is there for them: hashes alone
+sort at random, so a package manager could take a newer nightly for an older one.
 
 The `version` job in [`build.yml`](https://github.com/Open-Pantheon/Hermes/blob/main/.github/workflows/build.yml) computes it once
 and every package job passes it to mcpp as `BUILD_VERSION` along with

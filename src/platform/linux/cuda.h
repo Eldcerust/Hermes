@@ -173,6 +173,9 @@ namespace cuda {
     int convert(std::uint8_t *Y, std::uint8_t *UV, std::uint32_t pitchY, std::uint32_t pitchUV, cudaTextureObject_t texture, stream_t::pointer stream);
     int convert(std::uint8_t *Y, std::uint8_t *UV, std::uint32_t pitchY, std::uint32_t pitchUV, cudaTextureObject_t texture, stream_t::pointer stream, const viewport_t &viewport);
 
+    /// Convert PQ input to SDR. Call before apply_colorspace().
+    int apply_sdr_tone_map(const pixel::tone_map_t &map);
+
     void apply_colorspace(const video::sunshine_colorspace_t &colorspace);
 
     int load_ram(platf::img_t &img, cudaArray_t array);
@@ -180,11 +183,12 @@ namespace cuda {
     ptr_t color_matrix;
 
     /// video::new_color_vectors_from_colorspace() for output_bits, used by every
-    /// conversion except 8-bit BGRA to NV12, which keeps its original kernel.
+    /// conversion except plain 8-bit BGRA to NV12, which keeps its original kernel.
     ptr_t code_matrix;
 
     pixel::layout_e layout {pixel::layout_e::bgra8};
     int output_bits {8};
+    pixel::tone_map_t tone_map;
 
     /// Scaling is in effect; packed 10-bit input is then filtered in the kernel.
     bool linear {false};

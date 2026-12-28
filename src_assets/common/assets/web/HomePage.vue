@@ -8,6 +8,7 @@ import DashboardClients from './DashboardClients.vue'
 import HostResources from './HostResources.vue'
 import { formatDuration, useDashboard } from './dashboard'
 import AnnouncementFeed from './AnnouncementFeed.vue'
+import UpdateNotice from './UpdateNotice.vue'
 import HermesVersion, { type GithubRelease } from './hermes_version'
 import type { ConfigurationResponse } from './config-types'
 import { hostWarnings as computeHostWarnings } from './hostWarnings'
@@ -33,7 +34,8 @@ export default defineComponent({
     StreamBandwidthCard,
     DashboardClients,
     HostResources,
-    AnnouncementFeed
+    AnnouncementFeed,
+    UpdateNotice
   },
   setup() {
     return { ...useDashboard(), formatDuration }
@@ -269,32 +271,8 @@ export default defineComponent({
              v-if="!updateLoading && !updateError && !stableBuildAvailable && !nightlyBuildAvailable && !buildVersionIsDirty">
           {{ $t('index.version_latest') }}
         </div>
-        <div class="alert alert-warning" v-if="nightlyBuildAvailable && nightlyVersion?.release">
-          <div class="d-flex justify-content-between align-items-center gap-3">
-            <div>
-              <p class="mb-1">{{ $t('index.new_nightly') }}</p>
-              <strong>{{ nightlyVersion.release.name }}</strong>
-            </div>
-            <a class="btn btn-success m-1"
-               :href="nightlyVersion.release.html_url"
-               target="_blank"
-               rel="noopener noreferrer">{{ $t('index.download') }}</a>
-          </div>
-          <pre class="text-wrap mt-2 mb-0">{{ nightlyVersion.release.body }}</pre>
-        </div>
-        <div class="alert alert-warning" v-if="stableBuildAvailable && !nightlyBuildAvailable && stableVersion?.release">
-          <div class="d-flex justify-content-between align-items-center gap-3">
-            <div>
-              <p class="mb-1">{{ $t('index.new_stable') }}</p>
-              <strong>{{ stableVersion.release.name }}</strong>
-            </div>
-            <a class="btn btn-success m-1"
-               :href="stableVersion.release.html_url"
-               target="_blank"
-               rel="noopener noreferrer">{{ $t('index.download') }}</a>
-          </div>
-          <pre class="text-wrap mt-2 mb-0">{{ stableVersion.release.body }}</pre>
-        </div>
+        <UpdateNotice v-if="nightlyBuildAvailable && nightlyVersion?.release" :release="nightlyVersion.release" nightly />
+        <UpdateNotice v-else-if="stableBuildAvailable && stableVersion?.release" :release="stableVersion.release" :nightly="false" />
       </section>
       <section class="portal-panel" aria-labelledby="readiness-heading">
         <div class="portal-status-heading">

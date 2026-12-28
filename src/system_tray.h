@@ -80,6 +80,12 @@ namespace system_tray {
   void update_tray_session_error(std::string reason);
 
   /**
+   * @brief Spawns a notification for a stream that runs, but not as it should.
+   * @param text What is wrong and what to do about it.
+   */
+  void update_tray_stream_warning(std::string text);
+
+  /**
    * @brief Spawns a notification for PIN Pairing. Clicking it opens the PIN Web UI Page
    */
   void update_tray_require_pin();

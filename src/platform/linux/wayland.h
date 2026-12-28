@@ -8,6 +8,8 @@
 #include <bitset>
 #include <cstdint>
 #include <map>
+#include <memory>
+#include <string>
 #include <vector>
 
 #ifdef HERMES_BUILD_WAYLAND
@@ -207,6 +209,14 @@ namespace wl {
     // Size in the compositor's logical coordinates (xdg_output); 0 until known.
     int logical_width {0};
     int logical_height {0};
+    // Refresh rate of the mode wl_output reported, in mHz; 0 until known.
+    int refresh_rate {0};
+    // Global name from wl_registry, used to match its global_remove.
+    std::uint32_t registry_id {0};
+    // Kept in the list after unplugging (so pointers do not dangle) but no
+    // longer part of the live layout.
+    bool removed {false};
+    bool listening {false};
     wl_output_listener wl_listener;
     zxdg_output_v1_listener xdg_listener;
   };
@@ -235,6 +245,8 @@ namespace wl {
     interface_t &operator=(interface_t &&) = delete;
 
     void listen(wl_registry *registry);
+    /** Attach xdg-output and wl_output listeners to monitors not yet watched. */
+    void listen_monitors();
 
     bool operator[](interface_e bit) const {
       return interface[bit];
@@ -358,6 +370,61 @@ namespace wl {
    * @param mode_height The streamed output's mode, i.e. capture, height.
    */
   input_geometry_t input_geometry(const output_rect_t &envelope, const output_rect_t &output, int mode_width, int mode_height);
+
+  /**
+   * @brief Every live monitor's rectangle in the compositor's logical
+   * coordinates, for desktop_envelope().
+   *
+   * xdg_output reports position and size in logical pixels. A monitor whose
+   * logical size never arrived is taken at scale 1, so its mode size stands
+   * in for the logical one. Monitors the compositor has removed are left out.
+   */
+  std::vector<output_rect_t> output_rects(const std::vector<std::unique_ptr<monitor_t>> &monitors);
+
+  /**
+   * @brief Everything about one live output that input geometry depends on.
+   *
+   * The monitor's identity is part of it, so an output replaced by another in
+   * the same rectangle still counts as a layout change.
+   */
+  struct monitor_layout_t {
+    const monitor_t *monitor;
+    int x, y;
+    int logical_width, logical_height;
+    int mode_width, mode_height;
+
+    bool operator==(const monitor_layout_t &) const = default;
+  };
+
+  /**
+   * @brief The live output layout as a value that can be compared over time.
+   *
+   * Removed outputs are left out, so plugging one in, unplugging it, moving
+   * it or resizing it all change the signature. Comparing the ones taken
+   * before and after dispatching events is how the capture path notices that
+   * the desktop envelope it measured at init has gone stale.
+   */
+  std::vector<monitor_layout_t> layout_signature(const std::vector<std::unique_ptr<monitor_t>> &monitors);
+
+  /**
+   * @brief Give each output a number that stays with it.
+   *
+   * Displays are listed and selected by number. The compositor's order alone
+   * is not enough for that: every output after a removed one moves up, and a
+   * capture that restarts then finds another output under its number.
+   *
+   * An output seen before keeps its number, also after it was gone for a
+   * while. A new one gets the lowest number no present output has, so the
+   * first listing counts from 0 in the compositor's order.
+   *
+   * @param known The numbers given so far, by output name. Updated.
+   * @param names The outputs present now, in the compositor's order.
+   * @return The number of each entry of names.
+   */
+  std::vector<int> number_outputs(std::map<std::string, int> &known, const std::vector<std::string> &names);
+
+  /** The numbers of these outputs, remembered for as long as Hermes runs. */
+  std::vector<int> monitor_numbers(const std::vector<std::unique_ptr<monitor_t>> &monitors);
 
   /**
    * Configure a virtual output through wlroots' output-management protocol.

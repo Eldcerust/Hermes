@@ -48,7 +48,7 @@ namespace stream {
 
     std::optional<int> gcmap;
 
-    /// The session mic the client's microphone plays into; empty for none.
+    /// The source the client's microphone plays into; empty for none.
     std::string mic_source;
   };
 

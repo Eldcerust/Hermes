@@ -68,3 +68,20 @@ TEST_F(AppsReload, AnEmptyListIsALoadNotAFailure) {
   write(R"({"version": 7, "env": {}, "apps": []})");
   EXPECT_TRUE(proc::parse(file.string(), false));
 }
+
+TEST_F(AppsReload, HdrFollowsTheClientUnlessTheAppTurnsItOff) {
+  write(R"({"version": 7, "env": {}, "apps": [
+    {"name": "Unset", "uuid": "unset"}, {"name": "Client", "uuid": "client", "hdr": "client"}, {"name": "Off", "uuid": "off", "hdr": "off"},
+    {"name": "Typo", "uuid": "typo", "hdr": "of"}, {"name": "Boolean", "uuid": "boolean", "hdr": false}
+  ]})");
+  const auto loaded = proc::parse(file.string(), false);
+  ASSERT_TRUE(loaded);
+  int seen = 0;
+  for (const auto &app : loaded->get_apps()) {
+    if (app.name == "Unset" || app.name == "Client" || app.name == "Off" || app.name == "Typo" || app.name == "Boolean") {
+      EXPECT_EQ(app.hdr, app.name == "Off" ? "off" : "client") << app.name;
+      ++seen;
+    }
+  }
+  EXPECT_EQ(seen, 5);
+}

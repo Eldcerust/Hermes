@@ -8,6 +8,7 @@
 #include "kwin_session.h"
 #include "misc.h"
 #include "pipewire_session.h"
+#include "pyrowave.h"
 #include "src/video.h"
 #include "vaapi.h"
 #include "vulkan_rgb_input.h"
@@ -22,6 +23,11 @@ namespace platf {
   namespace {
     struct kwin_image_t final: img_t {
       std::vector<std::uint8_t> pixels;
+
+      // KWin's mapped route: the frame is copied out of the screencast buffer.
+      platf::pixel_memory_e pixel_memory() const override {
+        return platf::pixel_memory_e::cpu;
+      }
     };
 
     struct leased_image_t final: egl::img_descriptor_t {
@@ -208,6 +214,17 @@ namespace platf {
           }
         }
       }
+
+#ifdef HAVE_PYROWAVE
+      std::unique_ptr<avcodec_encode_device_t> make_pyrowave_encode_device() override {
+        // Only Vulkan captures into GPU buffers here. For every other encoder,
+        // VAAPI and NVENC included, the frames are in system memory.
+        if (memory_type == mem_type_e::vulkan) {
+          return nullptr;
+        }
+        return pyrowave::make_ram_encode_device(width, height);
+      }
+#endif
 
       std::unique_ptr<avcodec_encode_device_t> make_avcodec_encode_device(pix_fmt_e) override {
         if (memory_type == mem_type_e::vulkan) {

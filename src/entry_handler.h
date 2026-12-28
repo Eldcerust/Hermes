@@ -71,6 +71,12 @@ namespace lifetime {
   void exit_sunshine(int exit_code, bool async);
 
   /**
+   * @brief Make main() return failure, unless a non-zero exit code was already chosen.
+   * Call it before raising the shutdown event for a fatal error. It does not start the shutdown itself.
+   */
+  void mark_failed();
+
+  /**
    * @brief Breaks into the debugger or terminates Sunshine if no debugger is attached.
    */
   void debug_trap();

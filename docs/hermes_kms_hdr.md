@@ -44,9 +44,11 @@ offer HDR. A new build uses automatic depth with HDR advertisement enabled.
 Local module options can override those defaults. The older EVDI backend
 provides SDR virtual displays.
 
-HDR for Gamescope inside an isolated session, with an optional Gamescope patch,
-was proposed in [#46](https://github.com/Open-Pantheon/Hermes/pull/46) and is not part
-of `main`.
+Gamescope asks for HDR when the client does, in an
+[isolated session](experimental-isolated-gamescope.md) and as a window on the
+desktop. On the desktop it takes effect when that window is on an output in HDR.
+Games present HDR through Gamescope's Vulkan layer, which has to be installed.
+Neither has been validated on a live HDR stream yet.
 
 The initial target is KDE/KWin with AMD VAAPI or NVIDIA NVENC and Hestia or Moonlight.
 HDR requires the actual GPU/driver encoder to support HEVC Main10 or AV1 ten-bit,
@@ -55,9 +57,14 @@ Maxwell can remain an SDR target, but does not provide HEVC ten-bit encoding.
 Use runtime encoder capability probing rather than accepting an architecture
 name as proof. See the [NVIDIA support matrix](https://developer.nvidia.com/video-encode-decode-support-matrix).
 
-If the output is PQ but the client requests SDR, capture fails with an actionable
-message instead of labelling PQ samples as SDR. Disable HDR on that virtual
-output or enable HDR in the client. Tone mapping is not implemented here.
+If the output is PQ but the client requests SDR, VA-API, NVENC, Vulkan Video and PyroWave
+on the GPU tone-map each frame to BT.709 SDR as they convert it, so an HDR and an SDR client
+can share one display. The brightest light the output reports becomes SDR white,
+with 203 cd/m² (BT.2408) as the reference.
+
+PyroWave on an NVIDIA host cannot do this when it has to convert on the CPU: a
+stream for an SDR client then fails with a message.
+Disable HDR on that virtual output or enable HDR in the client.
 BT.2020 SDR input is also rejected until its matching conversion is supported.
 The new CUDA upload converter supports NV12 and P010, not YUV 4:4:4.
 
@@ -127,8 +134,8 @@ being refused.
 
 Encoder capability probes use synthetic images, including SDR/H.264 probes on
 an HDR output. Their internal probe-only display cannot enter real capture.
-Actual SDR sessions still reject PQ input if the compositor fails to switch;
-this does not add tone mapping or relabel PQ pixels as SDR.
+If the compositor fails to switch, an actual SDR session is tone-mapped or
+refused as described above.
 
 See [the performance investigation](hdr-performance.md) for real-session feedback
 and the remaining latency/recovery issue.

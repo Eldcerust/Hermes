@@ -1255,13 +1255,19 @@ pactl info | grep Sink
         <td colSpan={2}>
 
 Offer clients microphone passthrough (Apollo's protocol; Moonlight forks such as Artemis
-builds that support it). The microphone reaches an independent client session only, as
-the only source of that session's private audio server; it never reaches the host's
-desktop. Experimental.
+builds that support it). The microphone is always encrypted. Experimental.
+
+While a client streams the host's desktop with its microphone on, the host has one more
+input, "Client microphone", and it is the default one. The input chosen before it comes
+back when the stream ends, and a different one picked during the stream stays. Only
+clients with an input permission are heard.
+
+In an independent client session (hermes_kms_isolated_sessions) the microphone is the only
+source of that session's private audio server and never reaches the host's desktop.
 
 :::note
 
-Applies to Linux independent client sessions (hermes_kms_isolated_sessions).
+Needs PipeWire on the host.
 
 :::
 
@@ -1416,7 +1422,7 @@ Selects which Linux virtual-display driver Hermes uses for new virtual-display s
 <code>none</code>.
 
 Several features exist only with <code>hermes_kms</code>: zero-copy capture on AMD/Intel,
-HDR10 on a virtual display, <code>hermes_kms_multi_output</code>,
+HDR10 on a virtual display, <code>hermes_kms_multi_output</code> (except on Hyprland),
 <code>hermes_kms_isolated_sessions</code>, streaming before login, and the driver's
 capture counters in diagnostics. It needs Hermes-KMS v0.4.0 or newer; Hermes does not fall
 back to EVDI when it is selected but unavailable.
@@ -1447,12 +1453,30 @@ case. It also stops Hermes reporting readiness problems for a driver that host n
         <td>Description</td>
         <td colSpan={2}>
 
-Enables the experimental shared-desktop multi-output Hermes-KMS
-path. Each simultaneously connected client receives a separate
-virtual output and capture pipeline, but all outputs remain part of
-the host compositor and desktop session. Requires Hermes-KMS UAPI 8
-or newer loaded with more than one output, for example
-<code>initial_enabled=0 outputs=2</code>.
+Enables the experimental shared-desktop multi-output path. Each
+simultaneously connected client receives a separate virtual output
+and capture pipeline, but all outputs remain part of the host
+compositor and desktop session - every client shares the one seat,
+its input devices and its audio, exactly as if each client were an
+extra monitor plugged into the host, and a client joining later gets
+its output then. Only sessions that ask for a virtual display take
+part; this option never makes a session ask for one.
+
+An output per client can be minted two ways. On a Hermes-KMS device
+it requires v0.4.0 or newer (UAPI 11) loaded with more than one output, for
+example <code>initial_enabled=0 outputs=2</code>. On Hyprland no
+device is involved at all: the selected backend is Hyprland's own
+headless output whatever backend name is configured, it creates one
+output per request with no fixed pool to exhaust, and each client is
+assigned its own - verified with two Hestia clients connected at
+once, each streaming a different output of the same
+host session. On Hyprland both <code>evdi</code> and
+<code>hermes_kms</code> work, and <code>none</code> opts out as it
+does everywhere else. While this option is on, even with one client,
+exclusive mode (<code>isolated_virtual_display_option</code> or an
+app's <code>virtual-display-layout = exclusive</code>) is ignored:
+each client gets its own output, so the physical monitors and other
+clients' outputs stay active.
 
     </td>
     </tr>
@@ -1464,8 +1488,17 @@ or newer loaded with more than one output, for example
         <td>Example</td>
         <td colSpan={2}>
 
+With a Hermes-KMS device:
+
 ```
 virtual_display_backend = hermes_kms
+hermes_kms_multi_output = true
+```
+
+On Hyprland:
+
+```
+virtual_display_backend = evdi
 hermes_kms_multi_output = true
 ```
 
@@ -1752,8 +1785,7 @@ rearranges a physical monitor and the keyboard and mouse at the
 machine never reach it. Hermes captures it through KWin's screencast
 protocol and drives its input through KWin's fake-input protocol.
 Its frames are copied through system memory rather than exported as
-DMA-BUFs. It needs KWin and Plasma 6, plasma-wayland-protocols at
-build time, and <code>dbus-run-session</code>. PowerDevil does not
+DMA-BUFs. It needs KWin and Plasma 6 and <code>dbus-run-session</code>. PowerDevil does not
 run inside it, so the host's alone manages the monitors and sleep.
 Apps in it that ask for a password use the host's KDE Wallet (or other
 Secret Service) daemon, already unlocked at login, instead of starting
@@ -1990,7 +2022,7 @@ Legacy resolution and refresh-rate remapping rules.
   <tbody>
     <tr>
         <td>Description</td>
-        <td colSpan={2}>Double the streamed refresh rate where the client and pipeline support it.</td>
+        <td colSpan={2}>Create virtual displays at twice the refresh rate the client asks for. The streamed frame rate stays the same. With <code>hermes_kms</code>, the display goes no higher than the driver's <code>max_refresh_hz</code> module option (240 Hz by default).</td>
     </tr>
     <tr>
         <td>Default</td>
@@ -2037,7 +2069,7 @@ Legacy resolution and refresh-rate remapping rules.
     <tr>
         <td rowSpan={3}>Choices</td>
         <td>0</td>
-        <td>Use half the stream's FPS as the minimum target.</td>
+        <td>Use a fifth of the stream's FPS as the minimum target, but at least 10 FPS.</td>
     </tr>
     <tr>
         <td>1-1000</td>
@@ -2114,6 +2146,115 @@ fullscreen game, move onto the virtual display.
 
 ## Network
 
+### hestia_webtransport_port
+
+The UDP port for the experimental Hestia WebTransport endpoint. The
+default is 0, which disables the endpoint. This setting needs a
+[WebTransport-enabled build](building.md#experimental-hestia-webtransport).
+The host uses its configured address family and checks the current paired
+certificate and direct Internet permission before allowing control requests
+or an explicitly requested media mirror.
+
+Only paired HTTPS capability requests on a permitted route receive the bound
+port. The GameStream ports keep serving existing clients. Hermes does not add
+this experimental port to its UPnP mappings.
+
+
+### hestia_browser_webtransport_port
+
+Set a separate UDP port for the experimental browser status listener. It
+requires a [WebTransport-enabled build](building.md#experimental-hestia-webtransport)
+and defaults to 0, which disables the listener. Browser requests must also
+meet the `origin_web_ui_allowed` network policy.
+
+### hestia_browser_webtransport_origin
+
+The browser application's exact serialized origin, for example
+`https://client.example` without a trailing slash.
+
+### hestia_browser_webtransport_keys
+
+A bracketed, comma-separated list of approved uncompressed P-256 public
+keys in hex. Each key has 130 hexadecimal characters and begins with
+`04`. Restart Hermes to apply edits to the approved keys.
+
+Hermes generates a dedicated 24-hour P-256 certificate in memory and renews
+it after 12 hours. Renewal stops the existing browser listener and rebinds
+the configured port with a fresh certificate. Native paired connections use
+their existing listener.
+
+An authenticated web UI session can GET `/api/hestia/v1/browser/endpoint`
+to obtain the active UDP port, path and SHA-256 certificate pin. Use the
+Hermes host address for the WebTransport connection and fetch the current
+pin again after certificate renewal or a host restart.
+
+An authorized paired client may add `hestiaBrowserWebTransportKey` with one
+enrolled public key to `/launch` or `/resume`. On a successful offer the
+paired HTTPS reply includes `hestiaBrowserWebTransportPort`,
+`hestiaBrowserWebTransportTicket`, and `hestiaBrowserWebTransportCertificateSha256`.
+A running fallback adds `hestiaBrowserWebSocketUrl` to the same offer.
+The paired client delivers the ticket and pin to the intended browser. The
+browser claims the single-use ticket on `/hestia/browser/control` with that
+key. The offer expires after ten seconds and mirrors the encoded stream from
+the paired client's launch. Request a 60 fps H.264 SDR stereo stream for the
+current browser validation path. Use one mirror recipient per launch. A request
+including both browser and native mirror options still runs the GameStream
+launch and omits the mirror offer.
+
+An authenticated paired launch can also request browser controller input with
+the `hestiaBrowserWebTransportInput=1` launch or resume parameter. The associated
+browser key must already be approved. Hermes requires controller input to be
+enabled and the paired device to have controller permission. The browser
+controller uses a separate virtual gamepad on the stream's own seat. Hermes
+releases it on controller disconnect, permission revocation or stream end.
+
+Claiming a native or browser mirror asks the encoder for a keyframe. The
+claimed media session can also request a keyframe after loss. Hermes checks
+current permission and limits encoder requests from that mirror to one every
+250 ms. The request is consumed through the same encoder event as the
+GameStream keyframe request.
+
+When a mirrored stream ends, Hermes logs sender statistics for video and
+Opus under the launch session ID. The logs count queue rejections and
+measure queue residence and submission time in microseconds for complete
+units handed to Quinn. The snapshot can include queued units that are
+still being submitted when the GameStream session ends.
+
+### hestia_browser_websocket_url
+
+Optional WebSocket fallback for an enabled browser WebTransport listener.
+It requires a Hestia adapter built with the `browser-websocket` feature.
+The URL supplies the hostname advertised to the browser and the TCP port
+Hermes binds. Include the browser control path in the URL and use a
+certificate chain the browser already trusts for that hostname.
+
+~~~ini
+hestia_browser_websocket_url = wss://stream.example.net:8443/hestia/browser/control
+hestia_browser_websocket_certificate = /path/to/fullchain.pem
+hestia_browser_websocket_private_key = /path/to/privkey.pem
+~~~
+
+### hestia_browser_websocket_certificate
+
+The PEM certificate chain trusted by the browser for the WebSocket hostname.
+Hermes reads it at listener startup and renewal.
+
+### hestia_browser_websocket_private_key
+
+The PEM private key matching the WebSocket chain. Hermes reads it at listener
+startup and renewal.
+
+The web UI's authenticated browser endpoint response
+includes `websocket_url` after the bind succeeds. The browser uses the
+same approved origin, key, and single-use launch ticket over either
+transport. The fallback carries reliable H.264 and Opus media. Browser
+controller input uses WebTransport in this release stage.
+
+If the URL is empty, Hermes only starts browser WebTransport. If the
+WebSocket identity, configuration, or bind fails, the browser endpoint
+continues serving over WebTransport. Hermes leaves TCP port mapping to
+the host administrator.
+
 ### upnp
 
 <table>
@@ -2160,8 +2301,11 @@ descriptions are not used as ownership evidence because these routers may append
 Incomplete enumeration, duplicate wildcard entries, changed destinations, or inconsistent leases leave
 the rule untouched. This compatibility check never adopts a pre-existing mapping.
 
-UPnP makes the configured streaming ports reachable from outside the LAN. The existing
-`origin_web_ui_allowed` policy still controls whether the Web UI port is mapped. Keep MiniUPnPc updated
+UPnP makes the configured streaming ports reachable from outside the LAN: RTSP, video, audio,
+control, microphone, the Hestia bandwidth test, GameStream HTTP and HTTPS, and the HTTPS port shared
+by the Web UI and the Hestia API. Hestia API requests need a paired client certificate. The Web UI,
+its login and its static files keep refusing requests from outside `origin_web_ui_allowed`, so the
+mapping doesn't expose them. Keep MiniUPnPc updated
 through your distribution to receive the XML bounds fixes for CVE-2026-110655 and CVE-2026-110656.
 The fixes are in upstream commits `3cfb4fb78d5ac04ed0dadc8dd842fc9e448916db` and
 `64ef08a12aabab57be0bf7e40f047c8f14dedf9c`, also backported by ProsperoSunshine.
@@ -2815,6 +2959,47 @@ sensitive to packet loss.
   </tbody>
 </table>
 
+### strict_gpu_only
+
+<table>
+  <tbody>
+    <tr>
+        <td>Description</td>
+        <td colSpan={2}>
+
+**Beta.** Refuse a stream whose picture would be copied through CPU memory on this host. With it on, every
+frame must reach a hardware encoder from GPU memory (a DMA-BUF or a CUDA texture). A capture that copies
+frames into system memory, or the software encoder, makes the launch check fail with the reason, and the
+client is told why instead of getting a slower stream. A stream that changes to such a path while it runs
+is ended. A capture route that cannot say where its frames are kept is treated the same as a CPU copy, so
+strict mode only passes on positive evidence.
+
+A client can also ask for strict mode for one launch with the `strictGpuOnly=1` launch or resume
+argument. Hermes runs the launch check for that session even when it would otherwise skip it, and answers
+with `strictGpuOnly` set to 1 in the launch or resume reply, so the client knows this host enforced it.
+A host without this setting does not send that answer.
+
+With it off (the default), nothing changes, and Hermes only logs at the end of each stream how many frames
+came from GPU memory, how many went through CPU memory, and how many came from a route that does not say.
+The last launch check also reports this in the troubleshooting report and its readiness API
+(`pixel_path`: `gpu`, `cpu` or `unknown`).
+
+The check covers the frames handed to the encoder. Compressed video still goes through the CPU to the
+network, as it must.
+
+</td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colSpan={2}>`disabled`</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colSpan={2}>`strict_gpu_only = enabled`</td>
+    </tr>
+  </tbody>
+</table>
+
 ### hevc_mode
 
 <table>
@@ -2972,7 +3157,10 @@ NVIDIA cards. NvFBC does not have native Wayland support and does not work with 
         <td>
 
 Capture for wlroots based Wayland compositors via wlr-screencopy-unstable-v1. It is possible to capture
-virtual displays in e.g. Hyprland using this method.
+virtual displays in e.g. Hyprland using this method. For Hermes-KMS virtual displays, `wlr` applies only to outputs on
+the host's own desktop (isolated sessions and detached desktops keep KMS/private-endpoint capture) and captures SDR only:
+HDR requests are reported as SDR in session prepare with a client notice and logged with a host warning (except with the
+Vulkan Video encoder, which uses a different capture path).
 
     </td>
     </tr>
@@ -3045,12 +3233,14 @@ DMA-BUF modifier and a PipeWire acquire/release timeline. KWin and the
 Vulkan encoder must use the same verified render GPU. Hermes waits for
 the acquire fence and signals release after GPU conversion completes.
 This path needs a PipeWire build with explicit sync support and a
-compositor that supplies it. On hybrid NVIDIA hosts, select the NVIDIA
-adapter explicitly when testing this path.
+compositor that supplies it. On a host with two GPUs, Hermes encodes on
+the GPU the private desktop renders on when that GPU passes the Vulkan
+encoder probe.
 
 Start with SDR.
 Experimental HDR10 requires an active full-range 10-bit PQ scanout and
-HEVC Main10 or AV1 10-bit encode support. Separate cursor planes, scaling, HDR10+ and
+HEVC Main10 or AV1 10-bit encode support. If HDR is turned on during a stream
+and the scanout is 8-bit, the stream goes on in SDR. Separate cursor planes, scaling, HDR10+ and
 Dolby Vision are outside the Vulkan beta. A client can use its ordinary
 hardware decoder, such as Android MediaCodec. Client frame pacing works
 independently of the host encoder.

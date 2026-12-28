@@ -171,9 +171,9 @@ namespace config {
   }  // namespace dd
 
   video_t video {
-    false, // headless_mode
-    true, // limit_framerate
-    false, // double_refreshrate
+    false,  // headless_mode
+    true,  // limit_framerate
+    false,  // double_refreshrate
 
     28,  // qp
 
@@ -231,12 +231,13 @@ namespace config {
     },  // display_device
 
     0,  // max_bitrate
-    0,  // minimum_fps_target (0 = framerate)
+    0,  // minimum_fps_target (0 = automatic)
 
     "1920x1080x60",  // fallback_mode
-    false, // isolated Display
-    false, // ignore_encoder_probe_failure
-    false, // pyrowave (experimental, opt-in)
+    false,  // isolated Display
+    false,  // ignore_encoder_probe_failure
+    false,  // pyrowave (experimental, opt-in)
+    false,  // strict_gpu_only (beta, opt-in)
   };
 
   audio_t audio {
@@ -440,6 +441,7 @@ namespace config {
       "platform",
       "powerInhibitors",
       "preloginInfo",
+      "sessionCompositor",
       "status",
       "streamPorts",
       "vdisplayStatus",
@@ -984,6 +986,7 @@ namespace config {
     bool_f(vars, "isolated_virtual_display_option", video.isolated_virtual_display_option);
     bool_f(vars, "ignore_encoder_probe_failure", video.ignore_encoder_probe_failure);
     bool_f(vars, "pyrowave", video.pyrowave);
+    bool_f(vars, "strict_gpu_only", video.strict_gpu_only);
 
     path_f(vars, "pkey", nvhttp.pkey);
     path_f(vars, "cert", nvhttp.cert);
@@ -996,6 +999,13 @@ namespace config {
     path_f(vars, "credentials_file", config::sunshine.credentials_file);
 
     string_f(vars, "external_ip", nvhttp.external_ip);
+    int_between_f(vars, "hestia_webtransport_port", nvhttp.webtransport_port, {0, 65535});
+    int_between_f(vars, "hestia_browser_webtransport_port", nvhttp.browser_webtransport_port, {0, 65535});
+    string_f(vars, "hestia_browser_webtransport_origin", nvhttp.browser_webtransport_origin);
+    list_string_f(vars, "hestia_browser_webtransport_keys", nvhttp.browser_webtransport_keys);
+    string_f(vars, "hestia_browser_websocket_url", nvhttp.browser_websocket_url);
+    string_f(vars, "hestia_browser_websocket_certificate", nvhttp.browser_websocket_certificate);
+    string_f(vars, "hestia_browser_websocket_private_key", nvhttp.browser_websocket_private_key);
     list_prep_cmd_f(vars, "global_prep_cmd", config::sunshine.prep_cmds);
     list_prep_cmd_f(vars, "global_state_cmd", config::sunshine.state_cmds);
     list_server_cmd_f(vars, "server_cmd", config::sunshine.server_cmds);
@@ -1196,6 +1206,7 @@ namespace config {
         }
         if (apply_flags(line + 1)) {
           logging::print_help(*argv);
+          lifetime::mark_failed();
           return -1;
         }
       } else {
@@ -1208,6 +1219,7 @@ namespace config {
           TUPLE_EL(var, 1, parse_option(line, line_end));
           if (!var) {
             logging::print_help(*argv);
+            lifetime::mark_failed();
             return -1;
           }
 
@@ -1254,6 +1266,7 @@ namespace config {
     }
 
     if (!config_loaded) {
+      lifetime::mark_failed();
       return -1;
     }
 

@@ -31,6 +31,9 @@ extern "C" {
 #include "platform/common.h"
 #include "thread_pool.h"
 #include "utility.h"
+#ifdef HERMES_BUILD_WEBTRANSPORT
+  #include "webtransport_listener.h"
+#endif
 
 // Win32 WHEEL_DELTA constant
 #ifndef WHEEL_DELTA
@@ -250,6 +253,9 @@ namespace input {
     bool right_alt_pressed = false;
 
     std::vector<gamepad_t> gamepads;
+#ifdef HERMES_BUILD_WEBTRANSPORT
+    int webtransport_gamepad_id {-1};
+#endif
     std::shared_ptr<gamepad_state_file_t> gamepad_state;
     std::unique_ptr<platf::client_input_t> client_context;
     std::string client_id;
@@ -517,6 +523,18 @@ namespace input {
     }
   }
 
+  /**
+   * @brief Send a left button release that is still delayed now.
+   */
+  void finish_left_release(input_t &input) {
+    if (input.mouse_left_button_timeout > DISABLE_LEFT_BUTTON_DELAY) {
+      if (task_pool.cancel(input.mouse_left_button_timeout)) {
+        platf::button_mouse(*input.platform_input, BUTTON_LEFT, true);
+      }
+      input.mouse_left_button_timeout = ENABLE_LEFT_BUTTON_DELAY;
+    }
+  }
+
   void passthrough(std::shared_ptr<input_t> &input, PNV_REL_MOUSE_MOVE_PACKET packet) {
     if (!config::input.mouse) {
       return;
@@ -536,6 +554,8 @@ namespace input {
       input->wake_wiggle_left = 0;
     }
 
+    // The next line forgets a delayed release, so send it first.
+    finish_left_release(*input);
     input->mouse_left_button_timeout = DISABLE_LEFT_BUTTON_DELAY;
     platf::move_mouse(*input->platform_input, dx, dy);
   }
@@ -659,7 +679,16 @@ namespace input {
       }
 
       input->mouse_press[button] = !release;
+    } else if (release) {
+      // No stream can hold a button that is not tracked.
+      return;
     }
+
+    // Without this, the OS sees one long press instead of two clicks.
+    if (button == BUTTON_LEFT && !release) {
+      finish_left_release(*input);
+    }
+
     /**
      * When Moonlight sends mouse input through absolute coordinates,
      * it's possible that BUTTON_RIGHT is pressed down immediately after releasing BUTTON_LEFT.
@@ -1353,6 +1382,70 @@ namespace input {
     gamepad.gamepad_state = gamepad_state;
   }
 
+#ifdef HERMES_BUILD_WEBTRANSPORT
+  static void release_webtransport_gamepad(input_t &input) {
+    if (input.webtransport_gamepad_id >= 0) {
+      free_gamepad(*input.platform_input, std::exchange(input.webtransport_gamepad_id, -1));
+    }
+  }
+
+  static void update_webtransport_gamepad(input_t &input, const platf::gamepad_state_t &state) {
+    if (input.webtransport_gamepad_id < 0) {
+      const auto id = alloc_id(gamepadMask);
+      if (id < 0) {
+        return;
+      }
+
+      // Keep the browser device outside the GameStream slots, including
+      // the slots an isolated seat can retain across a reconnect.
+      constexpr auto browser_slot = static_cast<std::uint8_t>(MAX_GAMEPADS);
+      // Use the platform identity for the allocated global index. Two
+      // browser launches from the same paired device can be active at once.
+      if (platf::alloc_gamepad(*input.platform_input, {id, browser_slot}, {}, {})) {
+        free_id(gamepadMask, id);
+        return;
+      }
+      input.webtransport_gamepad_id = id;
+    }
+    platf::gamepad_update(*input.platform_input, input.webtransport_gamepad_id, state);
+  }
+
+  static void poll_webtransport_gamepad(std::shared_ptr<input_t> input, std::shared_ptr<webtransport::media_offer_t> offer,
+                                       std::function<bool()> permitted) {
+    using event = webtransport::media_offer_t::gamepad_event;
+    // Keep one pending task per stream and yield after one queue's worth
+    // of updates so other input gets serviced under sustained traffic.
+    for (int i = 0; i < 32; ++i) {
+      if (!config::input.controller || !permitted()) {
+        release_webtransport_gamepad(*input);
+        offer->close_gamepad();
+        return;
+      }
+
+      platf::gamepad_state_t state {};
+      const auto next = offer->poll_gamepad(state);
+      if (next == event::idle) {
+        break;
+      }
+      if (next == event::state) {
+        update_webtransport_gamepad(*input, state);
+      } else {
+        release_webtransport_gamepad(*input);
+        if (next == event::ended) {
+          offer->close_gamepad();
+          return;
+        }
+      }
+    }
+    task_pool.pushDelayed(poll_webtransport_gamepad, 4ms, std::move(input), std::move(offer), std::move(permitted));
+  }
+
+  void start_webtransport_gamepad(std::shared_ptr<input_t> input, std::shared_ptr<webtransport::media_offer_t> offer,
+                                 std::function<bool()> permitted) {
+    task_pool.push(poll_webtransport_gamepad, std::move(input), std::move(offer), std::move(permitted));
+  }
+#endif
+
   enum class batch_result_e {
     batched,  ///< This entry was batched with the source entry
     not_batchable,  ///< Not eligible to batch but continue attempts to batch
@@ -1369,10 +1462,10 @@ namespace input {
     short deltaX, deltaY;
 
     // Batching is safe as long as the result doesn't overflow a 16-bit integer
-    if (!__builtin_add_overflow(util::endian::big(dest->deltaX), util::endian::big(src->deltaX), &deltaX)) {
+    if (__builtin_add_overflow(util::endian::big(dest->deltaX), util::endian::big(src->deltaX), &deltaX)) {
       return batch_result_e::terminate_batch;
     }
-    if (!__builtin_add_overflow(util::endian::big(dest->deltaY), util::endian::big(src->deltaY), &deltaY)) {
+    if (__builtin_add_overflow(util::endian::big(dest->deltaY), util::endian::big(src->deltaY), &deltaY)) {
       return batch_result_e::terminate_batch;
     }
 
@@ -1409,7 +1502,7 @@ namespace input {
     short scrollAmt;
 
     // Batching is safe as long as the result doesn't overflow a 16-bit integer
-    if (!__builtin_add_overflow(util::endian::big(dest->scrollAmt1), util::endian::big(src->scrollAmt1), &scrollAmt)) {
+    if (__builtin_add_overflow(util::endian::big(dest->scrollAmt1), util::endian::big(src->scrollAmt1), &scrollAmt)) {
       return batch_result_e::terminate_batch;
     }
 
@@ -1429,7 +1522,7 @@ namespace input {
     short scrollAmt;
 
     // Batching is safe as long as the result doesn't overflow a 16-bit integer
-    if (!__builtin_add_overflow(util::endian::big(dest->scrollAmount), util::endian::big(src->scrollAmount), &scrollAmt)) {
+    if (__builtin_add_overflow(util::endian::big(dest->scrollAmount), util::endian::big(src->scrollAmount), &scrollAmt)) {
       return batch_result_e::terminate_batch;
     }
 
@@ -1805,11 +1898,6 @@ namespace input {
    * @param input_data The input message.
    */
   void passthrough(std::shared_ptr<input_t> &input, std::vector<std::uint8_t> &&input_data, const crypto::PERM& permission) {
-    // No input permissions at all
-    if (!(permission & crypto::PERM::_all_inputs)) {
-      return;
-    }
-
     // Everything after this reads the packet as the structure its magic
     // names, and batching writes into it, so its sizes are checked first.
     NV_INPUT_HEADER header {};
@@ -1823,11 +1911,15 @@ namespace input {
       return;
     }
 
-    // Have some input permission
-    // Otherwise have all input permission
+    // At least one input permission is missing
     if ((permission & crypto::PERM::_all_inputs) != crypto::PERM::_all_inputs) {
       // Check permission
       switch (util::endian::little(header.magic)) {
+        case MOUSE_BUTTON_UP_EVENT_MAGIC_GEN5:
+        case KEY_UP_EVENT_MAGIC:
+          // The permission may have been revoked while the key or button was
+          // down. A release does nothing unless this stream holds it.
+          break;
         case MULTI_CONTROLLER_MAGIC_GEN5:
         case SS_CONTROLLER_ARRIVAL_MAGIC:
         case SS_CONTROLLER_TOUCH_MAGIC:
@@ -1841,7 +1933,6 @@ namespace input {
         case MOUSE_MOVE_REL_MAGIC_GEN5:
         case MOUSE_MOVE_ABS_MAGIC:
         case MOUSE_BUTTON_DOWN_EVENT_MAGIC_GEN5:
-        case MOUSE_BUTTON_UP_EVENT_MAGIC_GEN5:
         case SCROLL_MAGIC_GEN5:
         case SS_HSCROLL_MAGIC:
           if (!(permission & crypto::PERM::input_mouse)) {
@@ -1850,7 +1941,6 @@ namespace input {
             break;
           }
         case KEY_DOWN_EVENT_MAGIC:
-        case KEY_UP_EVENT_MAGIC:
         case UTF8_TEXT_EVENT_MAGIC:
           if (!(permission & crypto::PERM::input_kbd)) {
             return;
@@ -1882,27 +1972,44 @@ namespace input {
     task_pool.push(passthrough_next_message, input);
   }
 
-  void reset(std::shared_ptr<input_t> &input) {
-    task_pool.cancel(input->key_press_repeat_id);
-    task_pool.cancel(input->mouse_left_button_timeout);
+  void release_keys_and_buttons(input_t &input) {
+    for (int x = 0; x < input.mouse_press.size(); ++x) {
+      if (input.mouse_press[x]) {
+        platf::button_mouse(*input.platform_input, x, true);
+        input.mouse_press[x] = false;
+      }
+    }
 
+    for (auto &kp : input.key_press) {
+      if (!kp.second) {
+        // already released
+        continue;
+      }
+      platf::keyboard_update(*input.platform_input, map_keycode(vk_from_kpid(kp.first) & 0x00FF), true, flags_from_kpid(kp.first));
+      kp.second = false;
+    }
+    input.shortcutFlags = 0;
+  }
+
+  void release_held(std::shared_ptr<input_t> &input) {
+    // left_alt_pressed and right_alt_pressed follow the client's keyboard, not
+    // the host's, so they stay: the client may be back with Alt still down.
+    task_pool.push([input]() {
+      release_keys_and_buttons(*input);
+    });
+  }
+
+  void reset(std::shared_ptr<input_t> &input) {
     // Ensure input is synchronous, by using the task_pool
     task_pool.push([input]() {
-      for (int x = 0; x < input->mouse_press.size(); ++x) {
-        if (input->mouse_press[x]) {
-          platf::button_mouse(*input->platform_input, x, true);
-          input->mouse_press[x] = false;
-        }
-      }
-
-      for (auto &kp : input->key_press) {
-        if (!kp.second) {
-          // already released
-          continue;
-        }
-        platf::keyboard_update(*input->platform_input, map_keycode(vk_from_kpid(kp.first) & 0x00FF), true, flags_from_kpid(kp.first));
-        input->key_press[kp.first] = false;
-      }
+#ifdef HERMES_BUILD_WEBTRANSPORT
+      release_webtransport_gamepad(*input);
+#endif
+      // The timer ids belong to this thread. Input queued before the reset may
+      // have set new ones, so they are read here and not by the caller.
+      task_pool.cancel(input->key_press_repeat_id);
+      finish_left_release(*input);
+      release_keys_and_buttons(*input);
 
       for (auto &gamepad : input->gamepads) {
         if (gamepad.back_timeout_id) {
@@ -1919,7 +2026,6 @@ namespace input {
       const auto &port = input->touch_port.device_port;
       platf::touch_update(input->client_context.get(), port, {.eventType = LI_TOUCH_EVENT_CANCEL_ALL});
       platf::pen_update(input->client_context.get(), port, {.eventType = LI_TOUCH_EVENT_CANCEL_ALL});
-      input->shortcutFlags = 0;
       input->left_alt_pressed = false;
       input->right_alt_pressed = false;
       input->key_press_repeat_id = nullptr;

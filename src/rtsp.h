@@ -31,6 +31,12 @@ namespace input {
   class gamepad_state_file_t;
 }
 
+#ifdef HERMES_BUILD_WEBTRANSPORT
+namespace webtransport {
+  class media_offer_t;
+}
+#endif
+
 namespace rtsp_stream {
   constexpr auto RTSP_SETUP_PORT = 21;
 
@@ -51,6 +57,9 @@ namespace rtsp_stream {
     std::string unique_id;
     crypto::PERM perm;
     std::shared_ptr<const crypto::named_cert_t> paired_client;
+#ifdef HERMES_BUILD_WEBTRANSPORT
+    std::shared_ptr<webtransport::media_offer_t> media_offer;
+#endif
     /// Set at RTSP admission: the client connected from outside the local network.
     bool internet_route {false};
 
@@ -65,7 +74,9 @@ namespace rtsp_stream {
     int surround_info;
     std::string surround_params;
     bool enable_hdr;
+    bool force_sdr {false};  ///< The app is set to SDR: a 10-bit client gets 10-bit SDR.
     bool prefer_vulkan_video {false};  ///< Used when the host selects its encoder automatically.
+    bool strict_gpu_only {false};  ///< The client asked that no frame go through CPU memory.
     bool dolby_vision_game {false};  ///< The host app opts into Dolby Vision Game signaling.
     bool game_hdr_mapping {false};
     bool enable_sops;

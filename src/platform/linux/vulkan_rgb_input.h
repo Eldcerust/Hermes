@@ -40,6 +40,12 @@ namespace platf::vulkan {
     std::shared_ptr<void> keep_alive;
   };
 
+  /// The push constants of hermes_video.comp.
+  struct shader_constants_t {
+    std::array<float, 12> matrix;
+    std::array<float, 4> sdr_map;  ///< From egl::sdr_map(); zeros keep pixels as they are.
+  };
+
   /// Copies converted planes into FFmpeg's encoder image using the same Vulkan device.
   class rgb_input_t {
   public:
@@ -49,9 +55,9 @@ namespace platf::vulkan {
     VkResult init();
 
     /// A null source initializes the dummy encoder input using GPU commands.
-    VkResult write(AVFrame &frame, const scanout_t *source, const std::array<float, 12> &matrix, bool full_range);
+    VkResult write(AVFrame &frame, const scanout_t *source, const shader_constants_t &constants, bool full_range);
 
-    static bool supports_format(std::uint32_t fourcc, bool ten_bit);
+    static bool supports_format(std::uint32_t fourcc);
 
   private:
     struct state_t;

@@ -5,6 +5,7 @@
 #pragma once
 
 // standard includes
+#include <chrono>
 #include <span>
 #include <tuple>
 #include <utility>
@@ -17,6 +18,7 @@
 // local includes
 #include "network_link.h"
 #include "utility.h"
+#include "wakeup.h"
 
 namespace net {
   void free_host(ENetHost *host);
@@ -102,6 +104,19 @@ namespace net {
   // Optional error output describes initialization/socket failures without
   // assuming that every ENet failure is a port conflict. Cleared on success.
   host_t host_create(af_e af, ENetAddress &addr, std::uint16_t port, boost::system::error_code *error = nullptr);
+
+  /**
+   * @brief enet_host_service() that another thread can end early.
+   *
+   * ENet waits on its own socket only, so a message queued by another thread
+   * would wait for the next packet from a client, or for the timeout.
+   * @param host The ENet host. Only the calling thread may use it.
+   * @param event Filled in when the result is positive.
+   * @param timeout The longest wait.
+   * @param wakeup Ends the wait. Cleared before the function returns.
+   * @return The result of enet_host_service(): 0 after a timeout or a wake-up.
+   */
+  int service_host(ENetHost *host, ENetEvent *event, std::chrono::milliseconds timeout, const util::wakeup_t &wakeup);
 
   // Apply to every streaming socket, including the Asio video/audio sockets.
   bool prevent_socket_inheritance(boost::asio::ip::udp::socket::native_handle_type socket, boost::system::error_code &error);

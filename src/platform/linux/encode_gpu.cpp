@@ -15,15 +15,23 @@
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <vector>
 
 // platform includes
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
 #include <unistd.h>
+#include <amdgpu_drm.h>
+#include <i915_drm.h>
 #include <xf86drm.h>
+// Comes with the kernel headers, not with libdrm.
+#if __has_include(<drm/xe_drm.h>)
+  #include <drm/xe_drm.h>
+#endif
 
 // local includes
+#include "gpu_kind.h"
 #include "misc.h"
 #include "src/config.h"
 #include "src/logging.h"
@@ -75,7 +83,110 @@ namespace platf {
       }
       return names.empty() ? "no VAAPI encoding"s : names;
     }
+
+    gpu_kind_e amdgpu_kind(int fd) {
+      drm_amdgpu_info_device info {};
+      drm_amdgpu_info request {};
+      request.return_pointer = reinterpret_cast<std::uintptr_t>(&info);
+      request.return_size = sizeof(info);
+      request.query = AMDGPU_INFO_DEV_INFO;
+      if (drmCommandWrite(fd, DRM_AMDGPU_INFO, &request, sizeof(request)) != 0) {
+        return gpu_kind_e::unknown;
+      }
+      return info.ids_flags & AMDGPU_IDS_FLAGS_FUSION ? gpu_kind_e::built_in : gpu_kind_e::card;
+    }
+
+    gpu_kind_e i915_kind(int fd) {
+#ifdef DRM_I915_QUERY_MEMORY_REGIONS
+      drm_i915_query_item item {};
+      item.query_id = DRM_I915_QUERY_MEMORY_REGIONS;
+      drm_i915_query query {};
+      query.num_items = 1;
+      query.items_ptr = reinterpret_cast<std::uintptr_t>(&item);
+      // The first call tells the size, the second fills it in.
+      if (drmIoctl(fd, DRM_IOCTL_I915_QUERY, &query) != 0 || item.length < static_cast<int>(sizeof(drm_i915_query_memory_regions))) {
+        return gpu_kind_e::unknown;
+      }
+      std::vector<std::uint64_t> buffer(item.length / sizeof(std::uint64_t) + 1);
+      item.data_ptr = reinterpret_cast<std::uintptr_t>(buffer.data());
+      if (drmIoctl(fd, DRM_IOCTL_I915_QUERY, &query) != 0 || item.length <= 0) {
+        return gpu_kind_e::unknown;
+      }
+      const auto *regions = reinterpret_cast<const drm_i915_query_memory_regions *>(buffer.data());
+      for (std::uint32_t i = 0; i < regions->num_regions; ++i) {
+        if (regions->regions[i].region.memory_class == I915_MEMORY_CLASS_DEVICE) {
+          return gpu_kind_e::card;
+        }
+      }
+      return gpu_kind_e::built_in;
+#else
+      return gpu_kind_e::unknown;
+#endif
+    }
+
+    gpu_kind_e xe_kind(int fd) {
+#ifdef DRM_XE_QUERY_CONFIG_FLAG_HAS_VRAM
+      drm_xe_device_query query {};
+      query.query = DRM_XE_DEVICE_QUERY_CONFIG;
+      if (drmIoctl(fd, DRM_IOCTL_XE_DEVICE_QUERY, &query) != 0 || query.size < sizeof(drm_xe_query_config)) {
+        return gpu_kind_e::unknown;
+      }
+      std::vector<std::uint64_t> buffer(query.size / sizeof(std::uint64_t) + 1);
+      query.data = reinterpret_cast<std::uintptr_t>(buffer.data());
+      if (drmIoctl(fd, DRM_IOCTL_XE_DEVICE_QUERY, &query) != 0) {
+        return gpu_kind_e::unknown;
+      }
+      const auto *config = reinterpret_cast<const drm_xe_query_config *>(buffer.data());
+      if (config->num_params <= DRM_XE_QUERY_CONFIG_FLAGS) {
+        return gpu_kind_e::unknown;
+      }
+      return config->info[DRM_XE_QUERY_CONFIG_FLAGS] & DRM_XE_QUERY_CONFIG_FLAG_HAS_VRAM ? gpu_kind_e::card : gpu_kind_e::built_in;
+#else
+      return gpu_kind_e::unknown;
+#endif
+    }
   }  // namespace
+
+  gpu_kind_e gpu_kind(int fd) {
+    const auto driver = driver_name(fd);
+    if (driver == "amdgpu"sv) {
+      return amdgpu_kind(fd);
+    }
+    if (driver == "i915"sv) {
+      return i915_kind(fd);
+    }
+    if (driver == "xe"sv) {
+      return xe_kind(fd);
+    }
+    if (driver == "nvidia-drm"sv || driver == "nouveau"sv) {
+      // Tegra chips are not on the PCI bus; NVIDIA's other GPUs are cards.
+      drmDevicePtr device = nullptr;
+      if (drmGetDevice2(fd, 0, &device) != 0 || !device) {
+        return gpu_kind_e::unknown;
+      }
+      const bool pci = device->bustype == DRM_BUS_PCI;
+      drmFreeDevice(&device);
+      return pci ? gpu_kind_e::card : gpu_kind_e::unknown;
+    }
+    return gpu_kind_e::unknown;
+  }
+
+  std::vector<gpu_node_t> gpus_cards_first() {
+    std::vector<gpu_node_t> nodes;
+    for (int number = 128; number < 192; ++number) {
+      auto path = std::format("/dev/dri/renderD{}", number);
+      const int fd = ::open(path.c_str(), O_RDWR | O_CLOEXEC);
+      if (fd < 0) {
+        continue;
+      }
+      const auto driver = driver_name(fd);
+      if (!driver.empty() && driver != "hermes-kms"sv && driver != "evdi"sv && driver != "vkms"sv && driver != "vgem"sv) {
+        nodes.push_back({std::move(path), gpu_kind(fd)});
+      }
+      ::close(fd);
+    }
+    return cards_first(std::move(nodes));
+  }
 
   int open_encode_render_node(bool nvenc) {
     if (!config::video.adapter_name.empty()) {

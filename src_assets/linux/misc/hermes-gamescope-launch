@@ -14,6 +14,8 @@ FPS="${FPS%.*}"
 WIDTH="${HERMES_CLIENT_WIDTH:-${APOLLO_CLIENT_WIDTH:-1280}}"
 HEIGHT="${HERMES_CLIENT_HEIGHT:-${APOLLO_CLIENT_HEIGHT:-800}}"
 
+HDR="${HERMES_CLIENT_HDR:-${APOLLO_CLIENT_HDR:-false}}"
+
 # Backend: "auto" (or unset) nests in the current Wayland compositor. Set
 # HERMES_GAMESCOPE_BACKEND to wayland/sdl/drm to override.
 BACKEND="${HERMES_GAMESCOPE_BACKEND:-auto}"
@@ -26,13 +28,33 @@ fi
   echo "--- $(date --iso-8601=seconds) gamescope launch ---"
   echo "WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-} XDG_SESSION_TYPE=${XDG_SESSION_TYPE:-}"
   echo "GAMESCOPE_WAYLAND_DISPLAY=${GAMESCOPE_WAYLAND_DISPLAY:-}"
-  echo "HERMES_CLIENT_WIDTH=$WIDTH HERMES_CLIENT_HEIGHT=$HEIGHT HERMES_CLIENT_FPS=$FPS BACKEND=$BACKEND"
+  echo "HERMES_CLIENT_WIDTH=$WIDTH HERMES_CLIENT_HEIGHT=$HEIGHT HERMES_CLIENT_FPS=$FPS HERMES_CLIENT_HDR=$HDR BACKEND=$BACKEND"
 
   # If we are already inside a standalone Gamescope session (e.g. SteamOS Game
   # Mode), nesting another Gamescope is redundant: launch Steam directly.
   if [ -n "${GAMESCOPE_WAYLAND_DISPLAY:-}" ]; then
     echo "Inside an existing Gamescope session; launching Steam directly."
     exec steam -bigpicture
+  fi
+
+  # HDR takes effect when the window is on an output in HDR. SDR content is
+  # drawn at the reference white Hermes uses. The SDL backend has no HDR.
+  hdr_args=()
+  if [ "$HDR" = "true" ] && [ "$BACKEND" != "sdl" ]; then
+    help="$(gamescope --help 2>&1 < /dev/null)"
+    if [[ "$help" == *--hdr-enabled* && "$help" == *--hdr-sdr-content-nits* ]]; then
+      hdr_args=(--hdr-enabled --hdr-sdr-content-nits 203)
+      # DXVK and VKD3D-Proton offer HDR only when asked to, and only
+      # Gamescope's Vulkan layer can present it.
+      for layer in /usr/share/vulkan/implicit_layer.d /usr/local/share/vulkan/implicit_layer.d /etc/vulkan/implicit_layer.d; do
+        if compgen -G "$layer/VkLayer_FROG_gamescope_wsi*.json" > /dev/null; then
+          export DXVK_HDR="${DXVK_HDR:-1}"
+          break
+        fi
+      done
+    else
+      echo "This Gamescope has no HDR option, so games stay in SDR."
+    fi
   fi
 
   exec gamescope \
@@ -45,5 +67,6 @@ fi
     -e \
     -F fsr \
     --fsr-sharpness 4 \
+    ${hdr_args[@]+"${hdr_args[@]}"} \
     -- steam -bigpicture
 } >> "$LOG" 2>&1

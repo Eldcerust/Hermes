@@ -1006,15 +1006,15 @@ std::string get_local_ip_for_gateway() {
     uninhibit_screen_lock();
   }
 
-  void restart_on_exit() {
-    char executable[PATH_MAX];
-    ssize_t len = readlink("/proc/self/exe", executable, PATH_MAX - 1);
-    if (len == -1) {
-      BOOST_LOG(fatal) << "readlink() failed: "sv << errno;
-      return;
+  std::string restart_executable(std::string exe_link) {
+    constexpr auto deleted = " (deleted)"sv;
+    if (exe_link.ends_with(deleted)) {
+      exe_link.resize(exe_link.size() - deleted.size());
     }
-    executable[len] = '\0';
+    return exe_link;
+  }
 
+  void exec_or_fail(const std::string &executable) {
     // ASIO doesn't use O_CLOEXEC, so we have to close all fds ourselves
     int openmax = (int) sysconf(_SC_OPEN_MAX);
     for (int fd = STDERR_FILENO + 1; fd < openmax; fd++) {
@@ -1033,11 +1033,26 @@ std::string get_local_ip_for_gateway() {
         envp.push_back(const_cast<char *>(assignment.c_str()));
       }
       envp.push_back(nullptr);
-      execve(executable, lifetime::get_argv(), envp.data());
+      execve(executable.c_str(), lifetime::get_argv(), envp.data());
     } else {
-      execv(executable, lifetime::get_argv());
+      execv(executable.c_str(), lifetime::get_argv());
     }
     BOOST_LOG(fatal) << "execv() failed: "sv << errno;
+
+    // main() has already returned 0, which systemd takes for a wanted stop.
+    // Only a restart gets here, so ask Restart=on-failure to do it instead.
+    _exit(EXIT_FAILURE);
+  }
+
+  void restart_on_exit() {
+    char executable[PATH_MAX];
+    ssize_t len = readlink("/proc/self/exe", executable, PATH_MAX - 1);
+    if (len == -1) {
+      BOOST_LOG(fatal) << "readlink() failed: "sv << errno;
+      _exit(EXIT_FAILURE);
+    }
+
+    exec_or_fail(restart_executable({executable, static_cast<std::size_t>(len)}));
   }
 
   void restart() {
@@ -1592,7 +1607,7 @@ std::string get_local_ip_for_gateway() {
 
 #ifdef HERMES_BUILD_DRM
   std::vector<std::string> kms_display_names(mem_type_e hwdevice_type);
-  std::shared_ptr<display_t> kms_display(mem_type_e hwdevice_type, const std::string &display_name, const video::config_t &config);
+  std::shared_ptr<display_t> kms_display(mem_type_e hwdevice_type, const std::string &display_name, const video::config_t &config, display_refusal_t *refusal = nullptr);
 
   bool verify_kms() {
     if (!kms_display_names(mem_type_e::unknown).empty()) {
@@ -1643,7 +1658,22 @@ std::string get_local_ip_for_gateway() {
 #endif
 #ifdef HERMES_BUILD_WAYLAND
     if (sources[source::WAYLAND]) {
-      return wl_display_names();
+      auto names = wl_display_names();
+      // Named virtual connectors do not appear in the host compositor's
+      // wl_output index list ("0", "1", ...). Include them so a capture
+      // restart keeps resolving the shared Hermes-KMS output instead of
+      // falling back to a physical monitor.
+      for (auto &name : VDISPLAY::listHermesKmsDisplayNames()) {
+        // Isolated-session / private-seat outputs belong to their own compositor,
+        // not to the host desktop's shared display list.
+        if (!VDISPLAY::getHermesKmsSeatName(name).empty()) {
+          continue;
+        }
+        if (std::find(names.begin(), names.end(), name) == names.end()) {
+          names.emplace_back(std::move(name));
+        }
+      }
+      return names;
     }
 #endif
 #ifdef HERMES_BUILD_DRM
@@ -1668,7 +1698,7 @@ std::string get_local_ip_for_gateway() {
     return true;
   }
 
-  std::shared_ptr<display_t> display(mem_type_e hwdevice_type, const std::string &display_name, const video::config_t &config) {
+  std::shared_ptr<display_t> display(mem_type_e hwdevice_type, const std::string &display_name, const video::config_t &config, display_refusal_t *refusal) {
     if (!config.kwin_wayland_socket.empty() || !config.kwin_pipewire_socket.empty()) {
       if (config.kwin_wayland_socket.empty() || config.kwin_pipewire_socket.empty()) {
         BOOST_LOG(error) << "Incomplete private KWin endpoint; refusing host capture";
@@ -1684,7 +1714,7 @@ std::string get_local_ip_for_gateway() {
     if (hwdevice_type == mem_type_e::vulkan) {
 #ifdef HERMES_BUILD_DRM
       if (VDISPLAY::isHermesKmsDisplay(display_name)) {
-        return kms_display(hwdevice_type, display_name, config);
+        return kms_display(hwdevice_type, display_name, config, refusal);
       }
 #endif
       if (config.encoder_probe && display_name.empty()) {
@@ -1707,8 +1737,24 @@ std::string get_local_ip_for_gateway() {
 #endif
 #ifdef HERMES_BUILD_DRM
     if (VDISPLAY::isHermesKmsDisplay(display_name)) {
-      BOOST_LOG(info) << "Screencasting Hermes-KMS virtual display with KMS"sv;
-      return kms_display(hwdevice_type, display_name, config);
+#ifdef HERMES_BUILD_WAYLAND
+      // Isolated sessions (and detached desktops, which set private KWin
+      // endpoints above) run their own compositor on a private seat, so the
+      // host's Wayland socket cannot see their outputs. Limit wlr-screencopy
+      // to virtual outputs on the host's own desktop.
+      if (config::video.capture == "wlr" && sources[source::WAYLAND] &&
+          VDISPLAY::getHermesKmsSeatName(display_name).empty()) {
+        if (config.accepts_hdr()) {
+          BOOST_LOG(warning) << "wlr-screencopy capture of Hermes-KMS virtual display is SDR-only; streaming HDR content as SDR"sv;
+        }
+        BOOST_LOG(info) << "Screencasting Hermes-KMS virtual display with Wayland's protocol"sv;
+        return wl_display(hwdevice_type, display_name, config);
+      }
+#endif
+      if (!refusal || !refusal->lasting()) {
+        BOOST_LOG(info) << "Screencasting Hermes-KMS virtual display with KMS"sv;
+      }
+      return kms_display(hwdevice_type, display_name, config, refusal);
     }
     if (VDISPLAY::isEvdiDisplay(display_name)) {
       BOOST_LOG(info) << "Screencasting EVDI virtual display with KMS"sv;

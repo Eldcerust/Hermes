@@ -11,6 +11,122 @@ run `scripts/bump-version.sh <major|minor|patch>` — it moves everything under
 
 ## [Unreleased]
 
+### Added
+- The Hestia documentation now includes the transport Research and QUIC
+  validation pages.
+- Experimental browser sessions can receive media over WebTransport. A
+  separate TLS WebSocket listener can be enabled for browser fallback.
+- RTSP OPTIONS advertises support for opening the next connection early so
+  compatible Hestia clients can reduce stream startup time on higher-RTT routes.
+- On Hyprland, clients that connect at the same time can each get an output of
+  their own (`hermes_kms_multi_output`, experimental), without Hermes-KMS. By
+  @aarontanx ([#325](https://github.com/Open-Pantheon/Hermes/pull/325)).
+- The dashboard shows the command that installs an update, with a Copy button.
+- The client's microphone (`stream_mic`) also works when streaming the host's
+  desktop, not only in independent client sessions. It is the host's default
+  input during the stream, and the input chosen before comes back afterwards.
+  Clients without any input permission are not heard.
+- The install script supports PikaOS 4 and Debian testing/unstable, with the
+  Ubuntu 26.04 package.
+- The install script runs on distributions it does not know, such as Linux
+  Mint, Nobara or Ubuntu 26.10. It finds the package manager that owns the
+  system (apt, dnf or pacman), warns that the system is untested, asks whether
+  to continue even with `--yes`, and installs the published package whose
+  dependencies fit, never removing others on apt systems. When it cannot, it
+  says that this does not make Hermes incompatible and asks for an issue with
+  the details to include.
+
+### Fixed
+- On Hyprland, a config reload (for example one that disables a
+  physical monitor) no longer resets streaming virtual outputs to
+  1080p. Hermes notices the output was reset and restores the mode the
+  client negotiated.
+- Allow `capture = wlr` (`wlr-screencopy`) for Hermes-KMS virtual displays on the host's own desktop (SDR only) instead of forcing driver KMS capture, and keep their connector names resolvable across Wayland capture restarts.
+- Cancelling a start in Hestia no longer makes the next start fail with
+  "Another client is still completing its RTSP handshake" for ten seconds.
+- Isolated sessions receive the Pause and Menu keys, the Brazilian keyboard's
+  `/ ?` key and its keypad's `.`.
+- A client that crashed or lost its network no longer leaves its keys and
+  mouse buttons held down on the host for ten seconds. They are released after
+  one second of silence. A key released after the input permission is turned
+  off is let go too.
+- Streams get the true capture time of every picture, and the last picture before
+  a pause is no longer lost. A 144 Hz display streamed at 120 fps came out at
+  about 96 fps.
+- Rumble, controller lights and HDR changes are sent at once instead of up to
+  150 ms later.
+- Queued mouse moves and scrolls are merged, and large ones no longer jump the
+  wrong way.
+- Input no longer waits for the session broker while an isolated session runs. A
+  broker that hangs no longer ends streams.
+- The picture no longer freezes when HDR is turned on during a Vulkan Video
+  stream of an 8-bit display, after a capture restart, or when the client that a
+  shared display was opened for leaves.
+- Sound comes back after the sound server restarts, and starts by itself when the
+  sound server was not ready at the start of the stream. A sound server that
+  hangs no longer ends Hermes.
+- EVDI: frames are taken without a 1 ms sleep. Reconnecting or removing a display
+  no longer locks up, a new size gets a buffer that fits, and a card that another
+  program uses, such as the driver of a USB dock, is left alone.
+- A resumed stream keeps the display's scale and doubled refresh rate.
+- The shared app's frame limit no longer applies to isolated apps.
+- A detached Plasma desktop no longer takes the host's Qt platform theme, which
+  delayed its start by 25 seconds or stopped it.
+- Hyprland can no longer end Hermes by closing its control socket early.
+- "Restart Hermes" and Apply in the web UI work after a package update. Before,
+  Hermes stopped and stayed off.
+- Hermes exits with an error when it cannot use its configuration folder or does
+  not understand its command line, so systemd tries again.
+- Clients can resume a TLS session on hosts with OpenSSL 3 instead of losing the
+  connection.
+- The install script goes on when an optional part cannot be downloaded or built,
+  asks before it replaces Hermes with an older build, offers an update only when
+  there is one, and says when Hermes still needs a restart.
+- A display mode override without a frame rate, such as `1920x1080`, no longer
+  crashes Hermes when the stream starts. It keeps the client's frame rate, or
+  uses 60 fps. The pairing page refuses an override in the wrong format.
+- A session whose video encoder keeps failing ends after 20 tries in a row and
+  names the encoder in the log, instead of restarting it forever with no
+  picture.
+- Hermes exits with an error when another program uses one of its ports, so
+  systemd tries again.
+- UPnP also forwards the port of the Hestia API, the microphone and the
+  bandwidth test, so Hestia can prepare a session from outside the network. The
+  web UI still refuses requests from outside the allowed origin.
+- PyroWave (experimental) is offered when any GPU can encode frames captured
+  into system memory, not only the default one, and the stream uses that GPU.
+- The install script no longer stops without a word, before enabling the
+  Hermes service, when the kernel headers, the Hermes-KMS release or a
+  recommended package such as EVDI cannot be installed. It goes on without
+  that part and lists it in the summary. Any other early stop now names the
+  step and the last command.
+- The issue forms list the installed packages on Debian and Ubuntu too, and
+  KWin's version everywhere.
+- Vulkan Video (beta) on a detached desktop encodes on the GPU KWin renders
+  on, so a host with two GPUs no longer needs the adapter set by hand.
+- A detached-desktop stream no longer ends when KWin sends a cursor-only
+  update, or when a frame is still being drawn after half a second: the
+  previous picture is sent again. Only a compositor that stays stalled for
+  two seconds ends the stream. The launch check also waits for a finished
+  frame instead of failing on one that is still being drawn.
+- Hermes no longer crashes (SIGSEGV) when a client quits a session on an
+  EVDI virtual display whose removal takes the compositor more than a second:
+  the EVDI event pump kept using the display's handle after it was closed
+  ([#249](https://github.com/Open-Pantheon/Hermes/issues/249)).
+
+### Changed
+- PyroWave (experimental) uses a graphics card before a built-in GPU for frames
+  captured into system memory. A GPU set by hand still decides alone.
+- Hyprland's headless outputs are called `HERMES-HEADLESS-1`, `-2` and so on, and
+  the names are used again. Rules for `HEADLESS-N` in the Hyprland configuration
+  need the new name.
+- With Hermes-KMS, the reported host latency also includes the time from the
+  compositor's commit until Hermes takes the picture.
+- The automatic minimum frame rate is a fifth of the stream's rate and at least
+  10 fps, instead of half.
+- The install script always uses the latest Hermes-KMS release instead of a fixed
+  one, and updates the driver together with its installed helper packages.
+
 ## [0.8.1] - 2026-12-16
 
 ### Security
@@ -25,6 +141,13 @@ built before it.
 
 ### Added
 
+- Each stream's log now says how many frames reached the encoder from GPU
+  memory and how many were copied through CPU memory, and the launch check
+  reports it in the troubleshooting report. An opt-in beta setting, Strict
+  GPU-only streaming, refuses a stream whose picture would go through CPU
+  memory, or whose capture route cannot say, and tells the client why. A
+  client can ask for it per launch with `strictGpuOnly=1`, and Hermes
+  confirms it in the launch and resume reply.
 - Always keep Hermes running (Linux, off by default): starts Hermes again about 10 seconds after it ends, unless it was stopped on purpose. A Hermes that keeps failing to start is left stopped after 10 tries in 5 minutes.
 - Show under the 10-bit HDR desktop on Hermes-KMS (Plasma) setting whether the running desktop uses it, needs a new login, or paused it after KWin crashed.
 - Tell Hestia when an HDR stream from the Plasma desktop on Hermes-KMS will be 8-bit and why, so it can show a short notice. The host logs the same notice.
@@ -47,6 +170,7 @@ built before it.
 
 ### Fixed
 
+- Include the detached desktop in the Ubuntu and Debian packages. Their plasma-wayland-protocols predates the screencast version Hermes uses, so the build left the KWin transport out and starting a detached desktop failed. Hermes now carries its own copy of the two KDE protocol files and uses it when the system's is too old.
 - Read boolean options such as `True` or `YES` regardless of case, allow `fec_percentage = 0` to turn FEC off (adaptive FEC included), and ignore hex digits beyond an integer option's size instead of writing past the decoder's buffer.
 - Stop the desktop's Steam before a detached session even when an earlier Steam Big Picture stream started it. That Steam stayed in Hermes' service after the stream and was skipped, so the next session's Steam handed its launch to it: the stream showed an empty desktop while Big Picture opened on the host. Only a Steam in an isolated session's own mount namespace is left running now.
 - Read display connectors for KMS capture without probing them. A probe makes the driver detect the monitor again, which on amdgpu retrains the DisplayPort link: a monitor that had just woken could drop off and reconnect as the stream started. A connector that can't be read is skipped instead of crashing Hermes.

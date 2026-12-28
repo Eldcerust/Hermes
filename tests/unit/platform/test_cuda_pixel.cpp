@@ -3,6 +3,7 @@
  * @brief Host-side checks of the arithmetic the CUDA RGB to NV12/P010 kernel performs.
  */
 #include "../../tests_common.h"
+#include "sdr_tone_map_reference.h"
 
 #include <cmath>
 #include <cstring>
@@ -255,4 +256,33 @@ TEST(CudaPixel, LetterboxOffsetsAreEven) {
   EXPECT_EQ(same.width, 1920);
   EXPECT_EQ(same.height, 1080);
   EXPECT_FLOAT_EQ(same.scale, 1.0f);
+}
+
+TEST(CudaPixel, ToneMapMatchesTheReference) {
+  for (const float source : {203.0f, 400.0f, 1000.0f, 4000.0f}) {
+    const auto map = make_tone_map(source, 203.0f);
+    for (std::uint32_t v = 0; v < 1024; ++v) {
+      for (const auto word : {word10(v, v, v), word10(v, 0, 0), word10(v / 2, v, 1023 - v), word10(0, v / 3, v)}) {
+        const auto pq = unpack(layout_e::rgb10, word);
+        const auto expected = sdr_reference({pq.r, pq.g, pq.b}, source);
+        const auto actual = tone_map(map, pq);
+        // Half an 8-bit step.
+        ASSERT_NEAR(actual.r, expected[0], 0.002) << "source " << source << " word " << word;
+        ASSERT_NEAR(actual.g, expected[1], 0.002) << "source " << source << " word " << word;
+        ASSERT_NEAR(actual.b, expected[2], 0.002) << "source " << source << " word " << word;
+      }
+    }
+    const auto white = tone_map(map, unpack(layout_e::rgb10, word10(1023, 1023, 1023)));
+    EXPECT_NEAR(white.g, 1.0f, 0.002);
+  }
+}
+
+TEST(CudaPixel, WithoutAToneMapPixelsStayAsTheyAre) {
+  for (std::uint32_t v = 0; v < 1024; ++v) {
+    const auto pixel = unpack(layout_e::rgb10, word10(v, 1023 - v, v / 2));
+    const auto same = tone_map({}, pixel);
+    ASSERT_EQ(same.r, pixel.r);
+    ASSERT_EQ(same.g, pixel.g);
+    ASSERT_EQ(same.b, pixel.b);
+  }
 }

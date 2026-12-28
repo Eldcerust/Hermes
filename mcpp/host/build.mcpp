@@ -85,7 +85,7 @@ namespace {
       mcpp::action action;
       action.id = id.c_str();
       action.role = mcpp::roles::source;
-      action.arg("glslangValidator").arg("--target-env").arg("vulkan1.2").arg("-DHERMES_YUV_BUFFER=1");
+      action.arg("glslangValidator").arg("--target-env").arg("vulkan1.2").arg("-DHERMES_YUV_BUFFER=1").arg("-DHERMES_SDR_TONE_MAP=1");
       if (std::string_view {format} == "p010") {
         action.arg("-DHERMES_P010=1");
       }
@@ -143,6 +143,20 @@ namespace {
     mcpp::link_flag("-Wl,--end-group");
     // Keep NUMA after the static x265 archive that references it.
     mcpp::link_flag("-lnuma");
+  }
+
+  void link_webtransport() {
+    const auto archive = fs::path(hermes::build::configured_path("HERMES_MCPP_WEBTRANSPORT_ARCHIVE"));
+    const auto headers = fs::path(hermes::build::configured_path("HERMES_MCPP_WEBTRANSPORT_HEADERS"));
+    if (!archive.is_absolute() || !fs::is_regular_file(archive) ||
+        !headers.is_absolute() || !fs::is_regular_file(headers / "hestia_webtransport.h")) {
+      throw std::runtime_error("Set HERMES_MCPP_WEBTRANSPORT_ARCHIVE and HERMES_MCPP_WEBTRANSPORT_HEADERS to the built Hestia adapter");
+    }
+    mcpp::include_dir(headers.c_str());
+    mcpp::link_flag(archive.c_str());
+    for (const char *library : {"-lgcc_s", "-lutil", "-lrt", "-lpthread", "-lm", "-ldl", "-lc"}) {
+      mcpp::link_flag(library);
+    }
   }
 
   void add_cuda_kernel(const std::filesystem::path &root, const std::filesystem::path &out) {
@@ -211,6 +225,9 @@ int main() {
   const auto root = manifest.parent_path().parent_path();
   const auto out = fs::path(mcpp::out_dir());
   link_codec_and_boost_archives(root);
+  if (mcpp::has_feature("webtransport")) {
+    link_webtransport();
+  }
   add_vulkan_shaders(root, out);
   const bool package_assets = mcpp::has_feature("package-assets");
   if (package_assets) {

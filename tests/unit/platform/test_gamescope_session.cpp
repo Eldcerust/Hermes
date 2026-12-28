@@ -5,8 +5,12 @@
  * Every case here is a session that would otherwise only be checked on a
  * machine with the Hermes-KMS driver, a private seat and a patched Gamescope.
  */
+#include <filesystem>
+#include <fstream>
 #include <gtest/gtest.h>
 #include <src/platform/linux/gamescope_session.h>
+#include <string>
+#include <unistd.h>
 #include <vector>
 
 namespace {
@@ -120,6 +124,35 @@ namespace {
       "-e --xwayland-count 2 --xwayland-count 1 --hdr-enabled -O Virtual-2 "
       "-- steam -gamepadui"
     );
+  }
+
+  TEST(GamescopeSession, HdrComesBeforeTheAppsFlags) {
+    auto launch = session(drm_selector_e::drm_device, true);
+    launch.hdr = true;
+    launch.args = "--hdr-sdr-content-nits 300";
+    EXPECT_EQ(
+      launch_command(launch),
+      "gamescope --backend=drm -W 1920 -H 1080 -w 1920 -h 1080 -r 120 --drm-device /dev/dri/card3 "
+      "-e --xwayland-count 2 --hdr-enabled --hdr-sdr-content-nits 203 --hdr-sdr-content-nits 300 -O Virtual-2 "
+      "-- steam -gamepadui"
+    );
+  }
+
+  TEST(GamescopeSession, AsksForHdrOnlyFromABuildThatHasIt) {
+    EXPECT_FALSE(takes_hdr_args(upstream_help));
+    EXPECT_FALSE(takes_hdr_args("  --hdr-enabled   enable HDR output\n"));
+    EXPECT_TRUE(takes_hdr_args("  --hdr-enabled   enable HDR output\n  --hdr-sdr-content-nits   set the luminance\n"));
+  }
+
+  TEST(GamescopeSession, FindsItsVulkanLayer) {
+    const auto directory = std::filesystem::temp_directory_path() / ("hermes-wsi-layer-" + std::to_string(::getpid()));
+    EXPECT_FALSE(has_wsi_layer(directory));
+    std::filesystem::create_directories(directory);
+    std::ofstream {directory / "VkLayer_MANGOHUD_overlay.x86_64.json"};
+    EXPECT_FALSE(has_wsi_layer(directory));
+    std::ofstream {directory / "VkLayer_FROG_gamescope_wsi.x86_64.json"};
+    EXPECT_TRUE(has_wsi_layer(directory));
+    std::filesystem::remove_all(directory);
   }
 
   TEST(GamescopeSession, NoSelectorLeavesTheDeviceToGamescope) {

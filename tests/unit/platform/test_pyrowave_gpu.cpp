@@ -20,6 +20,7 @@
   #include <gbm.h>
   #include <src/platform/linux/graphics.h>
   #include <src/platform/linux/pyrowave.h>
+  #include <src/pyrowave_ten_bit.h>
   #include <unistd.h>
   #include <vector>
 
@@ -70,6 +71,18 @@ namespace {
     return {16.0 + 219.0 * y, 128.0 + 224.0 * (b - y) / 1.8556, 128.0 + 224.0 * (r - y) / 1.5748};
   }
 
+  /// PQ-encoded Rec. 2020, limited range, 10 bits in the high end of 16, as the
+  /// decoder's 8-bit output shows it. That is too coarse to tell this layout
+  /// from codes spread over all 16 bits.
+  std::array<double, 3> hdr10_limited(const std::array<int, 3> &rgb) {
+    const double r = rgb[0] / 255.0;
+    const double g = rgb[1] / 255.0;
+    const double b = rgb[2] / 255.0;
+    const double y = 0.2627 * r + 0.6780 * g + 0.0593 * b;
+    const double scale = 64.0 * 255.0 / 65535.0;
+    return {scale * (64.0 + 876.0 * y), scale * (512.0 + 896.0 * (b - y) / 1.8814), scale * (512.0 + 896.0 * (r - y) / 1.4746)};
+  }
+
   struct gbm_device_deleter_t {
     void operator()(gbm_device *device) const {
       gbm_device_destroy(device);
@@ -87,11 +100,15 @@ namespace {
     return node && *node ? node : nullptr;
   }
 
+  constexpr video::sunshine_colorspace_t sdr {video::colorspace_e::rec709, false, 8};
+  constexpr video::sunshine_colorspace_t sdr_ten_bit {video::colorspace_e::rec709, false, 10};
+  constexpr video::sunshine_colorspace_t hdr10 {video::colorspace_e::bt2020, false, 10};
+
   /// Size the device's planes for the test frame, as a session does.
-  void prepare(pyrowave::gpu_encode_device_t &device) {
-    device.colorspace = {video::colorspace_e::rec709, false, 8};
+  void prepare(pyrowave::gpu_encode_device_t &device, const video::sunshine_colorspace_t &colorspace = sdr) {
+    device.colorspace = colorspace;
     auto *frame = av_frame_alloc();
-    frame->format = AV_PIX_FMT_YUV420P;
+    frame->format = colorspace.bit_depth == 10 ? AV_PIX_FMT_P010 : AV_PIX_FMT_YUV420P;
     frame->width = width;
     frame->height = height;
     ASSERT_EQ(device.set_frame(frame, nullptr), 0);
@@ -114,6 +131,8 @@ namespace {
     device.encoded();
     EXPECT_EQ(written, 1u);
     bitstream.resize(packet.offset + packet.size);
+    // The decoder must take a tagged frame like any other.
+    video::pyrowave_ten_bit::tag_frame(bitstream, video::pyrowave_ten_bit::colour_tag(device.colorspace).value_or(0));
     return bitstream;
   }
 
@@ -203,7 +222,7 @@ namespace {
 
     const auto means = bar_means(decode(device.device(), first));
     for (int bar = 0; bar < 8; ++bar) {
-      const auto expected = rec709_limited(bars[bar]);
+      const auto expected = device.colorspace.colorspace == video::colorspace_e::bt2020 ? hdr10_limited(bars[bar]) : rec709_limited(bars[bar]);
       for (int plane = 0; plane < 3; ++plane) {
         EXPECT_NEAR(means[bar][plane], expected[plane], 2.5) << "bar " << bar << ", plane " << "YUV"[plane];
       }
@@ -241,7 +260,7 @@ namespace {
     platf::img_t img;
   };
 
-  void expect_ram_bars(uint32_t (*pixel)(int), uint32_t fourcc) {
+  void expect_ram_bars(uint32_t (*pixel)(int), uint32_t fourcc, const video::sunshine_colorspace_t &colorspace = sdr) {
     const char *node = render_node();
     if (!node) {
       GTEST_SKIP() << "Set HERMES_PYROWAVE_TEST_RENDER_NODE to opt into the PyroWave GPU tests";
@@ -253,7 +272,10 @@ namespace {
     auto made = pyrowave::make_ram_encode_device(width, height, std::move(fd), fourcc);
     auto *device = dynamic_cast<pyrowave::gpu_encode_device_t *>(made.get());
     ASSERT_NE(device, nullptr) << "fell back to the CPU on " << node;
-    prepare(*device);
+    if (colorspace.bit_depth == 10) {
+      ASSERT_TRUE(device->can_encode_ten_bit(width, height)) << "no 10-bit planes on " << node;
+    }
+    prepare(*device, colorspace);
     ram_frame_t frame {pixel};
     expect_bars(*device, frame.img);
   }
@@ -321,6 +343,16 @@ TEST(PyroWaveGpu, TenBitFrameFromSystemMemoryIsConvertedOnTheGpu) {
   // A Hermes-KMS output loaded with color_depth=10 can scan out 10-bit
   // pixels even while the session is SDR.
   expect_ram_bars(xrgb2101010, DRM_FORMAT_XRGB2101010);
+}
+
+TEST(PyroWaveGpu, HdrFrameIsEncodedInTenBits) {
+  expect_ram_bars(xrgb2101010, DRM_FORMAT_XRGB2101010, hdr10);
+}
+
+TEST(PyroWaveGpu, SdrFrameIsEncodedInTenBits) {
+  // An HDR request on the private KWin desktop, which is SDR and hands over
+  // BGRA. In the decoder's 8-bit output these colours look like 8-bit ones.
+  expect_ram_bars(xrgb8888, 0, sdr_ten_bit);
 }
 
 TEST(PyroWaveGpu, SystemMemoryCaptureFallsBackToTheCpuWithoutAGpu) {

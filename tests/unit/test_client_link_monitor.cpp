@@ -133,3 +133,45 @@ TEST(ClientLinkMonitor, TotalsAcrossRepeatedSilences) {
   EXPECT_EQ(link.longest_silence(), 625ms);
   EXPECT_EQ(link.total_silence(), 588ms + 625ms + 560ms);
 }
+
+TEST(ClientLinkMonitor, HeldInputIsReleasedOncePerLongSilence) {
+  client_link_monitor_t link;
+  const auto t0 = clock_t_::time_point {};
+  const auto limit = client_link_monitor_t::input_release_threshold;
+  link.on_periodic_ping();
+  EXPECT_FALSE(link.should_release_input(t0 + 1h, t0)) << "nothing heard yet";
+  link.on_message(t0);
+
+  EXPECT_FALSE(link.should_release_input(t0 + limit - 1ms, t0));
+  EXPECT_TRUE(link.should_release_input(t0 + limit, t0));
+  EXPECT_FALSE(link.should_release_input(t0 + limit + 150ms, t0));
+
+  // The client comes back, then goes silent again.
+  link.on_message(t0 + 2s);
+  EXPECT_FALSE(link.should_release_input(t0 + 2s + limit - 1ms, t0));
+  EXPECT_TRUE(link.should_release_input(t0 + 2s + limit, t0));
+}
+
+TEST(ClientLinkMonitor, ClientWithoutPeriodicPingsKeepsItsInput) {
+  client_link_monitor_t link;
+  const auto t0 = clock_t_::time_point {};
+  // Holding a key sends nothing, so silence says nothing about this client.
+  link.on_message(t0);
+  EXPECT_FALSE(link.should_release_input(t0 + 1h, t0));
+}
+
+TEST(ClientLinkMonitor, AHeldUpControlThreadDoesNotReleaseInput) {
+  client_link_monitor_t link;
+  const auto t0 = clock_t_::time_point {};
+  const auto limit = client_link_monitor_t::input_release_threshold;
+  link.on_periodic_ping();
+  link.on_message(t0);
+
+  // The thread did not read for 3 s, so the pings of that time are queued.
+  const auto resumed = t0 + 3s;
+  EXPECT_FALSE(link.should_release_input(resumed, resumed));
+  EXPECT_FALSE(link.should_release_input(resumed + limit - 1ms, resumed));
+
+  // Still nothing after listening for the whole limit: the client is gone.
+  EXPECT_TRUE(link.should_release_input(resumed + limit, resumed));
+}

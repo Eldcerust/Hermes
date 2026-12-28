@@ -4,6 +4,7 @@
  */
 module;
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -46,11 +47,19 @@ export namespace stream {
     static constexpr std::chrono::milliseconds attribution_window {200};
 
     /**
+     * A client silent for this long no longer holds its keys and buttons. It
+     * is longer than a Wi-Fi scan's gap of about 600 ms, so a short stall does
+     * not let go of a key in the middle of a game.
+     */
+    static constexpr std::chrono::milliseconds input_release_threshold {1000};
+
+    /**
      * Record a message from the client.
      * @return The silence this message ended, when it is long enough to report.
      */
     inline std::optional<std::chrono::milliseconds> on_message(clock::time_point now) noexcept {
       const auto previous = std::exchange(last_heard, now);
+      input_released = false;
       if (!armed || !previous) {
         return std::nullopt;
       }
@@ -80,6 +89,20 @@ export namespace stream {
     /// The client sends periodic pings, so its silences mean something.
     inline void on_periodic_ping() noexcept {
       armed = true;
+    }
+
+    /**
+     * Whether to release what the client holds; true once per silence.
+     * @param now The current time.
+     * @param listening_since When the control thread last resumed reading. While
+     *        it was held up, the client's messages were waiting, not missing.
+     */
+    [[nodiscard]] inline bool should_release_input(clock::time_point now, clock::time_point listening_since) noexcept {
+      if (!armed || !last_heard || input_released || now - std::max(*last_heard, listening_since) < input_release_threshold) {
+        return false;
+      }
+      input_released = true;
+      return true;
     }
 
     /**
@@ -119,6 +142,7 @@ export namespace stream {
     };
 
     bool armed {false};
+    bool input_released {false};
     std::optional<clock::time_point> last_heard;
     std::optional<silence_sample_t> last_silence;
 

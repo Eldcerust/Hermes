@@ -60,16 +60,23 @@ setup_virtual_display() {
     # is ready, 1 after printing what is missing. Never fails the package.
     if hermes_kms_present; then
         # EVDI stays the default backend. Load it when it is there, without
-        # warning about it when it is not, and say which backend to pick.
+        # warning about it when it is not. Which backend to pick is said on a
+        # fresh install only; an update reports just an EVDI that did not load.
         evdi_status=0
         load_evdi 2>/dev/null || evdi_status=$?
-        case "$evdi_status" in
-            0)
+        case "$1:$evdi_status" in
+            updated:1)
+                echo "==> EVDI is installed but did not load (see: dkms status). Rebuild it with"
+                echo "==>   sudo dkms autoinstall -k \$(uname -r)"
+                echo "==> This does not matter if you use Hermes-KMS, which is installed too."
+                ;;
+            updated:*) ;;
+            *:0)
                 echo "==> EVDI and Hermes-KMS (beta) virtual display drivers found."
                 echo "==> EVDI is the default. For 10-bit HDR, choose Hermes-KMS in Hermes under"
                 echo "==> Audio/Video > Linux virtual display backend."
                 ;;
-            1)
+            *:1)
                 echo "==> Hermes-KMS (beta) virtual display driver found. EVDI, the default, is"
                 echo "==> installed but did not load (see: dkms status). Rebuild it with"
                 echo "==>   sudo dkms autoinstall -k \$(uname -r)"
@@ -141,6 +148,8 @@ post_upgrade() {
 
     echo ""
     echo "==> Hermes updated successfully!"
+    # 0.5.0 moved the configuration. $2 is the version that was installed before.
+    [ "$(vercmp "$2" 0.5.0)" -lt 0 ] || return 0
     echo ""
     echo "==> Hermes' configuration now lives in ~/.config/hermes"
     echo "==> (hermes.conf and hermes_state.json), no longer in ~/.config/sunshine,"

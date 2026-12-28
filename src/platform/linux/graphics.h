@@ -278,6 +278,10 @@ namespace egl {
   // Allow cursor and the underlying image to be kept together
   class img_descriptor_t: public cursor_t {
   public:
+    platf::pixel_memory_e pixel_memory() const override {
+      return platf::pixel_memory_e::gpu;
+    }
+
     ~img_descriptor_t() {
       reset();
     }
@@ -323,6 +327,7 @@ namespace egl {
 
     void apply_colorspace(const video::sunshine_colorspace_t &colorspace);
     void apply_game_hdr_mapping(float source_peak_nits, float target_peak_nits);
+    void apply_sdr_tone_map(float source_peak_nits);
 
     // The first texture is the monitor image.
     // The second texture is the cursor image

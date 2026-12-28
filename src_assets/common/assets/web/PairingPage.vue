@@ -217,6 +217,12 @@ const permissionGroups = [
 
 let currentEditingClient: Client | null = null;
 
+// An empty override means that the client chooses the mode.
+function isValidModeOverride(mode: string) {
+  const value = mode.trim();
+  return !value || /^\d+x\d+x\d+(\.\d+)?$/.test(value);
+}
+
 /** A pairing request waiting for a PIN, from /api/pin/pending. */
 interface PendingPair {
   id: string;
@@ -475,6 +481,11 @@ export default defineComponent({
       client.editAllowDirectInternet = client.allow_direct_internet ?? false;
     },
     saveClient(client: Client) {
+      // Keep the editor open, so the value can be corrected.
+      if (!isValidModeOverride(client.editDisplayMode)) {
+        alert(this.$t('pin.display_mode_override_error'));
+        return;
+      }
       client.editing = false;
       currentEditingClient = null;
       const editedClient = {
@@ -556,8 +567,7 @@ export default defineComponent({
     validateModeOverride(event: Event) {
       const input = event.target;
       if (!(input instanceof HTMLInputElement)) return;
-      const value = input.value.trim();
-      if (value && !value.match(/^\d+x\d+x\d+(\.\d+)?$/)) {
+      if (!isValidModeOverride(input.value)) {
         input.setCustomValidity(this.$t('pin.display_mode_override_error'));
       } else {
         input.setCustomValidity('');

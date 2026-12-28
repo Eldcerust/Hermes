@@ -47,6 +47,7 @@ export default defineComponent({
   data() {
     return {
       platform: "",
+      sessionCompositor: "",
       saved: false,
       restarted: false,
       config: null as Configuration | null,
@@ -157,6 +158,13 @@ export default defineComponent({
           id: "network",
           name: "Network",
           options: {
+            "hestia_webtransport_port": 0,
+            "hestia_browser_webtransport_port": 0,
+            "hestia_browser_webtransport_origin": "",
+            "hestia_browser_webtransport_keys": "[]",
+            "hestia_browser_websocket_url": "",
+            "hestia_browser_websocket_certificate": "",
+            "hestia_browser_websocket_private_key": "",
             "upnp": "disabled",
             // Must match the server default in config.cpp. The save handler
             // drops any value equal to the default here, so a mismatch makes
@@ -198,6 +206,7 @@ export default defineComponent({
             "legacy_ordering": "disabled",
             "ignore_encoder_probe_failure": "disabled",
             "pyrowave": "disabled",
+            "strict_gpu_only": "disabled",
             "hevc_mode": 0,
             "hevc_hdr10plus": "disabled",
             "hevc_dolby_vision": "disabled",
@@ -249,8 +258,9 @@ export default defineComponent({
     })
       .then((r) => r.json())
       .then((r: ConfigurationResponse) => {
-        const { platform, evdiSetupRequired, evdiDiagnostic, evdiInfo, hermesKmsDiagnostic, hermesKmsInfo, clipboardInfo, powerInhibitors, ...editable } = r;
+        const { platform, sessionCompositor, evdiSetupRequired, evdiDiagnostic, evdiInfo, hermesKmsDiagnostic, hermesKmsInfo, clipboardInfo, powerInhibitors, ...editable } = r;
         this.platform = platform;
+        this.sessionCompositor = sessionCompositor ?? "";
         this.evdiSetupRequired = evdiSetupRequired ?? false;
         this.evdiDiagnostic = evdiDiagnostic ?? "";
         this.evdiInfo = evdiInfo ?? null;
@@ -497,6 +507,7 @@ export default defineComponent({
           v-if="currentTab === 'av'"
           :config="config"
           :platform="platform"
+          :session-compositor="sessionCompositor"
           :evdi-setup-required="evdiSetupRequired"
           :evdi-diagnostic="evdiDiagnostic"
           :evdi-info="evdiInfo"

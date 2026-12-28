@@ -302,6 +302,13 @@ scale gets it, the app's applies to clients that send none (when it isn't
 100), then the host's `default_scale_factor`. `"force-scale-factor": true`
 applies the app's scale to every client (`[Settings] Resolution scale ...`).
 
+`"hdr": "off"` streams an app in SDR to every client, for a game that looks
+wrong in HDR. The default, `"client"`, gives HDR to a client that asks for it.
+With `"off"`, a virtual display Hermes makes for the app is SDR where Hermes
+controls its colours, and the app gets `DXVK_HDR=0` and `PROTON_ENABLE_HDR=0`.
+A physical monitor that is in HDR stays in HDR, and its picture is converted
+for the stream, except with software encoding. `"dolby-vision-game"` and `"game-hdr-mapping"` do nothing then.
+
 Launches without an explicit virtual-display request on the `default` method
 remain shared-host routes. Shared-host and
 independent sessions may run at the same time; enabling the capability does not

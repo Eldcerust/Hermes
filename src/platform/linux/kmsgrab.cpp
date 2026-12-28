@@ -5,6 +5,8 @@
 // standard includes
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -32,14 +34,18 @@
 // local includes
 #include "cuda.h"
 #include "dmabuf_mapping.h"
+#include "game_hdr_glsl.h"
 #include "graphics.h"
+#include "hermes_kms_capture.h"
 #include "kms_plane.h"
 #include "misc.h"
 #include "pyrowave.h"
 #include "src/config.h"
+#include "src/display_refusal.h"
 #include "src/logging.h"
 #include "src/platform/common.h"
 #include "src/round_robin.h"
+#include "src/system_tray.h"
 #include "src/utility.h"
 #include "src/video.h"
 #include "vaapi.h"
@@ -665,6 +671,20 @@ namespace platf {
              fourcc == DRM_FORMAT_XBGR2101010 || fourcc == DRM_FORMAT_ABGR2101010;
     }
 
+    /// Refuse a Hermes-KMS display for the way it is set up. Always -1.
+    int refuse_display(display_refusal_t *refusal, std::string reason) {
+      if (refusal) {
+        refusal->refuse(std::move(reason));
+      } else {
+        BOOST_LOG(error) << reason;
+      }
+      return -1;
+    }
+
+    constexpr auto bt2020_sdr_refusal =
+      "The Hermes-KMS display uses a wide color gamut (BT.2020) without HDR, which Hermes can't convert. "
+      "Turn wide color gamut off for this display, or HDR on.";
+
     /**
      * An HDR (PQ) output scanned out in 8 bits per channel still streams as
      * HDR, but with 8-bit precision. Say so once per capture, with the fix:
@@ -1080,6 +1100,10 @@ namespace platf {
         delete[] data;
         data = nullptr;
       }
+
+      platf::pixel_memory_e pixel_memory() const override {
+        return platf::pixel_memory_e::cpu;
+      }
     };
 
 #ifdef HERMES_BUILD_CUDA
@@ -1088,6 +1112,10 @@ namespace platf {
       ~cuda_host_img_t() override {
         cuda::free_host(data);
         data = nullptr;
+      }
+
+      platf::pixel_memory_e pixel_memory() const override {
+        return platf::pixel_memory_e::cpu;
       }
     };
 
@@ -1386,7 +1414,35 @@ namespace platf {
           BOOST_LOG(warning) << "No KMS cursor plane found. Cursor may not be displayed while streaming!"sv;
         }
 
+        if (!config.encoder_probe && is_hdr()) {
+          warn_if_not_pq_yet();
+        }
+
         return 0;
+      }
+
+      void warn_if_not_pq_yet() {
+        const auto lut_blob_id = card.prop_value_by_name(card.crtc_props(crtc_id), "GAMMA_LUT"sv);
+        if (!lut_blob_id || *lut_blob_id == 0) {
+          return;
+        }
+
+        prop_blob_t lut = drmModeGetPropertyBlob(card.fd.el, *lut_blob_id);
+        if (!lut || !kms::is_gamma_to_pq({(const drm_color_lut *) lut->data, lut->length / sizeof(drm_color_lut)})) {
+          return;
+        }
+
+        const auto text =
+          "This HDR monitor's colours are wrong in the stream: too dark, with highlights too bright. "
+          "In Plasma's System Settings, under Display & Monitor, set the monitor's Color accuracy to \"Prefer color accuracy\"."s;
+        BOOST_LOG(warning) << text;
+#if defined HERMES_TRAY && HERMES_TRAY >= 1
+        // Capture is opened several times per stream; once per run of Hermes is enough.
+        static std::atomic_flag notified;
+        if (!notified.test_and_set()) {
+          system_tray::update_tray_stream_warning(text);
+        }
+#endif
       }
 
       bool is_hdr() {
@@ -1433,10 +1489,6 @@ namespace platf {
             BOOST_LOG(warning) << "Unsupported HDR EOTF: "sv << raw_metadata->hdmi_metadata_type1.eotf;
             return true;
         }
-      }
-
-      bool requires_hdr_for_hdr_output() const override {
-        return true;
       }
 
       bool get_hdr_metadata(SS_HDR_METADATA &metadata) {
@@ -1790,6 +1842,10 @@ namespace platf {
           return -1;
         }
 
+        if (config.videoFormat == ::video::PYROWAVE_VIDEO_FORMAT && config.dynamicRange && is_hdr()) {
+          BOOST_LOG(warning) << "This HDR display is read back in 8 bits per channel, so this 10-bit stream has 8-bit precision."sv;
+        }
+
         gbm.reset(gbm::create_device(card.fd.el));
         if (!gbm) {
           BOOST_LOG(error) << "Couldn't create GBM device: ["sv << util::hex(eglGetError()).to_string_view() << ']';
@@ -2025,6 +2081,9 @@ namespace platf {
           if (next_frame > now) {
             const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(next_frame - now);
             last_frame = buffer->wait_for_update(last_frame, std::max(remaining, std::chrono::milliseconds {1}));
+          }
+          if (buffer->retired()) {
+            return capture_e::reinit;
           }
           next_frame += delay;
           if (next_frame < now) {
@@ -2403,14 +2462,53 @@ namespace platf {
         return 0;
       }
 
+      bool enable_sdr_tone_map(float source_peak_nits) override {
+        std::ranges::copy(egl::sdr_map(source_peak_nits), constants.sdr_map.begin());
+        return true;
+      }
+
       void apply_colorspace() override {
         const auto *vectors = video::new_color_vectors_from_colorspace(colorspace);
+        auto &matrix = constants.matrix;
         std::copy_n(vectors->color_vec_y, 4, matrix.begin());
         std::copy_n(vectors->color_vec_u, 4, matrix.begin() + 4);
         std::copy_n(vectors->color_vec_v, 4, matrix.begin() + 8);
       }
 
       int convert(platf::img_t &img) override {
+        const auto &descriptor = static_cast<const egl::img_descriptor_t &>(img);
+        // A leased compositor frame is read only once its producer fence has
+        // signalled. A frame that is still being drawn after half a second is
+        // skipped, and the previous picture is encoded again; only a producer
+        // that stays stalled ends the stream. Checked before the encoder frame
+        // is replaced, so the previous picture is still there.
+        if (descriptor.sequence && descriptor.producer_fence >= 0 && sync != vulkan::capture_sync_t::amdgpu_reservation) {
+          pollfd producer {descriptor.producer_fence, POLLIN, 0};
+          // One 500 ms budget, also across signals that interrupt the wait.
+          const auto deadline = std::chrono::steady_clock::now() + 500ms;
+          int status;
+          do {
+            const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
+            status = poll(&producer, 1, std::max<int>(0, static_cast<int>(left.count())));
+          } while (status < 0 && errno == EINTR);
+          if (status < 0 || (status > 0 && (producer.revents & (POLLERR | POLLNVAL)))) {
+            BOOST_LOG(error) << "The compositor's frame fence could not be waited on: "sv
+                             << (status < 0 ? std::strerror(errno) : "invalid fence");
+            return -1;
+          }
+          if (status == 0) {
+            if (++stalled_frames >= max_stalled_frames) {
+              BOOST_LOG(error) << "The compositor has not finished a frame for 2 seconds; ending the Vulkan capture"sv;
+              return -1;
+            }
+            if (stalled_frames == 1) {
+              BOOST_LOG(warning) << "The compositor had not finished a frame after 500 ms; encoding the previous frame again"sv;
+            }
+            return 1;
+          }
+        }
+        stalled_frames = 0;
+
         if (!av_frame_is_writable(frame)) {
           auto *next = av_frame_alloc();
           if (!next || av_hwframe_get_buffer(frame->hw_frames_ctx, next, 0) < 0 || av_frame_copy_props(next, frame) < 0) {
@@ -2422,7 +2520,6 @@ namespace platf {
           av_frame_free(&next);
         }
 
-        const auto &descriptor = static_cast<const egl::img_descriptor_t &>(img);
         vulkan::scanout_t source {};
         if (descriptor.sequence) {
           const auto &sd = descriptor.sd;
@@ -2437,7 +2534,7 @@ namespace platf {
           source.producer_fence = descriptor.producer_fence;
           source.keep_alive = descriptor.source_lease;
         }
-        const auto result = input->write(*frame, descriptor.sequence ? &source : nullptr, matrix, colorspace.full_range);
+        const auto result = input->write(*frame, descriptor.sequence ? &source : nullptr, constants, colorspace.full_range);
         if (result == VK_ERROR_INCOMPATIBLE_DRIVER) {
           BOOST_LOG(error) << "Vulkan Hermes-KMS capture requires the AMD Mesa Vulkan driver and an implicitly synchronized DMA-BUF."sv;
           return -1;
@@ -2454,9 +2551,11 @@ namespace platf {
       }
 
     private:
+      static constexpr int max_stalled_frames = 4;  // 4 × 500 ms
       int width, height;
       vulkan::capture_sync_t sync;
-      std::array<float, 12> matrix {};
+      int stalled_frames {};
+      vulkan::shader_constants_t constants {};
       std::unique_ptr<vulkan::rgb_input_t> input;
     };
 
@@ -2477,6 +2576,14 @@ namespace platf {
         return source_color.pq();
       }
 
+      std::string_view hdr_stream_refusal() override {
+        if (mem_type == mem_type_e::vulkan && !hermes_ten_bit_format(source_fourcc)) {
+          return "Vulkan Video needs a 10-bit picture for HDR, and the compositor draws this display in 8 bits. "
+                 "On Plasma, turn on \"10-bit HDR desktop on Hermes-KMS\" in Hermes and log in again"sv;
+        }
+        return {};
+      }
+
       bool get_hdr_metadata(SS_HDR_METADATA &metadata) override {
         return source_color.copy_hdr_metadata(metadata);
       }
@@ -2492,9 +2599,11 @@ namespace platf {
         }
       }
 
-      int init(const std::string &display_name, const ::video::config_t &config) {
+      int init(const std::string &display_name, const ::video::config_t &config, display_refusal_t *refusal) {
         probe_only = config.encoder_probe;
-        BOOST_LOG(info) << "Hermes-KMS zero-copy capture path selected for ["sv << display_name << ']';
+        if (!refusal || !refusal->lasting()) {
+          BOOST_LOG(info) << "Hermes-KMS zero-copy capture path selected for ["sv << display_name << ']';
+        }
 
         hermes_fd = VDISPLAY::hermesKmsOpenCapture(display_name);
         if (hermes_fd < 0) {
@@ -2511,15 +2620,13 @@ namespace platf {
           BOOST_LOG(error) << "Hermes-KMS: cannot acquire initial colour state: " << strerror(errno);
           return -1;
         }
-        if (source_color.pq() && !config.dynamicRange && !config.encoder_probe) {
-          BOOST_LOG(error) << "Hermes-KMS output is HDR but the client requested SDR. Disable HDR on this KDE output or enable HDR in the client.";
-          return -1;
-        }
         if (source_color.known() && source_color.colorspace == VDISPLAY::hermes_kms::colorspace_bt2020_rgb && !source_color.pq()) {
-          BOOST_LOG(error) << "Hermes-KMS: BT.2020 SDR capture requires a matching SDR colour conversion path.";
-          return -1;
+          return refuse_display(refusal, bt2020_sdr_refusal);
         }
-        warn_if_eight_bit_hdr(source_color.pq(), source_fourcc, config.encoder_probe);
+        if (mem_type != mem_type_e::vulkan) {
+          // Vulkan Video streams it in SDR instead: hdr_stream_refusal().
+          warn_if_eight_bit_hdr(source_color.pq(), source_fourcc, config.encoder_probe);
+        }
 
         width = img_width = w;
         height = img_height = h;
@@ -2529,10 +2636,11 @@ namespace platf {
         layout_generation = VDISPLAY::displayLayoutGeneration();
 
         if (mem_type == mem_type_e::vulkan) {
-          if (!source_color.known() || !vulkan::rgb_input_t::supports_format(source_fourcc, source_color.pq()) ||
-              (source_color.pq() && !hermes_ten_bit_format(source_fourcc))) {
-            BOOST_LOG(error) << "Vulkan Video needs a supported packed RGB Hermes-KMS scanout with atomic color state."sv;
-            return -1;
+          if (!source_color.known()) {
+            return refuse_display(refusal, "Vulkan Video needs a Hermes-KMS driver that reports each frame's colours. Update Hermes-KMS or use another encoder.");
+          }
+          if (!vulkan::rgb_input_t::supports_format(source_fourcc)) {
+            return refuse_display(refusal, "Vulkan Video can't read the Hermes-KMS display's picture format, " + hermes_fourcc_name(source_fourcc) + '.');
           }
           BOOST_LOG(info) << "Hermes-KMS Vulkan DMA-BUF capture ready: "sv << w << 'x' << h;
           return 0;
@@ -2741,7 +2849,8 @@ namespace platf {
           ++sequence;
         }
         img->sequence = sequence;
-        img->frame_timestamp = std::chrono::steady_clock::now();
+        // When only the cursor moved, the commit time is that of an older picture.
+        img->frame_timestamp = VDISPLAY::hermes_kms::capture_time(primary_advanced ? frame.commit_ns : 0, std::chrono::steady_clock::now());
         attach_hermes_cursor(
           *img,
           cursor_requested,
@@ -2831,9 +2940,11 @@ namespace platf {
         }
       }
 
-      int init(const std::string &display_name, const ::video::config_t &config) {
+      int init(const std::string &display_name, const ::video::config_t &config, display_refusal_t *refusal) {
         probe_only = config.encoder_probe;
-        BOOST_LOG(info) << "Hermes-KMS CPU-copy capture path selected for ["sv << display_name << ']';
+        if (!refusal || !refusal->lasting()) {
+          BOOST_LOG(info) << "Hermes-KMS CPU-copy capture path selected for ["sv << display_name << ']';
+        }
 
         hermes_fd = VDISPLAY::hermesKmsOpenCapture(display_name);
         if (hermes_fd < 0) {
@@ -2850,13 +2961,12 @@ namespace platf {
           BOOST_LOG(error) << "Hermes-KMS: cannot acquire initial colour state: " << strerror(errno);
           return -1;
         }
-        if (source_color.pq() && !config.dynamicRange && !config.encoder_probe) {
-          BOOST_LOG(error) << "Hermes-KMS output is HDR but the client requested SDR. Disable HDR on this KDE output or enable HDR in the client.";
-          return -1;
+        // NVENC's converter and PyroWave's on the GPU turn PQ into SDR for such a client.
+        if (source_color.pq() && !config.accepts_hdr() && !config.encoder_probe && mem_type != mem_type_e::cuda) {
+          return refuse_display(refusal, "Hermes-KMS output is HDR but the client requested SDR. Disable HDR on this KDE output or enable HDR in the client.");
         }
         if (source_color.known() && source_color.colorspace == VDISPLAY::hermes_kms::colorspace_bt2020_rgb && !source_color.pq()) {
-          BOOST_LOG(error) << "Hermes-KMS: BT.2020 SDR capture requires a matching SDR colour conversion path.";
-          return -1;
+          return refuse_display(refusal, bt2020_sdr_refusal);
         }
         warn_if_eight_bit_hdr(source_color.pq(), source_fourcc, config.encoder_probe);
 
@@ -2871,9 +2981,7 @@ namespace platf {
         }
 
         if (!hermes_cpu_copy_format(source_fourcc)) {
-          BOOST_LOG(error) << "Hermes-KMS CPU capture: scanout format "sv << hermes_fourcc_name(source_fourcc)
-                           << " is not supported; the compositor must scan out XRGB8888, ARGB8888 or packed 10-bit RGB."sv;
-          return -1;
+          return refuse_display(refusal, "Hermes-KMS CPU capture: scanout format " + hermes_fourcc_name(source_fourcc) + " is not supported; the compositor must scan out XRGB8888, ARGB8888 or packed 10-bit RGB.");
         }
 
         width = img_width = w;
@@ -2929,8 +3037,13 @@ namespace platf {
       std::unique_ptr<avcodec_encode_device_t> make_pyrowave_encode_device() override {
         // The route NVIDIA hosts take: their EGL import of Hermes-KMS buffers
         // is unreliable, so the frame arrives here by CPU copy and is
-        // uploaded to the real GPU for conversion.
-        return pyrowave::make_ram_encode_device(width, height, file_t {open_encode_render_node()}, source_fourcc);
+        // uploaded to a real GPU for conversion.
+        auto device = pyrowave::make_ram_encode_device(width, height, source_fourcc);
+        if (source_color.pq() && !probe_only && !dynamic_cast<pyrowave::gpu_encode_device_t *>(device.get())) {
+          BOOST_LOG(error) << "Hermes-KMS output is HDR and no GPU can convert it for PyroWave. Disable HDR on this output or use another codec."sv;
+          return nullptr;
+        }
+        return device;
       }
 #endif
 
@@ -3063,10 +3176,10 @@ namespace platf {
           }
         }
 
-        // The frame exists from here on. Stamp it now, so the copy below is
-        // part of the reported processing latency instead of hiding before
-        // the timestamp the way it used to.
-        const auto frame_ready = std::chrono::steady_clock::now();
+        // Taken before the copy below, so that it is part of the reported
+        // processing latency even without a commit time. When only the cursor
+        // moved, the commit time is that of an older picture.
+        const auto captured = VDISPLAY::hermes_kms::capture_time(frame.sequence != last_sequence ? frame.commit_ns : 0, std::chrono::steady_clock::now());
 
         std::optional<cursor_t> pending_cursor;
         uint64_t pending_cursor_sequence = last_cursor_sequence;
@@ -3155,7 +3268,7 @@ namespace platf {
         }
         last_cursor_requested = cursor_requested;
 
-        img_out->frame_timestamp = frame_ready;
+        img_out->frame_timestamp = captured;
         return platf::capture_e::ok;
       }
 
@@ -3215,7 +3328,7 @@ namespace platf {
     return img;
   }
 
-  std::shared_ptr<display_t> kms_display(mem_type_e hwdevice_type, const std::string &display_name, const ::video::config_t &config) {
+  std::shared_ptr<display_t> kms_display(mem_type_e hwdevice_type, const std::string &display_name, const ::video::config_t &config, display_refusal_t *refusal) {
     const bool hermes_kms_display = VDISPLAY::isHermesKmsDisplay(display_name);
     if (VDISPLAY::isEvdiDisplay(display_name)) {
       auto display = std::make_shared<kms::display_evdi_t>(hwdevice_type);
@@ -3248,18 +3361,22 @@ namespace platf {
       }
       if (hwdevice_type == mem_type_e::cuda || (hwdevice_type == mem_type_e::vaapi && forced_cpu_copy)) {
         auto disp = std::make_shared<kms::display_hermes_ram_t>(hwdevice_type);
-        if (!disp->init(display_name, config)) {
+        if (!disp->init(display_name, config, refusal)) {
           return disp;
         }
-        BOOST_LOG(error) << "Hermes-KMS CPU-copy capture failed; refusing physical-display fallback."sv;
+        if (!refusal || !refusal->refused()) {
+          BOOST_LOG(error) << "Hermes-KMS CPU-copy capture failed; refusing physical-display fallback."sv;
+        }
         return nullptr;
       }
 
       auto disp = std::make_shared<kms::display_hermes_vram_t>(hwdevice_type);
-      if (!disp->init(display_name, config)) {
+      if (!disp->init(display_name, config, refusal)) {
         return disp;
       }
-      BOOST_LOG(error) << "Hermes-KMS zero-copy capture failed; refusing physical-display fallback."sv;
+      if (!refusal || !refusal->refused()) {
+        BOOST_LOG(error) << "Hermes-KMS zero-copy capture failed; refusing physical-display fallback."sv;
+      }
       return nullptr;
     }
 

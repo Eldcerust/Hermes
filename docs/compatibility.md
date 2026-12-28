@@ -225,6 +225,15 @@ applies. The container image in `packaging/container` runs Hermes on a headless
 sway session. They also implement `wlr-screencopy`, so the `wlgrab` capture
 backend is available there in addition to Hermes-KMS.
 
+**The pointer follows layout changes on the Wayland capture path.** An absolute
+pointer spans the bounding box of all enabled outputs in logical coordinates,
+so Wayland capture measures the desktop in those units. Outputs are watched
+for the whole stream, including ones that appear later: when a monitor is
+plugged in, switched off, moved or resized during a stream, capture
+reinitialises once, measures the desktop again and republishes the touch
+port. Without that, a session that started before its neighbour existed kept
+mapping its pointer against the old bounding box.
+
 ### Hyprland — verified through its own headless output
 
 **Verified 2026-08-23** on CachyOS, kernel 7.1.8-1-cachyos, Hyprland 0.56.2-1,
@@ -258,19 +267,43 @@ Two things are worth knowing about the mechanism:
   any Wayland protocol, so Hermes must run inside the session — a service that
   cannot see `HYPRLAND_INSTANCE_SIGNATURE` reports the feature as unavailable
   and says so.
-- `output create` replies only `ok`; it does not name what it made, and the
-  `HEADLESS-N` counter does not reset when an output is removed. Hermes learns
-  the name by diffing the monitor list, because the second output of a session
-  is `HEADLESS-2` even when it is the only one alive.
+- `output create` replies only `ok`; it does not name what it made. Hermes asks
+  for `HERMES-HEADLESS-1`, or the next free number when several clients stream,
+  so workspaces and rules bound to the name still fit on the next stream.
+  Hyprland before 0.42 is not given a name and counts `HEADLESS-N` up: 0.41
+  takes one, but then keeps a dead output after the stream, which can crash it.
+  So Hermes still learns the name by diffing the monitor list.
 
 `hyprctl keyword monitor` — the recipe most guides use to set the mode — **does
 not work on a config using the non-legacy parser**; it answers `keyword can't
 work with non-legacy parsers. Use eval.` That is why the mode goes through
 wlr-output-management instead, which is also the path Hermes already had.
 
+Hyprland discards runtime monitor rules on a config reload, so a reload (for
+example one that disables a physical monitor) puts a headless output back on
+Hyprland's default 1080p mode. Capture notices the output changed while
+reinitialising and re-pins the mode the client negotiated, so the stream keeps
+its resolution and refresh rate across the reload.
+
 Hermes-KMS and EVDI remain unusable on Hyprland for the reasons below, so
 `selected_backend()` routes Hyprland to the headless path regardless of the
 configured backend.
+
+**Several clients at once, one output each.** With
+`hermes_kms_multi_output` enabled, simultaneous clients do not share one
+headless output on Hyprland: each session is assigned its own session-scoped
+output (`HERMES-HEADLESS-1`, `HERMES-HEADLESS-2`, …) in the same host session, so extra
+clients joining later behave like extra monitors plugged into the host —
+same seat, same input and audio, workspaces and windows movable between
+outputs, each output removed when its client disconnects. Verified
+2026-12-27 on Omarchy, kernel 7.3.10-6-omarchy, Hyprland 0.57.2, Radeon
+RX 9070 XT (VAAPI), with a PR #325 branch build (`d1d16e11`) and
+`virtual_display_backend = evdi` (the selected backend is still
+Hyprland's headless output), with two Hestia clients at 1920x1080
+connected at the same time, each streaming a different headless output
+while the physical monitor kept its own workspace. No Hermes-KMS card or
+module load is involved on this path, so it is unaffected by Secure Boot
+signing of the driver.
 
 ### Why the DRM backends do not work here
 
@@ -393,8 +426,10 @@ module is built and how the package is installed.
 | Distribution | Status | Notes |
 | --- | --- | --- |
 | CachyOS / Arch | Verified | Development target. In-tree PKGBUILDs. |
-| Debian / Ubuntu | Expected to work | One `.deb` per supported LTS (24.04, 26.04), built in CI; not exercised as a desktop. Match the `ubuntuNN.NN` in the filename to your release. |
+| Ubuntu | Expected to work | One `.deb` per supported LTS (24.04, 26.04), built in CI; not exercised as a desktop. Match the `ubuntuNN.NN` in the filename to your release. |
+| PikaOS 4, Debian testing / unstable | Expected to work | They use the Ubuntu 26.04 `.deb`; the installer checks that it still fits. Installation checked, not exercised as a desktop. Debian 13 and older cannot install the published packages: their libraries are too old. |
 | Fedora | Expected to work | One `.rpm` per supported release (43, 44), built in CI; not exercised as a desktop. Match the `.fcNN` in the filename to your release. |
+| Other apt, dnf or pacman systems (Mint, Nobara, ...) | Untested | The installer warns, then tries the Ubuntu, Fedora or Arch package that fits. See [Other distributions](getting_started.md#other-distributions). |
 | Bazzite / Silverblue / SteamOS | Partial | See below. |
 
 ### Image-based distributions
@@ -470,9 +505,9 @@ needs the `v0.4.0` tag specifically: driver `main` grants only read access to
 the render node, which 0.6.0 opens read-write — see the pairing table in the
 [README](https://github.com/Open-Pantheon/Hermes/blob/e1cbddf53a55578d5d750541219782fa0b29838f/README.md#installing-the-hermes-kms-driver).
 
-Zero-copy capture on AMD/Intel, HDR10, multi-output, independent sessions,
-streaming before login and the driver's capture counters in diagnostics exist
-only on this backend.
+Zero-copy capture on AMD/Intel, HDR10, multi-output (except on Hyprland, which
+makes its own outputs), independent sessions, streaming before login and the
+driver's capture counters in diagnostics exist only on this backend.
 
 ### EVDI (default)
 

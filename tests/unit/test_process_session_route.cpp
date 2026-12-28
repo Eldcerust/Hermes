@@ -4,6 +4,9 @@
  */
 #include "../tests_common.h"
 
+#include <src/config.h>
+#include <src/hdr_notice.h>
+#include <src/nvhttp.h>
 #include <src/process.h>
 
 TEST(ProcessSessionRoute, VirtualDisplayRequestIsExplicitPolicy) {
@@ -84,6 +87,117 @@ TEST(ProcessSessionRoute, ClientScaleWinsUnlessTheAppForcesIt) {
   scale = proc::decide_scale_factor(app, launch, 125);
   EXPECT_EQ(scale.percent, 150);
   EXPECT_EQ(scale.source, proc::scale_factor_source_e::app_forced);
+}
+
+namespace {
+  class VirtualDisplayMode: public testing::Test {
+  protected:
+    void SetUp() override {
+      config::video.double_refreshrate = false;
+      config::video.default_scale_factor = 100;
+      app.scale_factor = 100;
+      launch.width = 1920;
+      launch.height = 1080;
+      launch.fps = 60000;
+    }
+
+    void TearDown() override {
+      config::video.double_refreshrate = saved_double;
+      config::video.default_scale_factor = saved_scale;
+    }
+
+    void expect(uint32_t width, uint32_t height, int fps) {
+      const auto mode = proc::virtual_display_mode(app, launch);
+      EXPECT_EQ(mode.width, width);
+      EXPECT_EQ(mode.height, height);
+      EXPECT_EQ(mode.fps, fps);
+    }
+
+    proc::ctx_t app {};
+    rtsp_stream::launch_session_t launch {};
+    const bool saved_double = config::video.double_refreshrate;
+    const int saved_scale = config::video.default_scale_factor;
+  };
+}  // namespace
+
+TEST_F(VirtualDisplayMode, IsWhatTheClientAskedForByDefault) {
+  expect(1920, 1080, 60000);
+  launch.width = 1365;  // Only a scaled size is made even.
+  launch.fps = 90;
+  expect(1365, 1080, 90000);
+  launch.width = launch.height = launch.fps = 0;
+  expect(1920, 1080, 60000);
+}
+
+TEST_F(VirtualDisplayMode, HasTheScaleAndTheDoubledRefreshRate) {
+  config::video.double_refreshrate = true;
+  expect(1920, 1080, 120000);
+  launch.client_scale_factor = 150;
+  expect(2880, 1620, 120000);
+  launch.width = 1366;
+  launch.height = 769;
+  expect(2048, 1152, 120000);
+}
+
+TEST(DoubledRefreshRate, StopsAtTheDriversLimitButNotBelowTheClient) {
+  EXPECT_EQ(proc::doubled_refresh_rate(120000, 240), 240000);
+  EXPECT_EQ(proc::doubled_refresh_rate(144000, 240), 240000);
+  EXPECT_EQ(proc::doubled_refresh_rate(300000, 240), 300000);
+  EXPECT_EQ(proc::doubled_refresh_rate(144000, 0), 288000);
+}
+
+TEST_F(VirtualDisplayMode, IsTheSameWhenTheAppIsResumed) {
+  config::video.double_refreshrate = true;
+  launch.client_scale_factor = 150;
+  const auto mode = proc::proc.resumed_display_mode(launch);
+  EXPECT_EQ(mode.width, 2880u);
+  EXPECT_EQ(mode.height, 1620u);
+  EXPECT_EQ(mode.fps, 120000);
+  // A display for this client alone is scaled from these afterwards.
+  EXPECT_EQ(launch.width, 1920);
+  EXPECT_EQ(launch.height, 1080);
+}
+
+TEST(PreparedScaleFactor, IsReadByAResumeAndKeptForTheNextLaunch) {
+  const std::string client = "prepared-scale-test";
+  EXPECT_FALSE(nvhttp::prepared_scale_factor(client));
+  nvhttp::store_hestia_session_prepare(client, {.scale_factor = 100});
+  EXPECT_EQ(nvhttp::prepared_scale_factor(client), 100);
+  EXPECT_TRUE(nvhttp::take_hestia_session_prepare(client));
+  EXPECT_FALSE(nvhttp::prepared_scale_factor(client));
+}
+
+TEST(ProcessHdrSetting, OffWinsOverTheClient) {
+  for (const bool asked : {false, true}) {
+    proc::ctx_t app {};
+    rtsp_stream::launch_session_t launch {};
+    launch.enable_hdr = asked;
+    proc::apply_hdr_setting(app, launch);
+    EXPECT_EQ(launch.enable_hdr, asked);
+    EXPECT_FALSE(launch.force_sdr);
+
+    app.hdr = "off";
+    proc::apply_hdr_setting(app, launch);
+    EXPECT_FALSE(launch.enable_hdr);
+    EXPECT_TRUE(launch.force_sdr);
+  }
+}
+
+TEST(HdrNotice, GivesOneReasonAndTheMostSpecificFirst) {
+  EXPECT_TRUE(hdr_notice::reason({}).empty());
+  EXPECT_NE(hdr_notice::reason({.started_in_sdr = true}).find("started in SDR"), std::string_view::npos);
+  EXPECT_NE(hdr_notice::reason({.evdi_display = true, .started_in_sdr = true}).find("Hermes-KMS"), std::string_view::npos);
+  EXPECT_NE(hdr_notice::reason({.hyprland_display = true}).find("Hyprland"), std::string_view::npos);
+  EXPECT_FALSE(hdr_notice::stream_is_sdr({.started_in_sdr = true}));
+  EXPECT_TRUE(hdr_notice::stream_is_sdr({.started_in_sdr = true, .own_session = true}));
+  EXPECT_TRUE(hdr_notice::stream_is_sdr({.hyprland_display = true}));
+  EXPECT_NE(hdr_notice::reason({.sdr_desktop = true, .evdi_display = true}).find("private desktop"), std::string_view::npos);
+  EXPECT_NE(hdr_notice::reason({.app_is_sdr = true, .sdr_desktop = true}).find("set to SDR"), std::string_view::npos);
+}
+
+TEST(ProcessHdrSetting, NothingRunningCanBeResumed) {
+  EXPECT_FALSE(proc::proc.running_app("1", "client"));
+  EXPECT_FALSE(proc::proc.running_app("0", "client"));
 }
 
 TEST(ProcessSessionRoute, DisabledCapabilityAlwaysUsesHost) {

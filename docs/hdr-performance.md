@@ -48,9 +48,12 @@ cached, as it would be right after the compositor wrote it.
   This has not yet been measured on NVIDIA hardware.
 - `display_hermes_ram_t::snapshot()` used to stamp the frame after fence waits,
   DMA-BUF mapping/synchronization, CPU copy and cursor composition, so the
-  reported "Frame processing latency" above excludes those capture costs. It now
-  stamps the frame once its fence has signalled, so the copy and cursor
-  composition count. Neither is total display-to-client latency. The
+  reported "Frame processing latency" above excludes those capture costs. Both
+  Hermes-KMS paths now use the time of the compositor's commit, which the driver
+  reports, so waking up, the fence wait, the copy and cursor composition count.
+  When only the cursor moved, or the driver's time is missing, in the future or
+  more than 100 ms old, the frame is stamped once its fence has signalled.
+  Neither is total display-to-client latency. The
   `capture-metric/hermes-kms-cpu` metric measures the acquire ioctl, not the
   complete CPU capture operation.
 - On AMD, HEVC Main10 costs the same as Main (5.1 and 5.2 ms per 1440p frame on

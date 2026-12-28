@@ -4,6 +4,7 @@
  */
 // standard includes
 #include <algorithm>
+#include <array>
 #include <boost/asio.hpp>
 #include <cerrno>
 #include <cstring>
@@ -12,6 +13,10 @@
   #include <fcntl.h>
   #include <ifaddrs.h>
   #include <net/if.h>
+  #include <poll.h>
+
+// lib includes
+#include <enet/time.h>
 
 // local includes
 #include "config.h"
@@ -320,6 +325,54 @@ namespace net {
     enet_socket_set_option(host->socket, ENET_SOCKOPT_QOS, 1);
 
     return host;
+  }
+
+  namespace {
+    /**
+     * How long ENet can sleep before it has to resend a message or send a
+     * ping. The same rule as the wait inside enet_host_service().
+     */
+    enet_uint32 enet_idle_time(const ENetHost &host, enet_uint32 longest) {
+      const auto now = enet_time_get();
+      auto wait = longest;
+      for (const auto &peer : std::span {host.peers, host.peerCount}) {
+        if (!ENET_TIME_LESS(peer.nextTimeout, now)) {
+          wait = std::min(wait, ENET_TIME_DIFFERENCE(peer.nextTimeout, now) + 1);
+        }
+        if (peer.lastReceiveTime && peer.lastSendTime) {
+          const auto quiet = std::min(ENET_TIME_DIFFERENCE(now, peer.lastSendTime), ENET_TIME_DIFFERENCE(now, peer.lastReceiveTime));
+          wait = std::min(wait, quiet < peer.pingInterval ? peer.pingInterval - quiet : 1);
+        }
+      }
+      return wait;
+    }
+  }  // namespace
+
+  int service_host(ENetHost *host, ENetEvent *event, std::chrono::milliseconds timeout, const util::wakeup_t &wakeup) {
+    const auto start = enet_time_get();
+    const auto longest = static_cast<enet_uint32>(timeout.count());
+    for (;;) {
+      if (const int result = enet_host_service(host, event, 0); result != 0) {
+        return result;
+      }
+      const auto waited = ENET_TIME_DIFFERENCE(enet_time_get(), start);
+      if (waited >= longest) {
+        return 0;
+      }
+
+      std::array<pollfd, 2> sources {{
+        {.fd = host->socket, .events = POLLIN, .revents = 0},
+        {.fd = wakeup.native_handle(), .events = POLLIN, .revents = 0},
+      }};
+      const auto ready = poll(sources.data(), sources.size(), static_cast<int>(enet_idle_time(*host, longest - waited)));
+      if (ready < 0 && errno != EINTR) {
+        return -1;
+      }
+      if (ready > 0 && sources[1].revents) {
+        wakeup.clear();
+        return 0;
+      }
+    }
   }
 
   bool prevent_socket_inheritance(boost::asio::ip::udp::socket::native_handle_type socket, boost::system::error_code &error) {

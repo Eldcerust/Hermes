@@ -7,6 +7,7 @@
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <thread>
 
 // local includes
@@ -22,30 +23,14 @@
 using namespace std::literals;
 
 namespace wl {
-  /**
-   * @brief Every monitor's rectangle in the compositor's logical coordinates,
-   * for wl::desktop_envelope().
-   *
-   * xdg_output reports position and size in logical pixels. A monitor whose
-   * logical size never arrived is taken at scale 1, so its mode size stands
-   * in for the logical one.
-   */
-  static std::vector<output_rect_t> output_rects(const std::vector<std::unique_ptr<monitor_t>> &monitors) {
-    std::vector<output_rect_t> rects;
-    rects.reserve(monitors.size());
-    for (const auto &monitor : monitors) {
-      const auto &viewport = monitor->viewport;
-      const int width = monitor->logical_width > 0 ? monitor->logical_width : viewport.width;
-      const int height = monitor->logical_height > 0 ? monitor->logical_height : viewport.height;
-      rects.push_back({viewport.offset_x, viewport.offset_y, width, height});
-    }
-    return rects;
-  }
-
   struct img_t: public platf::img_t {
     ~img_t() override {
       delete[] data;
       data = nullptr;
+    }
+
+    platf::pixel_memory_e pixel_memory() const override {
+      return platf::pixel_memory_e::cpu;
     }
   };
 
@@ -121,11 +106,9 @@ namespace wl {
       // be matched by name. Doing this per selected monitor - as this used to -
       // meant the match below always ran against empty names: the only path
       // that reached it selected by numeric index, where the name is never
-      // read. Listening is not repeatable either, since it also adds the
-      // wl_output listener, and wayland-client aborts on a second one.
-      for (auto &candidate : interface.monitors) {
-        candidate->listen(interface.output_manager);
-      }
+      // read. Outputs advertised from now on are listened to as they appear,
+      // and this call is a no-op for the ones already covered.
+      interface.listen_monitors();
       display.roundtrip();
 
       // Capture buffers must be allocated on the GPU the compositor renders
@@ -141,18 +124,21 @@ namespace wl {
 
       auto monitor = interface.monitors[0].get();
 
-      if (!display_name.empty() && display_name.rfind("VIRTUAL-", 0) != 0) {
-        // Not a virtual display, parse as numeric index
-        auto streamedMonitor = util::from_view(display_name);
+      const bool named_virtual = display_name.rfind("VIRTUAL-", 0) == 0 || VDISPLAY::isHermesKmsDisplay(display_name) || VDISPLAY::isEvdiDisplay(display_name);
+      if (!display_name.empty() && !named_virtual) {
+        // Not a virtual display, so a number from wl_display_names()
+        const auto numbers = monitor_numbers(interface.monitors);
+        const auto number_it = std::ranges::find(numbers, util::from_view(display_name));
 
-        if (streamedMonitor >= 0 && streamedMonitor < interface.monitors.size()) {
-          monitor = interface.monitors[streamedMonitor].get();
+        if (number_it != numbers.end()) {
+          monitor = interface.monitors[number_it - numbers.begin()].get();
         }
-      } else if (display_name.rfind("VIRTUAL-", 0) == 0 || VDISPLAY::isHermesKmsDisplay(display_name)) {
+      } else if (named_virtual) {
         // A Hyprland headless output is named by the compositor, not by a DRM
         // connector, so it resolves first and by a different route - but from
         // here on it is matched, selected and captured like any other output.
         auto connector = VDISPLAY::getHyprlandOutputName(display_name);
+        const bool hyprland_headless = !connector.empty();
         const char *backend_label = "Hyprland headless";
         if (connector.empty()) {
           connector = VDISPLAY::getHermesKmsConnectorName(display_name);
@@ -170,7 +156,17 @@ namespace wl {
                            << " is not enabled by the compositor; refusing to capture a physical monitor."sv;
           return -1;
         }
+        // Take the monitor pointer before any roundtrip below: a new output
+        // appearing during the roundtrip can reallocate interface.monitors,
+        // invalidating an iterator into that vector.
         monitor = monitor_it->get();
+        if (hyprland_headless) {
+          // A Hyprland config reload drops the runtime monitor rule that pins
+          // this output to the client's mode, resetting it to 1080p. Restore
+          // the rule before measuring the output for capture.
+          VDISPLAY::ensureHyprlandOutputMode(display_name);
+          display.roundtrip();
+        }
         BOOST_LOG(info) << "Selected Wayland "sv << backend_label << " output " << connector;
       }
 
@@ -183,11 +179,11 @@ namespace wl {
 
       // The compositor spreads an absolute input device across the logical
       // bounding box of every output, origin included. The box comes from
-      // this connection's monitor list rather than from a snapshot taken when
-      // displays were enumerated, since the layout may have changed since.
-      // Both the offset within it and its size are then expressed in this
-      // output's own capture pixels, which is how platf::display_t carries
-      // them on every capture path.
+      // this connection's live monitor list. Both the offset within it and its
+      // size are then expressed in this output's own capture pixels, which is
+      // how platf::display_t carries them on every capture path. A later change
+      // to the layout makes snapshot() return reinit, so this runs again with
+      // the new geometry.
       const auto envelope = desktop_envelope(output_rects(interface.monitors));
       const output_rect_t streamed {offset_x, offset_y, monitor->logical_width, monitor->logical_height};
       const auto geometry = input_geometry(envelope, streamed, width, height);
@@ -203,7 +199,19 @@ namespace wl {
                       << "; in its "sv << width << 'x' << height << " pixels: envelope "sv << env_width << 'x' << env_height
                       << ", offset "sv << offset_x << ',' << offset_y;
 
+      layout = layout_signature(interface.monitors);
+
       return 0;
+    }
+
+    inline bool layout_changed(std::vector<monitor_layout_t> &recorded) {
+      auto current = layout_signature(interface.monitors);
+      if (current == recorded) {
+        return false;
+      }
+      recorded = std::move(current);
+      BOOST_LOG(info) << "Wayland capture: the desktop layout changed; reinitialising to re-resolve the input geometry."sv;
+      return true;
     }
 
     int dummy_img(platf::img_t *img) override {
@@ -212,6 +220,10 @@ namespace wl {
 
     inline platf::capture_e snapshot(const pull_free_image_cb_t &pull_free_image_cb, std::shared_ptr<platf::img_t> &img_out, std::chrono::milliseconds timeout, bool cursor) {
       auto to = std::chrono::steady_clock::now() + timeout;
+
+      if (layout_changed(layout)) {
+        return platf::capture_e::reinit;
+      }
 
       // Dispatch events until we get a new frame or the timeout expires.
       //
@@ -255,6 +267,9 @@ namespace wl {
             return err == EPROTO ? platf::capture_e::error : platf::capture_e::reinit;
           }
           return platf::capture_e::timeout;
+        }
+        if (layout_changed(layout)) {
+          return platf::capture_e::reinit;
         }
         // Only while still waiting: icc_capture() arms a frame whenever the
         // session is idle, so calling it after the status has already become
@@ -303,6 +318,7 @@ namespace wl {
 
     wl_output *output;
     bool use_icc {false};
+    std::vector<monitor_layout_t> layout;
   };
 
   class wlr_ram_t: public wlr_t {
@@ -619,12 +635,17 @@ namespace platf {
 
     BOOST_LOG(info) << "-------- Start of Wayland monitor list --------"sv;
 
-    for (int x = 0; x < interface.monitors.size(); ++x) {
-      auto monitor = interface.monitors[x].get();
+    // Listed by number, so the order does not change either when an output comes back.
+    std::map<int, const wl::monitor_t *> numbered;
+    const auto numbers = wl::monitor_numbers(interface.monitors);
+    for (std::size_t x = 0; x < interface.monitors.size(); ++x) {
+      numbered.emplace(numbers[x], interface.monitors[x].get());
+    }
 
-      BOOST_LOG(info) << "Monitor " << x << " is "sv << monitor->name << ": "sv << monitor->description;
+    for (const auto &[number, monitor] : numbered) {
+      BOOST_LOG(info) << "Monitor " << number << " is "sv << monitor->name << ": "sv << monitor->description;
 
-      display_names.emplace_back(std::to_string(x));
+      display_names.emplace_back(std::to_string(number));
     }
 
     const auto envelope = wl::desktop_envelope(wl::output_rects(interface.monitors));

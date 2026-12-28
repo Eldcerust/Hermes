@@ -52,7 +52,7 @@ function bounded(value: number, ceiling: number) {
           </div>
         </div>
         <p v-if="resource.usage === null && resource.temperature_c === null" class="text-body-secondary small mb-0">
-          {{ $t('dashboard.no_reading') }}
+          {{ $t(resource.id === 'gpu' ? 'dashboard.no_gpu_reading' : 'dashboard.no_reading') }}
         </p>
       </article>
     </div>

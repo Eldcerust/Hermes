@@ -51,14 +51,20 @@
 #include "crypto.h"
 #include "media_probe.h"
 #include "display_device.h"
+#include "entry_handler.h"
 #include "file_handler.h"
 #include "globals.h"
+#include "hdr_notice.h"
 #include "http_listener.h"
 #include "httpcommon.h"
 #include "log_redaction.h"
 #include "logging.h"
 #include "network.h"
 #include "nvhttp.h"
+#ifdef HERMES_BUILD_WEBTRANSPORT
+  #include "browser_webtransport_listener.h"
+  #include "webtransport_listener.h"
+#endif
 #include "paired_client_registry.h"
 #include "platform/common.h"
 #include "process.h"
@@ -1130,6 +1136,10 @@ namespace confighttp {
   void getWelcomePage(resp_https_t response, req_https_t request) {
     print_req(request);
 
+    if (!checkIPOrigin(response, request)) {
+      return;
+    }
+
     if (!config::sunshine.username.empty()) {
       send_redirect(response, request, "/");
       return;
@@ -1209,6 +1219,10 @@ namespace confighttp {
   void getFaviconImage(resp_https_t response, req_https_t request) {
     print_req(request);
 
+    if (!checkIPOrigin(response, request)) {
+      return;
+    }
+
     send_web_asset(response, request, WEB_DIR "images/hermes.ico", "image/x-icon");
   }
 
@@ -1221,6 +1235,10 @@ namespace confighttp {
    */
   void getHermesLogoImage(resp_https_t response, req_https_t request) {
     print_req(request);
+
+    if (!checkIPOrigin(response, request)) {
+      return;
+    }
 
     send_web_asset(response, request, WEB_DIR "images/logo-hermes-45.png", "image/png");
   }
@@ -1243,6 +1261,10 @@ namespace confighttp {
    */
   void getNodeModules(resp_https_t response, req_https_t request) try {
     print_req(request);
+
+    if (!checkIPOrigin(response, request)) {
+      return;
+    }
 
     fs::path webDirPath(WEB_DIR);
     fs::path nodeModulesPath(webDirPath / "assets");
@@ -1802,6 +1824,26 @@ namespace confighttp {
     send_response(response, output_tree);
   }
 
+  /** Stable token naming the session compositor for the Web UI. */
+  static const char *session_compositor_id() {
+    using enum VDISPLAY::compositor_e;
+    switch (VDISPLAY::sessionCompositor()) {
+      case hyprland:
+        return "hyprland";
+      case kwin:
+        return "kwin";
+      case mutter:
+        return "mutter";
+      case wlroots:
+        return "wlroots";
+      case cosmic:
+        return "cosmic";
+      case unknown:
+        break;
+    }
+    return "unknown";
+  }
+
   /**
    * @brief Get the configuration settings.
    * @param response The HTTP response object.
@@ -1811,6 +1853,7 @@ namespace confighttp {
     nlohmann::json output_tree;
     output_tree["status"] = true;
     output_tree["platform"] = "linux";
+    output_tree["sessionCompositor"] = session_compositor_id();
     output_tree["version"] = PROJECT_VERSION;
     output_tree["version_commit"] = PROJECT_VERSION_COMMIT;
     output_tree["vdisplayStatus"] = (int)proc::vDisplayDriverStatus;
@@ -1868,14 +1911,44 @@ namespace confighttp {
   /**
    * @brief Return the static Hestia extension capabilities.
    *
-   * This endpoint is deliberately read-only and unauthenticated so clients can
-   * detect Hermes before an extension authentication flow is available. It does
-   * not expose host state or permit any host-control operation.
+   * Unauthenticated requests get the static feature list so clients can
+   * detect Hermes before pairing. The WebTransport endpoint is advertised only
+   * to an authenticated paired client allowed on its current route.
    */
   void getHestiaCapabilities(resp_https_t response, req_https_t request) {
     print_req(request);
 
-    send_response(response, hestia_capabilities_json());
+    auto capabilities = hestia_capabilities_json();
+#ifdef HERMES_BUILD_WEBTRANSPORT
+    const auto port = webtransport::advertised_port(nvhttp::request_client(request->userp), request->remote_endpoint().address());
+    if (port != 0) {
+      capabilities["features"]["webtransport_control"] = {
+        {"port", port},
+        {"path", webtransport::control_path},
+        {"auth", "paired-client-certificate"},
+      };
+    }
+#endif
+    send_response(response, capabilities);
+  }
+
+  void getHestiaBrowserEndpoint(resp_https_t response, req_https_t request) {
+    if (!authenticate(response, request)) {
+      return;
+    }
+    nlohmann::json endpoint {{"ok", true}, {"enabled", false}};
+#ifdef HERMES_BUILD_WEBTRANSPORT
+    if (const auto current = webtransport::advertised_browser_endpoint()) {
+      endpoint["enabled"] = true;
+      endpoint["port"] = current->port;
+      endpoint["path"] = webtransport::browser_control_path;
+      endpoint["certificate_sha256"] = current->certificate_sha256;
+      if (!current->websocket_url.empty()) {
+        endpoint["websocket_url"] = current->websocket_url;
+      }
+    }
+#endif
+    send_response(response, endpoint, {{"Cache-Control", "no-store"}});
   }
 
   nlohmann::json hestia_capabilities_json() {
@@ -2163,7 +2236,7 @@ namespace confighttp {
         send_hestia_error(response, SimpleWeb::StatusCode::client_error_bad_request, "unsupported_codec", "PyroWave is not enabled or unavailable on this host");
         return;
       }
-      if (stream["codec"] == "pyrowave" && stream["hdr_mode"] != "sdr") {
+      if (stream["codec"] == "pyrowave" && stream["hdr_mode"] != "sdr" && !video::pyrowave_ten_bit_available()) {
         send_hestia_error(response, SimpleWeb::StatusCode::client_error_bad_request, "unsupported_codec_mode", "PyroWave currently supports SDR streams only");
         return;
       }
@@ -2189,11 +2262,25 @@ namespace confighttp {
                        << " client_version=" << input["client"]["version"]
                        << " client_platform=" << input["client"]["platform"];
 
-      const auto applied = nvhttp::describe_applied_settings(
+      auto applied = nvhttp::describe_applied_settings(
         app["id"].get<std::string>(),
         virtual_display["enabled"].get<bool>(),
-        stream["scale_factor"].get<int>()
+        stream["scale_factor"].get<int>(),
+        stream["hdr_mode"] == "hdr"
       );
+      bool hdr = stream["hdr_mode"] == "hdr";
+      hdr_notice::request_t sdr;
+      const auto running = proc::proc.running_app(app["id"].get<std::string>(), client->uuid);
+      if (hdr && applied.is_object() && !applied["hdr"].value("effective", true)) {
+        sdr.app_is_sdr = applied["hdr"].value("source", std::string {}) == "app_forced";
+        sdr.sdr_desktop = !sdr.app_is_sdr;
+      }
+      if (hdr && running) {
+        sdr.sdr_desktop = running->sdr_desktop;
+        sdr.started_in_sdr = running->started_in_sdr;
+        sdr.own_session = running->isolated;
+      }
+      hdr = hdr && !hdr_notice::stream_is_sdr(sdr);
       // What the launch will actually do: an app can force the virtual display
       // on or off, and an isolated app runs on a display of its own rather
       // than the Plasma desktop.
@@ -2207,22 +2294,54 @@ namespace confighttp {
       // With no monitor lit, the launch makes a virtual display on the desktop
       // even when nothing asked for one (see "No monitor is lit on this host"
       // in process.cpp), so the stream is that display.
-      if (!desktop_virtual_display && !isolated && stream["hdr_mode"] == "hdr") {
+      if (!desktop_virtual_display && !isolated && hdr) {
         const bool monitor_lit = video::display_present();
         BOOST_LOG(info) << "[HestiaAPI] HDR prepare without a virtual display: a monitor is "sv
                         << (monitor_lit ? "lit, so the stream is that monitor."sv : "not lit, so the launch makes a virtual display."sv);
         desktop_virtual_display = !monitor_lit;
       }
+      const bool wlr_sdr_capture = config::video.capture == "wlr" && config::video.encoder != "vulkan" && !isolated;
       auto notices = plasma_hdr_notices(
-        desktop_virtual_display, stream["hdr_mode"] == "hdr", app["launch_mode"].get<std::string>()
+        desktop_virtual_display, hdr && !wlr_sdr_capture, app["launch_mode"].get<std::string>()
       );
+      if (hdr) {
+        // A running app stays on the display it has, unless each client gets
+        // its own. Inside a Gamescope session Hermes makes none.
+        const bool own_display = VDISPLAY::sharedMultiOutputBackendSelected() && config::video.hermes_kms_multi_output;
+        const bool on_virtual_display = running && (running->virtual_display || running->isolated || !own_display) ?
+                                          running->virtual_display :
+                                          desktop_virtual_display && platf::detect_session_environment().kind != platf::session_environment_e::gamescope_session;
+        if (on_virtual_display) {
+          const auto display = VDISPLAY::sdrVirtualDisplay();
+          sdr.evdi_display = display == VDISPLAY::sdr_display_e::evdi;
+          sdr.hyprland_display = display == VDISPLAY::sdr_display_e::hyprland;
+        }
+        hdr = !hdr_notice::stream_is_sdr(sdr);
+      }
+      bool wlr_sdr_notice = false;
+      if (hdr && wlr_sdr_capture) {
+        hdr = false;
+        wlr_sdr_notice = true;
+      }
+      if (stream["hdr_mode"] == "hdr" && applied.is_object()) {
+        applied["hdr"]["effective"] = hdr;
+        applied["hdr"]["source"] = sdr.app_is_sdr ? "app_forced" : sdr.sdr_desktop ? "private_desktop" : hdr ? "client" : (wlr_sdr_notice || sdr.evdi_display || sdr.hyprland_display) ? "display_backend" : "isolated_session";
+      }
+      if (wlr_sdr_notice) {
+        const std::string notice = "The stream is SDR: capture=wlr (wlr-screencopy) captures SDR only on this host.";
+        BOOST_LOG(warning) << "[HestiaAPI] Notice for the client: "sv << notice;
+        notices.push_back(notice);
+      } else if (const auto notice = hdr_notice::reason(sdr); !notice.empty()) {
+        BOOST_LOG(info) << "[HestiaAPI] Notice for the client: "sv << notice;
+        notices.emplace_back(notice);
+      }
       if (config::video.encoder == "vulkan") {
         const auto status = video::get_encoder_status();
         if (status.probed && status.encoder != "vulkan") {
           const auto notice = "Vulkan Video has not passed the encoder probe. Launch requires a working Vulkan encoder."s;
           BOOST_LOG(warning) << "[HestiaAPI] Notice for the client: "sv << notice;
           notices.push_back(std::move(notice));
-        } else if (status.encoder == "vulkan" && stream["hdr_mode"] == "hdr" &&
+        } else if (status.encoder == "vulkan" && hdr &&
                    (config::video.hevc_hdr10plus || config::video.hevc_dolby_vision)) {
           const auto notice = "Vulkan (beta) supports HDR10. HDR10+ and Dolby Vision require the VA-API encoder."s;
           BOOST_LOG(info) << "[HestiaAPI] Notice for the client: "sv << notice;
@@ -2239,10 +2358,10 @@ namespace confighttp {
           {"width", stream["requested_width"]},
           {"height", stream["requested_height"]},
           {"fps", stream["requested_fps"]},
-          {"hdr", stream["hdr_mode"] == "hdr"},
+          {"hdr", hdr},
           {"kscreen_enabled", false},
         }},
-        {"settings", applied},
+        {"settings", std::move(applied)},
         {"warnings", {"Prepared settings will be applied when the normal stream launches."}},
         {"notices", std::move(notices)},
       };
@@ -2262,7 +2381,10 @@ namespace confighttp {
 
     const auto client = nvhttp::request_client(request->userp);
     nvhttp::clear_hestia_session_prepare(client->uuid);
-    const bool stopped = nvhttp::find_and_stop_session(client->uuid, true);
+    // A launch whose stream never connected would turn every other launch down
+    // until it times out.
+    const bool cancelled = rtsp_stream::cancel_pending_launch(client->uuid);
+    const bool stopped = nvhttp::find_and_stop_session(client->uuid, true) || cancelled;
     BOOST_LOG(debug) << "[HestiaAPI] session stop requested by client=" << client->uuid
                      << " stopped=" << stopped;
     send_response(response, {{"ok", true}, {"stopped", stopped}});
@@ -2710,6 +2832,7 @@ namespace confighttp {
         {"height", readiness.height},
         {"fps", readiness.framerate},
         {"encoder", readiness.encoder},
+        {"pixel_path", readiness.pixel_path},
         {"gpu", readiness.gpu},
         {"failure", readiness.failure},
         {"checked_at", readiness.checked_at},
@@ -3416,6 +3539,9 @@ namespace confighttp {
           << "Result: " << (readiness.ok ? readiness.frame_seen ? "passed" : "passed; no new frame in time" : "FAILED: " + readiness.failure) << '\n'
           << "Capture: " << readiness.capture << " (" << readiness.width << 'x' << readiness.height << " at " << readiness.framerate << " fps)\n"
           << "Encoder: " << readiness.encoder << (readiness.gpu.empty() ? "" : " on " + readiness.gpu) << '\n';
+      if (!readiness.pixel_path.empty()) {
+        out << "Pixels: " << (readiness.pixel_path == "gpu" ? "GPU only (no CPU copy of the picture)" : "copied through CPU memory") << '\n';
+      }
     }
 
     const auto log = tail_lines(config::sunshine.log_file, 3000);
@@ -3664,6 +3790,10 @@ namespace confighttp {
    */
   void getLocale(resp_https_t response, req_https_t request) {
     print_req(request);
+
+    if (!checkIPOrigin(response, request)) {
+      return;
+    }
 
     nlohmann::json output_tree;
     output_tree["status"] = true;
@@ -4292,6 +4422,11 @@ fi')CLIP";
    * @api_examples{/api/password| POST| {"currentUsername":"admin","currentPassword":"admin","newUsername":"admin","newPassword":"admin","confirmNewPassword":"admin"}}
    */
   void savePassword(resp_https_t response, req_https_t request) {
+    // Setting the first credentials skips authenticate(), so check the origin here too:
+    // the HTTPS port can be reachable from the Internet.
+    if (!checkIPOrigin(response, request)) {
+      return;
+    }
     if ((!config::sunshine.username.empty() && !authenticate(response, request)) || !validateContentType(response, request, "application/json"))
       return;
     print_req(request);
@@ -4775,6 +4910,7 @@ fi')CLIP";
     server.resource["^/api/clipboard/install$"]["POST"] = installClipboard;
     server.resource["^/api/hestia/v1/?$"]["GET"] = getHestiaCapabilities;
     server.resource["^/api/hestia/v1/capabilities$"]["GET"] = getHestiaCapabilities;
+    server.resource["^/api/hestia/v1/browser/endpoint$"]["GET"] = getHestiaBrowserEndpoint;
     server.resource["^/api/hestia/v1/session/prepare$"]["POST"] = prepare_hestia_session;
     server.resource["^/api/hestia/v1/stream/probe$"]["POST"] = start_hestia_media_probe;
     server.resource["^/api/hestia/v1/session/stop$"]["POST"] = stop_hestia_session;
@@ -4836,6 +4972,7 @@ fi')CLIP";
           return;
         BOOST_LOG(fatal) << "Couldn't start Configuration HTTPS server on port ["sv << port_https << "]: "sv << err.what();
         BOOST_LOG(fatal) << "Another host is most likely already bound to it. Hermes, Apollo and Sunshine all use this port, so only one of them can run at a time."sv;
+        lifetime::mark_failed();
         shutdown_event->raise(true);
         return;
       }

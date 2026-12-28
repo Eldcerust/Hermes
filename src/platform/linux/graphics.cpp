@@ -411,8 +411,10 @@ namespace egl {
       EGL_NONE
     };
 
+    // Stays empty where no config matches, as without a window system: Mesa
+    // makes a context without one.
     int count;
-    EGLConfig conf;
+    EGLConfig conf {};
     if (!eglChooseConfig(display, conf_attr, &conf, 1, &count)) {
       BOOST_LOG(error) << "Couldn't set config attributes: ["sv << util::hex(eglGetError()).to_string_view() << ']';
       return std::nullopt;
@@ -792,6 +794,14 @@ namespace egl {
     for (int i = 0; i < 2; ++i) {
       gl::ctx.UseProgram(program[i].handle());
       gl::ctx.Uniform2fv(gl::ctx.GetUniformLocation(program[i].handle(), "game_hdr_peaks"), 1, peaks);
+    }
+  }
+
+  void sws_t::apply_sdr_tone_map(float source_peak_nits) {
+    const auto map = sdr_map(source_peak_nits);
+    for (int i = 0; i < 2; ++i) {
+      gl::ctx.UseProgram(program[i].handle());
+      gl::ctx.Uniform3fv(gl::ctx.GetUniformLocation(program[i].handle(), "sdr_map"), 1, map.data());
     }
   }
 

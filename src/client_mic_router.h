@@ -1,6 +1,6 @@
 /**
  * @file src/client_mic_router.h
- * @brief Route legacy encrypted client-microphone packets to one session.
+ * @brief Choose a client microphone's source and route its encrypted packets.
  */
 #pragma once
 
@@ -12,9 +12,27 @@
 #include <optional>
 #include <opus/opus.h>
 #include <span>
+#include <string>
+#include <string_view>
 #include <vector>
 
 namespace audio {
+  // Where a client's microphone is heard; empty for nowhere. An isolated
+  // session without a mic of its own never falls back to the host's, as its
+  // client must not be heard on the desktop it is kept away from. On the
+  // desktop a voice is input, so a client that may only watch is not heard.
+  inline std::string client_mic_source(
+    bool isolated,
+    std::string session_mic,
+    std::string_view host_mic,
+    crypto::PERM permission
+  ) {
+    if (isolated) {
+      return session_mic;
+    }
+    return !(permission & crypto::PERM::_all_inputs) ? std::string {} : std::string {host_mic};
+  }
+
   struct mic_candidate_t {
     crypto::cipher::cbc_t *cipher;
     std::uint32_t key_id;

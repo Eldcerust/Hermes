@@ -148,6 +148,41 @@ namespace proc {
     return decide_virtual_display(app, launch_session, headless_mode).use;
   }
 
+  /// Undo changes to an environment, newest first: each variable and its value before, if it had one.
+  static void restore_variables(
+    boost::process::v1::environment &env,
+    const std::vector<std::pair<std::string, std::optional<std::string>>> &before
+  ) {
+    for (auto it = before.rbegin(); it != before.rend(); ++it) {
+      if (it->second) {
+        env[it->first] = *it->second;
+      } else {
+        env.erase(it->first);
+      }
+    }
+  }
+
+  boost::process::v1::environment isolated_app_environment(
+    boost::process::v1::environment env,
+    const environment_changes_t &shared_frame_limit,
+    const environment_changes_t &shared_hdr
+  ) {
+    restore_variables(env, shared_frame_limit);
+    restore_variables(env, shared_hdr);
+    return env;
+  }
+
+  void apply_hdr_setting(const ctx_t &app, rtsp_stream::launch_session_t &launch_session) {
+    if (app.hdr != "off") {
+      return;
+    }
+    if (launch_session.enable_hdr) {
+      BOOST_LOG(info) << "[Settings] HDR off for [" << app.name << "]: the client asked for on, but the app is set to SDR.";
+    }
+    launch_session.enable_hdr = false;
+    launch_session.force_sdr = true;
+  }
+
   scale_factor_decision_t decide_scale_factor(
     const ctx_t &app,
     const rtsp_stream::launch_session_t &launch_session,
@@ -177,6 +212,39 @@ namespace proc {
         break;
     }
     return "the host default";
+  }
+
+  int doubled_refresh_rate(int fps, uint32_t max_hz) {
+    const int doubled = fps * 2;
+    return max_hz ? std::max(fps, std::min(doubled, static_cast<int>(max_hz) * 1000)) : doubled;
+  }
+
+  virtual_display_mode_t virtual_display_mode(const ctx_t &app, const rtsp_stream::launch_session_t &launch_session) {
+    virtual_display_mode_t mode {
+      .width = static_cast<uint32_t>(launch_session.width ? launch_session.width : 1920),
+      .height = static_cast<uint32_t>(launch_session.height ? launch_session.height : 1080),
+      .fps = launch_session.fps ? launch_session.fps : 60000,
+    };
+
+    const int scale_factor = decide_scale_factor(app, launch_session, config::video.default_scale_factor).percent;
+    if (scale_factor != 100) {
+      // Chop the last bit to ensure the scaled resolution is even numbered
+      // Most odd resolutions won't work well
+      mode.width = static_cast<uint32_t>(mode.width * (static_cast<float>(scale_factor) / 100.0f)) & ~1U;
+      mode.height = static_cast<uint32_t>(mode.height * (static_cast<float>(scale_factor) / 100.0f)) & ~1U;
+    }
+
+    if (mode.fps < 1000) {
+      mode.fps *= 1000;
+    }
+    if (config::video.double_refreshrate) {
+      mode.fps = doubled_refresh_rate(mode.fps, VDISPLAY::maxRefreshHz());
+    }
+    return mode;
+  }
+
+  virtual_display_mode_t proc_t::resumed_display_mode(const rtsp_stream::launch_session_t &launch_session) const {
+    return virtual_display_mode(_app, launch_session);
   }
 
   session_route_e resolve_session_route(
@@ -248,6 +316,7 @@ namespace proc {
       bool user_unit {false};
       std::string kwin_wayland_socket;
       std::string kwin_pipewire_socket;
+      bool started_in_sdr {false};
       std::optional<bool> detached_drm_hdr;  ///< Set for a DRM desktop with a fixed EDID for this generation.
       std::string audio_sink;
       std::string mic_source;  ///< Empty where the client's microphone is not streamed.
@@ -274,6 +343,9 @@ namespace proc {
 
     std::mutex isolated_runtimes_mutex;
     std::unordered_map<uint32_t, std::shared_ptr<isolated_runtime_t>> isolated_runtimes;
+    // Until when any_running() takes every isolated runtime for running without
+    // asking again. Guarded by isolated_runtimes_mutex.
+    std::optional<std::chrono::steady_clock::time_point> isolated_running_until;
     std::unordered_map<std::string, std::shared_ptr<std::atomic_bool>>
       isolated_launching_clients;
 
@@ -1102,6 +1174,7 @@ namespace proc {
       env["APOLLO_CLIENT_RENDER_WIDTH"] = std::to_string(render_width);
       env["APOLLO_CLIENT_RENDER_HEIGHT"] = std::to_string(render_height);
       env["APOLLO_CLIENT_FPS"] = fps_buffer;
+      env["APOLLO_CLIENT_HDR"] = session.enable_hdr ? "true" : "false";
 
       env["HERMES_APP_ID"] = app.id;
       env["HERMES_APP_NAME"] = app.name;
@@ -1114,6 +1187,7 @@ namespace proc {
       env["HERMES_CLIENT_RENDER_WIDTH"] = std::to_string(render_width);
       env["HERMES_CLIENT_RENDER_HEIGHT"] = std::to_string(render_height);
       env["HERMES_CLIENT_FPS"] = fps_buffer;
+      env["HERMES_CLIENT_HDR"] = session.enable_hdr ? "true" : "false";
       if (app.limit_fps) {
         const auto existing = env.find("MANGOHUD_CONFIG");
         for (const auto &[name, value] : frame_limit::environment(
@@ -1440,6 +1514,10 @@ namespace proc {
           }
         }
       }
+      if (session.force_sdr) {
+        assignments.emplace_back("DXVK_HDR=0");
+        assignments.emplace_back("PROTON_ENABLE_HDR=0");
+      }
       return assignments;
     }
 
@@ -1643,7 +1721,13 @@ exec "$@"
       return false;
     }
 
-    bool isolated_runtime_running(const std::shared_ptr<isolated_runtime_t> &runtime) {
+    /**
+     * @param runtime The session to check.
+     * @param broker_budget How long the session broker may take to answer, or
+     *                      null for its usual limit. The time it took is
+     *                      subtracted, so several sessions can share one budget.
+     */
+    bool isolated_runtime_running(const std::shared_ptr<isolated_runtime_t> &runtime, std::chrono::milliseconds *broker_budget = nullptr) {
       if (!runtime || runtime->stopping.load()) {
         return false;
       }
@@ -1656,8 +1740,15 @@ exec "$@"
       if (!runtime->unit.empty()) {
         // A broker restart or slow account operation is not evidence that
         // this session exited. Tear down only after a confirmed inactive reply.
-        const bool active = platf::session_broker::query_active(runtime->client_uuid).value_or(true);
-        return active && !runtime->stopping.load();
+        std::optional<bool> active;
+        if (!broker_budget) {
+          active = platf::session_broker::query_active(runtime->client_uuid);
+        } else if (*broker_budget > 0ms) {
+          const auto asked = std::chrono::steady_clock::now();
+          active = platf::session_broker::query_active(runtime->client_uuid, *broker_budget);
+          *broker_budget -= std::chrono::ceil<std::chrono::milliseconds>(std::chrono::steady_clock::now() - asked);
+        }
+        return active.value_or(true) && !runtime->stopping.load();
       }
       std::lock_guard<std::mutex> lock(runtime->process_mutex);
       return !runtime->stopping.load() && runtime->process.valid() && runtime->process.running();
@@ -1948,7 +2039,14 @@ exec "$@"
     std::optional<uid_t> session_owner_uid,
     bool isolated_session
   ) {
-    if (config::video.virtual_display_backend != "hermes_kms" ||
+    // Isolated sessions still name the Hermes-KMS backend explicitly: their
+    // session output is a DRM device. Shared multi-output also accepts the
+    // Hyprland headless backend, which the compositor selects whatever name
+    // is configured - it mints an output per client with no card involved.
+    const bool backend_selected = isolated_session ?
+      config::video.virtual_display_backend == "hermes_kms" :
+      VDISPLAY::sharedMultiOutputBackendSelected();
+    if (!backend_selected ||
         (isolated_session ?
            !config::video.hermes_kms_isolated_sessions :
            !config::video.hermes_kms_multi_output)) {
@@ -1956,24 +2054,17 @@ exec "$@"
     }
 
     const auto &app = session_app ? *session_app : _app;
+    const auto display_mode = virtual_display_mode(app, *launch_session);
     if (apply_scale) {
-      uint32_t render_width = launch_session->width ? launch_session->width : 1920;
-      uint32_t render_height = launch_session->height ? launch_session->height : 1080;
-      const int scale_factor =
-        decide_scale_factor(app, *launch_session, config::video.default_scale_factor).percent;
-      if (scale_factor != 100) {
-        render_width = static_cast<uint32_t>(render_width * (static_cast<float>(scale_factor) / 100.0f)) & ~1U;
-        render_height = static_cast<uint32_t>(render_height * (static_cast<float>(scale_factor) / 100.0f)) & ~1U;
-      }
-      launch_session->width = render_width;
-      launch_session->height = render_height;
+      launch_session->width = display_mode.width;
+      launch_session->height = display_mode.height;
     }
 
     if (vDisplayDriverStatus != VDISPLAY::DRIVER_STATUS::OK) {
       initVDisplayDriver();
     }
     if (vDisplayDriverStatus != VDISPLAY::DRIVER_STATUS::OK) {
-      BOOST_LOG(error) << "[VDISPLAY/Hermes-KMS] Cannot allocate a session output because the driver is unavailable.";
+      BOOST_LOG(error) << "[VDISPLAY] Cannot allocate a session output because no virtual display is available.";
       return 503;
     }
 
@@ -2009,13 +2100,7 @@ exec "$@"
     }
 
     launch_session->display_guid = device_uuid;
-    int target_fps = launch_session->fps ? launch_session->fps : 60000;
-    if (target_fps < 1000) {
-      target_fps *= 1000;
-    }
-    if (config::video.double_refreshrate) {
-      target_fps *= 2;
-    }
+    const int target_fps = display_mode.fps;
 
     const auto display_name = VDISPLAY::createVirtualDisplay(
       device_uuid_str.c_str(),
@@ -2047,7 +2132,7 @@ exec "$@"
     }
     if (!isolated_session &&
         !VDISPLAY::activateVirtualDisplayOutput(display_name)) {
-      BOOST_LOG(error) << "[VDISPLAY/Hermes-KMS] The compositor did not activate session output "
+      BOOST_LOG(error) << "[VDISPLAY] The compositor did not activate session output "
                        << display_name << "; removing it instead of capturing another monitor.";
       VDISPLAY::removeVirtualDisplay(launch_session->display_guid);
       return 503;
@@ -2074,10 +2159,10 @@ exec "$@"
       launch_session->display_name.clear();
       return 503;
     }
-    BOOST_LOG(info) << "[VDISPLAY/Hermes-KMS] Experimental session-scoped output "
+    BOOST_LOG(info) << "[VDISPLAY] Experimental session-scoped output "
                     << display_name << " assigned to client " << launch_session->device_name;
     if (config::video.isolated_virtual_display_option) {
-      BOOST_LOG(warning) << "[VDISPLAY/Hermes-KMS] Host exclusive-display mode does not apply to "
+      BOOST_LOG(warning) << "[VDISPLAY] Host exclusive-display mode does not apply to "
                             "experimental session-scoped outputs; physical and other client "
                             "sessions remain active.";
     }
@@ -2161,6 +2246,7 @@ exec "$@"
     runtime->client_uuid = launch_session->unique_id;
     runtime->client_name = launch_session->device_name;
     runtime->app = app;
+    runtime->started_in_sdr = !launch_session->enable_hdr;
     runtime->profile = choose_isolated_profile(app);
     runtime->runtime_id = "hermes-s" + std::to_string(launch_session->id);
     runtime->wayland_display = "wayland-" + runtime->runtime_id;
@@ -2315,8 +2401,7 @@ exec "$@"
 
   #ifndef HERMES_BUILD_KWIN_TRANSPORT
       return plasma_failed(
-        "is not available: Hermes was built without the KWin transport, which needs "
-        "plasma-wayland-protocols 1.23 or newer"
+        "is not available: this Hermes build does not include the KWin transport"
       );
   #endif
       const auto systemd_run = find_program("systemd-run");
@@ -2399,7 +2484,10 @@ exec "$@"
       // Plasma has imported them; none of them may leak into this one. Nor
       // may what Hermes sets on itself: AMD_DEBUG for its own encoder, and
       // the tray's QT_QPA_PLATFORM=minimal when it found no display.
-      for (const auto *name : {"DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "XAUTHORITY", "DBUS_SESSION_BUS_ADDRESS", "SESSION_MANAGER", "XDG_SESSION_ID", "XDG_SEAT", "XDG_VTNR", "XDG_SESSION_DESKTOP", "XDG_CURRENT_DESKTOP", "DESKTOP_SESSION", "KDE_FULL_SESSION", "KDE_SESSION_UID", "KDE_SESSION_VERSION", "KDE_APPLICATIONS_AS_SCOPE", "AMD_DEBUG", "QT_QPA_PLATFORM", "HERMES_DETACHED_STAGE", "HERMES_DETACHED_DRM_COLOR"}) {
+      // QT_QPA_PLATFORMTHEME=xdgdesktopportal makes KWin wait for the portal
+      // while the portal's backend waits for KWin, until D-Bus gives up after
+      // 25 seconds. With gtk3 KWin does not start. Plasma picks its own theme.
+      for (const auto *name : {"DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "XAUTHORITY", "DBUS_SESSION_BUS_ADDRESS", "SESSION_MANAGER", "XDG_SESSION_ID", "XDG_SEAT", "XDG_VTNR", "XDG_SESSION_DESKTOP", "XDG_CURRENT_DESKTOP", "DESKTOP_SESSION", "KDE_FULL_SESSION", "KDE_SESSION_UID", "KDE_SESSION_VERSION", "KDE_APPLICATIONS_AS_SCOPE", "AMD_DEBUG", "QT_QPA_PLATFORM", "QT_QPA_PLATFORMTHEME", "HERMES_DETACHED_STAGE", "HERMES_DETACHED_DRM_COLOR"}) {
         session_command.push_back("--unset="s + name);
       }
       // Programs in this desktop belong to no login session, so polkit refuses
@@ -2767,7 +2855,7 @@ exec "$@"
        seat_instance /
        "seatd.sock")
         .string();
-    runtime->env = _env;
+    runtime->env = isolated_app_environment(_env, _frame_limit_restore, _hdr_restore);
     populate_session_environment(runtime->env, app, *launch_session, *runtime);
     std::error_code socket_ec;
     if (!std::filesystem::is_socket(runtime->seatd_socket, socket_ec) ||
@@ -2855,6 +2943,7 @@ exec "$@"
                             "installs to /usr/lib/hermes-gamescope (see scripts/install.sh).";
         return -1;
       }
+      auto layer_dirs = platf::gamescope::system_layer_directories();
       if (!gamescope.prefix.empty()) {
         // Gamescope starts its children through gamescopereaper, which it
         // finds on PATH: the reaper has to be the one from the same build.
@@ -2870,6 +2959,7 @@ exec "$@"
                                 runtime->env["VK_ADD_IMPLICIT_LAYER_PATH"].to_string() :
                                 std::string {};
           runtime->env["VK_ADD_IMPLICIT_LAYER_PATH"] = layers.empty() ? layer_dir.string() : layer_dir.string() + ":" + layers;
+          layer_dirs.push_back(layer_dir);
         }
       }
       BOOST_LOG(info) << "[IsolatedSession] Using " << gamescope_binary;
@@ -2962,6 +3052,19 @@ exec "$@"
         }
       }
 
+      // Without an encoder for it, an HDR output could not be streamed.
+      const bool hdr = launch_session->enable_hdr && (video::active_hevc_mode == 3 || video::active_av1_mode == 3);
+      if (hdr) {
+        if (std::ranges::any_of(layer_dirs, platf::gamescope::has_wsi_layer)) {
+          // Lets DXVK and VKD3D-Proton offer HDR; a value the user set stays.
+          if (!runtime->env.count("DXVK_HDR")) {
+            runtime->env["DXVK_HDR"] = "1";
+          }
+        } else {
+          BOOST_LOG(warning) << "[IsolatedSession] Gamescope's Vulkan layer is not installed, so games in this HDR session stay in SDR."sv;
+        }
+      }
+
       launch_command = platf::gamescope::launch_command({
         .binary = gamescope_binary,
         .width = width,
@@ -2971,6 +3074,7 @@ exec "$@"
         .selector = *selector,
         .scanout_card = runtime->drm_device_path,
         .steam_mode = steam_mode,
+        .hdr = hdr,
         .args = app.gamescope_args,
         .command = app.cmd,
       });
@@ -3507,6 +3611,13 @@ exec "$@"
     // it, behind a timeout. The runtimes are snapshotted under the lock, the
     // lock is dropped for the ask, and only entries that still map to the
     // same runtime afterwards are erased.
+    //
+    // The control thread calls this for every message it receives, and asking
+    // can take milliseconds, so "running" holds for a second. No client gets
+    // its input through while it waits here, and a wait longer than the ping
+    // timeout ends healthy streams. A broker that hangs is therefore given up
+    // on quickly and asked less often; its sessions count as running until it
+    // says otherwise.
     std::vector<std::shared_ptr<isolated_runtime_t>> runtimes;
     {
       std::lock_guard<std::mutex> lock(isolated_runtimes_mutex);
@@ -3515,12 +3626,16 @@ exec "$@"
           runtimes.push_back(runtime);
         }
       }
+      if (!runtimes.empty() && isolated_running_until && std::chrono::steady_clock::now() < *isolated_running_until) {
+        return true;
+      }
     }
 
     bool isolated_running = false;
+    std::chrono::milliseconds broker_budget = 250ms;
     std::vector<std::shared_ptr<isolated_runtime_t>> stopped;
     for (const auto &runtime : runtimes) {
-      if (isolated_runtime_running(runtime)) {
+      if (isolated_runtime_running(runtime, &broker_budget)) {
         isolated_running = true;
       } else {
         stopped.push_back(runtime);
@@ -3534,6 +3649,10 @@ exec "$@"
         if (it != isolated_runtimes.end() && it->second == runtime) {
           isolated_runtimes.erase(it);
         }
+      }
+      isolated_running_until.reset();
+      if (isolated_running && stopped.empty()) {
+        isolated_running_until = std::chrono::steady_clock::now() + (broker_budget > 0ms ? 1s : 5s);
       }
     }
     for (const auto &runtime : stopped) {
@@ -3689,6 +3808,8 @@ exec "$@"
       }
       return false;
     }
+    // The setting the session was started with: its display cannot change.
+    apply_hdr_setting(runtime->app, *launch_session);
     if (runtime->user_unit) {
       std::lock_guard<std::mutex> mode_lock(runtime->process_mutex);
       if (runtime->stopping.load()) {
@@ -3767,24 +3888,11 @@ exec "$@"
     _launch_session = launch_session;
     allow_client_commands = app.allow_client_commands;
 
-    uint32_t client_width = launch_session->width ? launch_session->width : 1920;
-    uint32_t client_height = launch_session->height ? launch_session->height : 1080;
-
-    uint32_t render_width = client_width;
-    uint32_t render_height = client_height;
-
     const int scale_factor =
       decide_scale_factor(_app, *launch_session, config::video.default_scale_factor).percent;
-
-    if (scale_factor != 100) {
-      render_width *= ((float)scale_factor / 100);
-      render_height *= ((float)scale_factor / 100);
-
-      // Chop the last bit to ensure the scaled resolution is even numbered
-      // Most odd resolutions won't work well
-      render_width &= ~1;
-      render_height &= ~1;
-    }
+    const auto display_mode = virtual_display_mode(_app, *launch_session);
+    const uint32_t render_width = display_mode.width;
+    const uint32_t render_height = display_mode.height;
 
     launch_session->width = render_width;
     launch_session->height = render_height;
@@ -3887,7 +3995,7 @@ exec "$@"
 
     bool session_scoped_display_prepared = false;
     if (needs_virtual_display &&
-        config::video.virtual_display_backend == "hermes_kms" &&
+        VDISPLAY::sharedMultiOutputBackendSelected() &&
         config::video.hermes_kms_multi_output) {
       if (const int result = prepare_session_virtual_display(launch_session, false); result != 0) {
         return result;
@@ -3937,15 +4045,7 @@ exec "$@"
 
         launch_session->display_guid = device_uuid;
 
-        int target_fps = launch_session->fps ? launch_session->fps : 60000;
-
-        if (target_fps < 1000) {
-          target_fps *= 1000;
-        }
-
-        if (config::video.double_refreshrate) {
-          target_fps *= 2;
-        }
+        const int target_fps = display_mode.fps;
 
         // Per-app virtual display layout: "mirror" overlaps the primary
         // output so the desktop is cloned, "exclusive" hands the desktop to
@@ -4162,9 +4262,13 @@ exec "$@"
     _env["HERMES_CLIENT_ENABLE_SOPS"] = launch_session->enable_sops ? "true" : "false";
     _env["HERMES_GAMESCOPE_BACKEND"] = config::video.gamescope_backend;
     _env["HERMES_SESSION_ENVIRONMENT"] = session_env.describe();
-    if (!launch_session->enable_hdr) {
-      _env["DXVK_HDR"] = "0";
-      _env["PROTON_ENABLE_HDR"] = "0";
+    _started_in_sdr = !launch_session->enable_hdr;
+    if (_started_in_sdr) {
+      for (const auto *name : {"DXVK_HDR", "PROTON_ENABLE_HDR"}) {
+        const auto existing = _env.find(name);
+        _hdr_restore.emplace_back(name, existing != _env.end() ? std::optional<std::string> {existing->to_string()} : std::nullopt);
+        _env[name] = "0";
+      }
     }
 
     if (_app.limit_fps) {
@@ -4356,12 +4460,29 @@ exec "$@"
           const std::string gamescope_backend = (configured_backend.empty() || configured_backend == "auto") ?
                                                    "wayland" :
                                                    configured_backend;
-          launch_command = std::format("gamescope --backend={} -W {} -H {} -r {} -o {} -f -e -F fsr --fsr-sharpness 4 -- {}",
+          std::string hdr_args;
+#ifdef __linux__
+          // Takes effect when the window is on an output in HDR. The SDL backend has no HDR.
+          if (launch_session->enable_hdr && gamescope_backend != "sdl") {
+            const auto help = gamescope_help_text(boost::process::v1::search_path("gamescope").string());
+            if (help && platf::gamescope::takes_hdr_args(*help)) {
+              hdr_args = std::format(" {}", platf::gamescope::hdr_args);
+              if (!_env.count("DXVK_HDR") && std::ranges::any_of(platf::gamescope::system_layer_directories(), platf::gamescope::has_wsi_layer)) {
+                _hdr_restore.emplace_back("DXVK_HDR", std::nullopt);
+                _env["DXVK_HDR"] = "1";
+              }
+            } else {
+              BOOST_LOG(warning) << "This Gamescope has no HDR option, so the game stays in SDR."sv;
+            }
+          }
+#endif
+          launch_command = std::format("gamescope --backend={} -W {} -H {} -r {} -o {} -f -e -F fsr --fsr-sharpness 4{} -- {}",
                                        gamescope_backend,
                                        launch_session->width,
                                        launch_session->height,
                                        gamescope_fps,
                                        gamescope_fps,
+                                       hdr_args,
                                        _app.cmd);
         }
       }
@@ -4605,14 +4726,10 @@ exec "$@"
 
     // Undo this app's frame limit, newest first, so a variable set twice ends
     // with the value it had before either.
-    for (auto it = _frame_limit_restore.rbegin(); it != _frame_limit_restore.rend(); ++it) {
-      if (it->second) {
-        _env[it->first] = *it->second;
-      } else {
-        _env.erase(it->first);
-      }
-    }
+    restore_variables(_env, _frame_limit_restore);
     _frame_limit_restore.clear();
+    restore_variables(_env, _hdr_restore);
+    _hdr_restore.clear();
 
     if (std::exchange(_reopen_desktop_steam, false)) {
       std::vector<std::string> environment;
@@ -4727,6 +4844,34 @@ exec "$@"
 
   std::string proc_t::get_last_run_app_name() {
     return _app_name;
+  }
+
+  std::optional<proc_t::running_app_t> proc_t::running_app(const std::string &app_id, const std::string &client_uuid) {
+    // The same order as serverinfo, which is what the client resumes by.
+    if (const int isolated_app = running_for_client(client_uuid); isolated_app > 0) {
+      std::lock_guard<std::mutex> lock(isolated_runtimes_mutex);
+      const auto runtime = find_isolated_client_locked(client_uuid);
+      if (!runtime || runtime->app.id != app_id) {
+        return std::nullopt;
+      }
+      const bool desktop = runtime->profile == "desktop";
+      return running_app_t {
+        .isolated = true,
+        .virtual_display = false,
+        // Only a desktop on a Hermes-KMS card of its own can be in HDR.
+        .sdr_desktop = desktop && !runtime->detached_drm_hdr.has_value(),
+        .started_in_sdr = desktop ? !runtime->detached_drm_hdr.value_or(true) : runtime->started_in_sdr,
+      };
+    }
+    if (const int app = running(); app <= 0 || std::to_string(app) != app_id) {
+      return std::nullopt;
+    }
+    return running_app_t {
+      .isolated = false,
+      .virtual_display = virtual_display,
+      .sdr_desktop = false,
+      .started_in_sdr = _started_in_sdr && (!_app.cmd.empty() || !_app.detached.empty()),
+    };
   }
 
   std::string proc_t::get_running_app_uuid() {
@@ -5428,6 +5573,14 @@ exec "$@"
           ctx.limit_fps = app_node.value("limit-fps", false);
           ctx.dolby_vision_game = app_node.value("dolby-vision-game", false);
           ctx.game_hdr_mapping = app_node.value("game-hdr-mapping", false);
+          if (const auto it = app_node.find("hdr"); it != app_node.end()) {
+            const auto value = it->is_string() ? it->get<std::string>() : it->dump();
+            if (value == "client" || value == "off") {
+              ctx.hdr = value;
+            } else {
+              BOOST_LOG(warning) << "Unknown hdr '" << value << "' for app " << name << "; using client.";
+            }
+          }
           ctx.isolation_method = app_node.value("isolation-method", "default");
           if (ctx.isolation_method != "default" &&
               ctx.isolation_method != "gamescope" &&

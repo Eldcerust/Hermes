@@ -123,6 +123,8 @@ namespace proc {
     /// Signal Dolby Vision Game content for this application.
     bool dolby_vision_game {false};
     bool game_hdr_mapping {false};
+    /// client: HDR when the client asks for it. off: always SDR.
+    std::string hdr {"client"};
     // default: follow the global isolation_method when a virtual display is requested.
     // gamescope/kwin_virtual: always run in that isolated session.
     std::string isolation_method;
@@ -197,6 +199,26 @@ namespace proc {
   /** A phrase for the log: "forced by the app", "the client's choice", ... */
   std::string_view describe(virtual_display_source_e source);
 
+  /**
+   * Turn HDR off for a launch or resume of an app whose `hdr` setting is off,
+   * whatever the client asked for.
+   */
+  void apply_hdr_setting(const ctx_t &app, rtsp_stream::launch_session_t &launch_session);
+
+  /// Variables an app's launch changed, and the value of each before, if it had one.
+  using environment_changes_t = std::vector<std::pair<std::string, std::optional<std::string>>>;
+
+  /**
+   * The environment an isolated app starts from: the host's without what the
+   * shared app's launch changed for that app only. Its frame limit and its HDR
+   * setting are not the isolated app's.
+   */
+  boost::process::v1::environment isolated_app_environment(
+    boost::process::v1::environment env,
+    const environment_changes_t &shared_frame_limit,
+    const environment_changes_t &shared_hdr
+  );
+
   /** Who decided a launch's resolution scale. */
   enum class scale_factor_source_e {
     app_forced,   ///< The app forces its scale on every client.
@@ -222,6 +244,25 @@ namespace proc {
   );
 
   std::string_view describe(scale_factor_source_e source);
+
+  struct virtual_display_mode_t {
+    uint32_t width;
+    uint32_t height;
+    int fps;  ///< In mHz.
+  };
+
+  /**
+   * @p fps (in mHz) doubled, but only up to @p max_hz and never below @p fps.
+   * A @p max_hz of 0 is no limit.
+   */
+  int doubled_refresh_rate(int fps, uint32_t max_hz);
+
+  /**
+   * The mode a client's virtual display gets: the size it asked for with the
+   * resolution scale applied, and its frame rate, doubled when the host is set
+   * to. Launch and resume must agree on it, or a reconnect changes the display.
+   */
+  virtual_display_mode_t virtual_display_mode(const ctx_t &app, const rtsp_stream::launch_session_t &launch_session);
 
   /**
    * Resolve a launch to the host session or an independent private session.
@@ -381,6 +422,20 @@ namespace proc {
     std::string get_app_image(int app_id);
     std::string get_last_run_app_name();
     std::string get_running_app_uuid();
+
+    /// What a resume of an app that is already running finds.
+    struct running_app_t {
+      bool isolated;  ///< In a session of its own, not on the host's desktop.
+      bool virtual_display;  ///< On a virtual display Hermes made for it on the desktop.
+      bool sdr_desktop;  ///< On a private desktop that has no HDR.
+      bool started_in_sdr;  ///< Its programs were started with HDR turned off.
+    };
+
+    /// The app's state when it is running and this client can resume it.
+    std::optional<running_app_t> running_app(const std::string &app_id, const std::string &client_uuid);
+
+    /// virtual_display_mode() for a client that resumes the running app.
+    virtual_display_mode_t resumed_display_mode(const rtsp_stream::launch_session_t &launch_session) const;
     boost::process::v1::environment get_env();
     void resume();
     void pause();
@@ -403,6 +458,10 @@ namespace proc {
     bool placebo {};
     /// What the frame limit replaced in _env: each variable and its value before, if it had one.
     std::vector<std::pair<std::string, std::optional<std::string>>> _frame_limit_restore;
+    /// The running app was started with HDR turned off.
+    bool _started_in_sdr {};
+    /// The same as _frame_limit_restore for the variables that turn HDR on or off in the app.
+    std::vector<std::pair<std::string, std::optional<std::string>>> _hdr_restore;
     /// The app shut down the desktop's Steam to start its own; start it again when the app ends.
     bool _reopen_desktop_steam {};
     bool _desktop_steam_flatpak {};

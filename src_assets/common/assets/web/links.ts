@@ -1,6 +1,7 @@
 export const hermesWebsite = 'https://open-pantheon.github.io/Hermes/'
 export const hermesDocs = {
   gettingStarted: `${hermesWebsite}getting_started/`,
+  updating: `${hermesWebsite}getting_started/#updating`,
   prelogin: `${hermesWebsite}getting_started/#before-anyone-logs-in-experimental`,
   serverCommands: `${hermesWebsite}configuration/#server_cmd`,
   troubleshooting: `${hermesWebsite}troubleshooting/`,

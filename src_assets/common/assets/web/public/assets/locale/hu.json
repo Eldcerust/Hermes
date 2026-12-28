@@ -252,7 +252,7 @@
     "max_bitrate": "Maximális bitráta",
     "max_bitrate_desc": "A maximális bitráta (Kbps-ban), amellyel a Hermes kódolni fogja a streamet. Ha 0-ra van állítva, mindig a streamelő kliens által kért bitrátát fogja használni.",
     "minimum_fps_target": "Minimális FPS cél",
-    "minimum_fps_target_desc": "A legalacsonyabb effektív FPS, amelyet egy stream elérhet. A 0 értéket a folyam FPS-értékének nagyjából felének tekintjük. A 20-as beállítás ajánlott, ha 24 vagy 30fps sebességű tartalmat streamel.",
+    "minimum_fps_target_desc": "A legalacsonyabb effektív FPS, amelyet egy stream elérhet. A 0 értéket a folyam FPS-értékének nagyjából ötödének tekintjük. A 20-as beállítás ajánlott, ha 24 vagy 30fps sebességű tartalmat streamel.",
     "min_log_level": "Napló szint",
     "min_log_level_0": "Bővebben",
     "min_log_level_1": "Debug",

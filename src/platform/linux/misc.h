@@ -5,6 +5,7 @@
 #pragma once
 
 // standard includes
+#include <string>
 #include <unistd.h>
 #include <vector>
 
@@ -45,6 +46,21 @@ namespace platf {
    * @return An owned file descriptor, or -1 with errno set.
    */
   int open_drm_node(const char *path, int flags);
+
+  /**
+   * @brief The file a restart must run, from what /proc/self/exe links to.
+   * @details A package update replaces the file Hermes was started from, and
+   * the kernel then appends " (deleted)" to the link. The path before that is
+   * where the new version is.
+   */
+  std::string restart_executable(std::string exe_link);
+
+  /**
+   * @brief Replace this process by @p executable, with the arguments Hermes
+   *        was started with. Ends the process with a failure status if the
+   *        file cannot be run, so that systemd starts the service again.
+   */
+  [[noreturn]] void exec_or_fail(const std::string &executable);
 
   /**
    * @brief Open the render node of the best GPU to encode a stream on.

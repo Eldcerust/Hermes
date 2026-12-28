@@ -42,6 +42,49 @@ follow the [mcpp interop instructions](modularization/mcpp-migration.md#build-an
 The [Rust workspace guide](../rust/README.md) covers Cargo, code checks, and
 browser-targeted WebAssembly.
 
+### Experimental Hestia WebTransport
+
+The Linux host's optional WebTransport feature links the Hestia Rust adapter.
+From a Hestia checkout containing the current browser WebTransport ABI,
+build the archive using the transport crate's lockfile.
+
+~~~bash
+hestia_src="$(realpath /path/to/Hestia)"
+cargo rustc --locked --release \
+  --manifest-path "$hestia_src/crates/hestia-webtransport/Cargo.toml" \
+  --features hermes-abi --lib --crate-type staticlib
+~~~
+
+Add `browser-websocket` to Cargo's feature list to build the experimental
+[WebSocket fallback](configuration.md#hestia_browser_websocket_url).
+
+From Hermes, use the local toolchain from the standard build. If Cargo uses a
+custom target directory, point the archive variable at that directory's
+release archive.
+
+~~~bash
+MCPP_HOME="$PWD/.mcpp/local-home" MCPP_TOOLCHAIN="path:$PWD/.toolchain" \
+  HERMES_MCPP_WEBTRANSPORT_ARCHIVE="$hestia_src/crates/hestia-webtransport/target/release/libhestia_webtransport.a" \
+  HERMES_MCPP_WEBTRANSPORT_HEADERS="$hestia_src/crates/hestia-webtransport/include" \
+  mcpp build --offline --release -p hermes-host --features web-assets,webtransport
+~~~
+
+The Arch CI test job builds the pinned Hestia adapter with the WebSocket
+fallback enabled and links a Hermes executable when transport source or build
+inputs change. It checks the resulting executable with `hermes --version`.
+
+Set [hestia_webtransport_port](configuration.md#hestia_webtransport_port)
+to enable the listener at runtime. The host advertises the port over paired
+HTTPS after binding UDP successfully.
+
+A paired client can opt in to the experimental media mirror by adding
+`hestiaWebTransportMedia=1` to its authenticated launch or resume request.
+After the normal permission and launch checks, Hermes may return
+`hestiaWebTransportPort` and `hestiaWebTransportTicket`. The launch owner can
+claim the one-time ticket over WebTransport before starting RTSP. The RTSP
+session still sends GameStream audio and video. A failed offer or closed
+WebTransport source leaves the GameStream launch available.
+
 ## Packages
 
 The [Linux package staging instructions](modularization/mcpp-migration.md#stage-a-fedora-package-payload)

@@ -12,6 +12,7 @@
 #include <fstream>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <unordered_map>
 #include <utility>
@@ -28,6 +29,7 @@
 #include "config.h"
 #include "device_name.h"
 #include "display_device.h"
+#include "entry_handler.h"
 #include "file_handler.h"
 #include "globals.h"
 #include "http_listener.h"
@@ -46,6 +48,10 @@
 #include "uuid.h"
 #include "video.h"
 #include "zwpad.h"
+#ifdef HERMES_BUILD_WEBTRANSPORT
+  #include "browser_webtransport_listener.h"
+  #include "webtransport_listener.h"
+#endif
 
 
 using namespace std::literals;
@@ -97,7 +103,7 @@ namespace nvhttp {
     }
   }  // namespace
 
-  nlohmann::json describe_applied_settings(const std::string &app_id, bool virtual_display, int scale_factor) {
+  nlohmann::json describe_applied_settings(const std::string &app_id, bool virtual_display, int scale_factor, bool hdr) {
     const auto apps = proc::proc.get_apps();
     const auto app = std::find_if(apps.begin(), apps.end(), [&](const proc::ctx_t &candidate) {
       return candidate.id == app_id;
@@ -116,8 +122,11 @@ namespace nvhttp {
     bool display_effective = display.use;
     std::string display_source = source_name(display.source);
     // An isolated app runs on a display of its own whatever was asked.
-    if (proc::resolve_session_route(*app, experimental_isolated_sessions_enabled(), display.use,
-                                    config::video.isolation_method) != proc::session_route_e::shared) {
+    const auto route = proc::resolve_session_route(*app, experimental_isolated_sessions_enabled(), display.use,
+                                                   config::video.isolation_method);
+    const bool sdr_desktop = route == proc::session_route_e::isolated_desktop &&
+                             !(config::video.hermes_kms_detached_drm && config::video.hermes_kms_session_compositor == "plasma");
+    if (route != proc::session_route_e::shared) {
       display_effective = true;
       display_source = "isolated_session";
     }
@@ -133,6 +142,11 @@ namespace nvhttp {
         {"requested", scale_factor},
         {"effective", scale.percent},
         {"source", source_name(scale.source)},
+      }},
+      {"hdr", {
+        {"requested", hdr},
+        {"effective", hdr && app->hdr != "off" && !sdr_desktop},
+        {"source", app->hdr == "off" ? "app_forced" : sdr_desktop ? "private_desktop" : "client"},
       }},
     };
   }
@@ -170,6 +184,21 @@ namespace nvhttp {
           // To respond with an error message, a connection must be established
           return 1;
         });
+
+        // A server that asks for client certificates needs a session id context.
+        // Without one, OpenSSL 3 still hands out sessions but ends the connection
+        // of a client that resumes one, instead of doing a full handshake.
+        // A resumed session keeps the certificate of its first handshake, and
+        // accept() runs verify() on every connection, resumed or not.
+        static const unsigned char session_id_context[] = "hermes-nvhttp";
+        SSL_CTX_set_session_id_context(
+          context.native_handle(),
+          session_id_context,
+          sizeof(session_id_context) - 1
+        );
+        // Resume with tickets only. The client keeps those, so this server stores
+        // nothing for a client after its connection ends.
+        SSL_CTX_set_session_cache_mode(context.native_handle(), SSL_SESS_CACHE_OFF);
       }
     }
 
@@ -760,6 +789,12 @@ namespace nvhttp {
     return true;
   }
 
+  /// The frame rate of a display mode in thousandths, from "60", "59.94" or "59940".
+  static int parse_mode_fps(const std::string &text) {
+    const auto fps = atof(text.c_str());
+    return (int) (fps < 1000 ? fps * 1000 : fps);
+  }
+
   std::shared_ptr<rtsp_stream::launch_session_t> make_launch_session(bool host_audio, bool input_only, const args_t &args, const crypto::named_cert_t* named_cert_p) {
     auto launch_session = std::make_shared<rtsp_stream::launch_session_t>();
 
@@ -815,11 +850,7 @@ namespace nvhttp {
         launch_session->height = atoi(segment.c_str());
       }
       if (x == 2) {
-        auto fps = atof(segment.c_str());
-        if (fps < 1000) {
-          fps *= 1000;
-        };
-        launch_session->fps = (int)fps;
+        launch_session->fps = parse_mode_fps(segment);
         break;
       }
       x++;
@@ -830,6 +861,17 @@ namespace nvhttp {
       launch_session->width = 1920;
       launch_session->height = 1080;
       launch_session->fps = 60000; // 60fps * 1000 denominator
+    } else if (launch_session->fps <= 0) {
+      // "1920x1080" also ends with x == 2, but leaves the frame rate unset.
+      // An override without one keeps the rate the client asked for.
+      const auto client_mode = get_arg(args, "mode", "");
+      if (const auto last = client_mode.rfind('x'); last != std::string::npos && client_mode.find('x') != last) {
+        launch_session->fps = parse_mode_fps(client_mode.substr(last + 1));
+      }
+      if (launch_session->fps <= 0) {
+        launch_session->fps = 60000;
+      }
+      BOOST_LOG(warning) << "The display mode has no valid frame rate, using "sv << launch_session->fps / 1000.0 << " fps"sv;
     }
 
     launch_session->device_name = named_cert_p->name.empty() ? "HermesDisplay"s : named_cert_p->name;
@@ -841,6 +883,7 @@ namespace nvhttp {
     launch_session->gcmap = util::from_view(get_arg(args, "gcmap", "0"));
     launch_session->enable_hdr = util::from_view(get_arg(args, "hdrMode", "0"));
     launch_session->prefer_vulkan_video = config::video.encoder.empty() && get_arg(args, "preferVulkanVideo", "0") == "1";
+    launch_session->strict_gpu_only = get_arg(args, "strictGpuOnly", "0") == "1";
     launch_session->virtual_display = util::from_view(get_arg(args, "virtualDisplay", "0")) || named_cert_p->always_use_virtual_display;
     launch_session->scale_factor = util::from_view(get_arg(args, "scaleFactor", "100"));
     if (args.find("scaleFactor") != args.end()) {
@@ -1486,6 +1529,29 @@ namespace nvhttp {
     return codec_mode_flags;
   }
 
+  // Called only from successful reads behind the paired-client handlers.
+  static void write_paired_read(const resp_https_t &response, const req_https_t &request,
+                                std::string_view body, SimpleWeb::CaseInsensitiveMultimap headers = {}) {
+    const auto &fields = request->header;
+    const auto agent = fields.find("User-Agent");
+    const bool hestia_http11 = request->http_version == "1.1" &&
+                               agent != fields.end() && fields.count("User-Agent") == 1 &&
+                               agent->second.starts_with("hestia-rs/");
+    if (hestia_http11) {
+      // Advertise on the first read even when the client is closing this connection.
+      headers.emplace("X-Hestia-Read-Keep-Alive", "1");
+    }
+    const auto connection = fields.find("Connection");
+    const bool keep_alive = hestia_http11 && connection != fields.end() && fields.count("Connection") == 1 &&
+                            SimpleWeb::case_insensitive_equal(connection->second, "keep-alive");
+    if (keep_alive) {
+      headers.emplace("Connection", "keep-alive");
+    }
+    response->write(body, headers);
+    // Setting this before write() suppresses Simple-Web-Server's Content-Length.
+    response->close_connection_after_response = !keep_alive;
+  }
+
   template<class T>
   void serverinfo(std::shared_ptr<typename SimpleWeb::ServerBase<T>::Response> response, std::shared_ptr<typename SimpleWeb::ServerBase<T>::Request> request) {
     print_req<T>(request);
@@ -1542,6 +1608,9 @@ namespace nvhttp {
       tree.put("root.VirtualDisplayCapable", true);
       tree.put("root.HermesHevcHdr10Plus", std::string {video::hevc_hdr10plus_status()});
       tree.put("root.HermesAv1Hdr10Plus", std::string {video::av1_hdr10plus_status()});
+      if (video::pyrowave_ten_bit_available()) {
+        tree.put("root.HermesPyroWaveHdr10", "1");
+      }
       if (!!(named_cert_p->perm & PERM::_all_actions)) {
         tree.put("root.VirtualDisplayDriverReady", proc::vDisplayDriverStatus == VDISPLAY::DRIVER_STATUS::OK);
       } else {
@@ -1601,8 +1670,12 @@ namespace nvhttp {
     std::ostringstream data;
 
     pt::write_xml(data, tree);
-    response->write(data.str());
-    response->close_connection_after_response = true;
+    if constexpr (std::is_same_v<SunshineHTTPS, T>) {
+      write_paired_read(response, request, data.str());
+    } else {
+      response->write(data.str());
+      response->close_connection_after_response = true;
+    }
   }
 
   nlohmann::json get_all_clients() {
@@ -1666,12 +1739,17 @@ namespace nvhttp {
 
     pt::ptree tree;
 
+    bool listed_apps = false;
     auto g = util::fail_guard([&]() {
       std::ostringstream data;
 
       pt::write_xml(data, tree);
-      response->write(data.str());
-      response->close_connection_after_response = true;
+      if (listed_apps) {
+        write_paired_read(response, request, data.str());
+      } else {
+        response->write(data.str());
+        response->close_connection_after_response = true;
+      }
     });
 
     auto &apps = tree.add_child("root", pt::ptree {});
@@ -1722,7 +1800,7 @@ namespace nvhttp {
 
         pt::ptree app_node;
 
-        app_node.put("IsHdrSupported"s, video::active_hevc_mode == 3 ? 1 : 0);
+        app_node.put("IsHdrSupported"s, video::active_hevc_mode == 3 && app.hdr != "off" ? 1 : 0);
         app_node.put("AppTitle"s, app_name);
         app_node.put("UUID", app.uuid);
         app_node.put("IDX", app.idx);
@@ -1730,6 +1808,7 @@ namespace nvhttp {
 
         apps.push_back(std::make_pair("App", std::move(app_node)));
       }
+      listed_apps = true;
     } else {
       BOOST_LOG(debug) << "Permission ListApp denied for [" << named_cert_p->name << "] (" << (uint32_t)named_cert_p->perm << ")";
 
@@ -1775,6 +1854,49 @@ namespace nvhttp {
     }
     return readiness;
   }
+
+#ifdef HERMES_BUILD_WEBTRANSPORT
+  static void prepare_webtransport_media(rtsp_stream::launch_session_t &session, const args_t &args, const req_https_t &request) {
+    if (session.input_only) {
+      return;
+    }
+    const auto browser = args.find("hestiaBrowserWebTransportKey");
+    const bool native = get_arg(args, "hestiaWebTransportMedia", "0") == "1";
+    try {
+      if (browser == args.end()) {
+        if (native) {
+          session.media_offer = webtransport::prepare_media(session.paired_client, request->remote_endpoint().address());
+        }
+        return;
+      }
+      if (!native && args.count("hestiaBrowserWebTransportKey") == 1 && browser->second.size() == 130) {
+        session.media_offer = webtransport::prepare_browser_media(browser->second);
+        if (session.media_offer && config::input.controller && (session.perm & crypto::PERM::input_controller) != crypto::PERM {} &&
+            args.count("hestiaBrowserWebTransportInput") == 1 && get_arg(args, "hestiaBrowserWebTransportInput", "0") == "1") {
+          session.media_offer->enable_gamepad();
+        }
+      }
+    } catch (const std::bad_alloc &) {
+      BOOST_LOG(warning) << "Could not allocate the optional Hestia WebTransport media offer";
+    }
+  }
+
+  static void write_webtransport_media_offer(pt::ptree &tree, const std::shared_ptr<webtransport::media_offer_t> &offer) {
+    if (offer) {
+      if (offer->browser_certificate_sha256().empty()) {
+        tree.put("root.hestiaWebTransportPort", offer->port());
+        tree.put("root.hestiaWebTransportTicket", offer->ticket());
+      } else {
+        tree.put("root.hestiaBrowserWebTransportPort", offer->port());
+        tree.put("root.hestiaBrowserWebTransportTicket", offer->ticket());
+        tree.put("root.hestiaBrowserWebTransportCertificateSha256", offer->browser_certificate_sha256());
+        if (!offer->browser_websocket_url().empty()) {
+          tree.put("root.hestiaBrowserWebSocketUrl", offer->browser_websocket_url());
+        }
+      }
+    }
+  }
+#endif
 
   void launch(bool &host_audio, resp_https_t response, req_https_t request) {
     std::lock_guard encoder_launch_lock {encoder_launch_mutex};
@@ -1942,6 +2064,9 @@ namespace nvhttp {
                       << ": " << launch_session->width << 'x' << launch_session->height
                       << '@' << hestia_prepare->fps << "Hz virtual_display=" << launch_session->virtual_display
                       << " launch_mode=" << launch_session->launch_mode;
+    }
+    if (requested_app) {
+      proc::apply_hdr_setting(*requested_app, *launch_session);
     }
 
     auto session_route = proc::session_route_e::shared;
@@ -2145,13 +2270,13 @@ namespace nvhttp {
 
     if (!is_input_only &&
         !isolated_launch &&
-        config::video.virtual_display_backend == "hermes_kms" &&
+        VDISPLAY::sharedMultiOutputBackendSelected() &&
         config::video.hermes_kms_multi_output &&
         (proc::proc.virtual_display || launch_session->virtual_display || config::video.headless_mode) &&
         !launch_session->session_scoped_virtual_display) {
       if (const int result = proc::proc.prepare_session_virtual_display(launch_session); result != 0) {
         tree.put("root.<xmlattr>.status_code", result);
-        tree.put("root.<xmlattr>.status_message", "No independent Hermes-KMS output is available for this client.");
+        tree.put("root.<xmlattr>.status_message", "No separate virtual display is available for this client.");
         tree.put("root.gamesession", 0);
         return;
       }
@@ -2164,6 +2289,7 @@ namespace nvhttp {
       stream.display_name = launch_session->display_name;
       stream.kwin_wayland_socket = launch_session->kwin_wayland_socket;
       stream.kwin_pipewire_socket = launch_session->kwin_pipewire_socket;
+      stream.strict_gpu_only = launch_session->strict_gpu_only;
       // The preflight must know that the client asked for HDR; an HDR output
       // cannot be validated by trying to capture it as an SDR-only stream.
       stream.dynamicRange = launch_session->enable_hdr ? 1 : 0;
@@ -2175,7 +2301,8 @@ namespace nvhttp {
       std::string failure;
       const auto readiness = check_preferred_capture(stream, named_cert_p->uuid, launch_session->prefer_vulkan_video, failure);
       if (readiness != video::capture_readiness_status_e::ready) {
-        if (config::video.ignore_encoder_probe_failure) {
+        // Strict GPU-only is the client's own request: never waived.
+        if (config::video.ignore_encoder_probe_failure && !launch_session->strict_gpu_only) {
           // The same escape hatch the encoder probe honours.
           BOOST_LOG(warning) << "Capture readiness: " << failure << "; continuing due to user configuration."sv;
         } else {
@@ -2214,6 +2341,9 @@ namespace nvhttp {
       video::forget_capture_readiness(named_cert_p->uuid);
     }
 
+#ifdef HERMES_BUILD_WEBTRANSPORT
+    prepare_webtransport_media(*launch_session, args, request);
+#endif
     if (!rtsp_stream::launch_session_raise(launch_session)) {
       tree.put("root.<xmlattr>.status_code", 503);
       tree.put("root.<xmlattr>.status_message", "Another client is still completing its RTSP handshake. Please retry.");
@@ -2223,6 +2353,9 @@ namespace nvhttp {
 
     tree.put("root.<xmlattr>.status_code", 200);
     tree.put("root.ServerCodecModeSupport", server_codec_mode_flags());
+#ifdef HERMES_BUILD_WEBTRANSPORT
+    write_webtransport_media_offer(tree, launch_session->media_offer);
+#endif
     tree.put(
       "root.sessionUrl0",
       std::format(
@@ -2233,6 +2366,11 @@ namespace nvhttp {
       )
     );
     tree.put("root.gamesession", 1);
+    // Tells the client this host enforces its strict GPU-only request; an
+    // older host that ignores the request never says so.
+    if (launch_session->strict_gpu_only) {
+      tree.put("root.strictGpuOnly", 1);
+    }
   }
 
   void resume(bool &host_audio, resp_https_t response, req_https_t request) {
@@ -2310,11 +2448,17 @@ namespace nvhttp {
       host_audio = util::from_view(get_arg(args, "localAudioPlayMode"));
     }
     auto launch_session = make_launch_session(host_audio, false, args, named_cert_p);
+    if (!launch_session->client_scale_factor) {
+      launch_session->client_scale_factor = prepared_scale_factor(named_cert_p->uuid);
+    }
     launch_session->paired_client = request_client(request->userp);
     const auto &apps = proc::proc.get_apps();
     const auto current_app = std::ranges::find(apps, std::to_string(current_appid), &proc::ctx_t::id);
     launch_session->dolby_vision_game = current_app != apps.end() && current_app->dolby_vision_game;
     launch_session->game_hdr_mapping = current_app != apps.end() && current_app->game_hdr_mapping;
+    if (!isolated_resume && current_app != apps.end()) {
+      proc::apply_hdr_setting(*current_app, *launch_session);
+    }
 
     if ((!isolated_resume && !proc::proc.allow_client_commands) ||
         !named_cert_p->allow_client_commands) {
@@ -2356,10 +2500,10 @@ namespace nvhttp {
       // own mode. Without this, the first client's geometry outlives it: A
       // streams at 1440p and disconnects, B resumes the same app at 1080p and
       // gets A's mode.
-      int target_fps = launch_session->fps ? launch_session->fps : 60000;
-      if (target_fps < 1000) {
-        target_fps *= 1000;
-      }
+      // The scale and the doubled refresh rate that launch applies belong to
+      // that mode, but not in launch_session: a display for this client alone
+      // is scaled from it below.
+      const auto display_mode = proc::proc.resumed_display_mode(*launch_session);
       if (launch_session->width > 0 && launch_session->height > 0) {
         // No activateVirtualDisplayOutput() here, unlike the launch path in
         // process.cpp: reaching this branch requires a running app that still
@@ -2370,16 +2514,16 @@ namespace nvhttp {
         // stalls; on failure the stream simply keeps the display's active mode.
         const int change_result = VDISPLAY::changeDisplaySettings(
           proc::proc.display_name.c_str(),
-          launch_session->width,
-          launch_session->height,
-          target_fps,
+          display_mode.width,
+          display_mode.height,
+          display_mode.fps,
           1500
         );
         if (change_result != 0) {
           // Capture re-reads the active scanout geometry on init, so the
           // encoders below follow the display's real mode, not the request.
           BOOST_LOG(warning) << "Virtual display did not reach "sv
-                             << launch_session->width << 'x' << launch_session->height
+                             << display_mode.width << 'x' << display_mode.height
                              << "; streaming the display's active mode instead."sv;
         }
       }
@@ -2411,14 +2555,14 @@ namespace nvhttp {
       return;
     }
 
-    if (config::video.virtual_display_backend == "hermes_kms" &&
+    if (VDISPLAY::sharedMultiOutputBackendSelected() &&
         !isolated_resume &&
         config::video.hermes_kms_multi_output &&
         (proc::proc.virtual_display || launch_session->virtual_display || config::video.headless_mode)) {
       if (const int result = proc::proc.prepare_session_virtual_display(launch_session); result != 0) {
         tree.put("root.resume", 0);
         tree.put("root.<xmlattr>.status_code", result);
-        tree.put("root.<xmlattr>.status_message", "No independent Hermes-KMS output is available for this client.");
+        tree.put("root.<xmlattr>.status_message", "No separate virtual display is available for this client.");
         return;
       }
     }
@@ -2437,7 +2581,7 @@ namespace nvhttp {
       return;
     }
 
-    if ((launch_session->prefer_vulkan_video || config::video.encoder == "vulkan") &&
+    if ((launch_session->prefer_vulkan_video || config::video.encoder == "vulkan" || launch_session->strict_gpu_only) &&
         !launch_session->input_only && rtsp_stream::session_count() == 0) {
       video::config_t stream {};
       stream.width = launch_session->width;
@@ -2445,11 +2589,13 @@ namespace nvhttp {
       stream.display_name = launch_session->display_name;
       stream.kwin_wayland_socket = launch_session->kwin_wayland_socket;
       stream.kwin_pipewire_socket = launch_session->kwin_pipewire_socket;
+      stream.strict_gpu_only = launch_session->strict_gpu_only;
       stream.dynamicRange = launch_session->enable_hdr ? 1 : 0;
       stream.framerate = launch_session->fps / 1000;
       std::string failure;
       const auto readiness = check_preferred_capture(stream, named_cert_p->uuid, launch_session->prefer_vulkan_video, failure);
-      if (readiness != video::capture_readiness_status_e::ready && !config::video.ignore_encoder_probe_failure) {
+      if (readiness != video::capture_readiness_status_e::ready &&
+          (!config::video.ignore_encoder_probe_failure || launch_session->strict_gpu_only)) {
         if (launch_session->session_virtual_display_cleanup_pending) {
           VDISPLAY::removeVirtualDisplay(launch_session->display_guid);
         }
@@ -2463,6 +2609,9 @@ namespace nvhttp {
       }
     }
 
+#ifdef HERMES_BUILD_WEBTRANSPORT
+    prepare_webtransport_media(*launch_session, args, request);
+#endif
     if (!rtsp_stream::launch_session_raise(launch_session)) {
       tree.put("root.resume", 0);
       tree.put("root.<xmlattr>.status_code", 503);
@@ -2472,6 +2621,9 @@ namespace nvhttp {
 
     tree.put("root.<xmlattr>.status_code", 200);
     tree.put("root.ServerCodecModeSupport", server_codec_mode_flags());
+#ifdef HERMES_BUILD_WEBTRANSPORT
+    write_webtransport_media_offer(tree, launch_session->media_offer);
+#endif
     tree.put(
       "root.sessionUrl0",
       std::format(
@@ -2482,6 +2634,9 @@ namespace nvhttp {
       )
     );
     tree.put("root.resume", 1);
+    if (launch_session->strict_gpu_only) {
+      tree.put("root.strictGpuOnly", 1);
+    }
 
 #if defined HERMES_TRAY && HERMES_TRAY >= 1
     system_tray::update_tray_client_connected(named_cert_p->name);
@@ -2562,18 +2717,13 @@ namespace nvhttp {
     auto asset = read_app_asset(app_image);
     fg.disable();
 
-    // Keep this after write(): Simple-Web-Server omits Content-Length once the flag is set.
-    auto close_connection = util::fail_guard([&response]() {
-      response->close_connection_after_response = true;
-    });
-
     if (asset.status != SimpleWeb::StatusCode::success_ok) {
       BOOST_LOG(warning) << "Couldn't serve app image ["sv << app_image << "]: "sv << SimpleWeb::status_code(asset.status);
       response->write(asset.status);
+      response->close_connection_after_response = true;
       return;
     }
-
-    response->write(asset.status, asset.image, {{"Content-Type", "image/png"}});
+    write_paired_read(response, request, asset.image, {{"Content-Type", "image/png"}});
   }
 
   app_asset_t read_app_asset(const std::string &path) {
@@ -2747,6 +2897,15 @@ namespace nvhttp {
     return prepare;
   }
 
+  std::optional<int> prepared_scale_factor(const std::string &client_uuid) {
+    std::lock_guard lock(pending_hestia_session_prepares_mutex);
+    const auto it = pending_hestia_session_prepares.find(client_uuid);
+    if (it == pending_hestia_session_prepares.end() || it->second.expires_at < std::chrono::steady_clock::now()) {
+      return std::nullopt;
+    }
+    return static_cast<int>(it->second.prepare.scale_factor);
+  }
+
   void clear_hestia_session_prepare(const std::string &client_uuid) {
     std::lock_guard lock(pending_hestia_session_prepares_mutex);
     pending_hestia_session_prepares.erase(client_uuid);
@@ -2857,6 +3016,7 @@ namespace nvhttp {
 
         BOOST_LOG(fatal) << "Couldn't start http server on ports ["sv << port_http << ", "sv << port_https << "]: "sv << err.what();
         BOOST_LOG(fatal) << "Another host is most likely already bound to them. Hermes, Apollo and Sunshine all use these ports, so only one of them can run at a time."sv;
+        lifetime::mark_failed();
         shutdown_event->raise(true);
         return;
       }
@@ -2864,10 +3024,54 @@ namespace nvhttp {
     std::thread ssl {accept_and_run, &https_server};
     std::thread tcp {accept_and_run, &http_server};
 
+#ifdef HERMES_BUILD_WEBTRANSPORT
+    webtransport::listener_t webtransport_listener {
+      net::af_to_any_address_string(address_family).data(),
+      static_cast<std::uint16_t>(config::nvhttp.webtransport_port), cert, pkey
+    };
+    if (const auto port = webtransport_listener.port()) {
+      BOOST_LOG(info) << "Hestia WebTransport status listening on UDP " << port;
+    } else if (config::nvhttp.webtransport_port != 0) {
+      BOOST_LOG(warning) << "Could not start Hestia WebTransport on UDP " << config::nvhttp.webtransport_port
+                         << " (status " << webtransport_listener.status() << ')';
+    }
+    webtransport::browser_listener_t browser_listener {
+      net::af_to_any_address_string(address_family),
+      static_cast<std::uint16_t>(config::nvhttp.browser_webtransport_port),
+      config::nvhttp.browser_webtransport_origin, config::nvhttp.browser_webtransport_keys,
+      net::from_enum_string(config::nvhttp.origin_web_ui_allowed),
+      {config::nvhttp.browser_websocket_url, config::nvhttp.browser_websocket_certificate, config::nvhttp.browser_websocket_private_key}
+    };
+    browser_listener.refresh();
+    if (const auto port = browser_listener.port()) {
+      BOOST_LOG(info) << "Hestia browser WebTransport status listening on UDP " << port;
+      if (!config::nvhttp.browser_websocket_url.empty()) {
+        if (const auto endpoint = webtransport::advertised_browser_endpoint(); endpoint && !endpoint->websocket_url.empty()) {
+          BOOST_LOG(info) << "Hestia browser WebSocket fallback is available";
+        } else {
+          BOOST_LOG(warning) << "Hestia browser WebSocket fallback could not start (status " << browser_listener.websocket_status() << ')';
+        }
+      }
+    } else if (config::nvhttp.browser_webtransport_port != 0) {
+      BOOST_LOG(warning) << "Could not start Hestia browser WebTransport on UDP " << config::nvhttp.browser_webtransport_port
+                         << " (status " << browser_listener.status() << ')';
+    }
+#else
+    if (config::nvhttp.webtransport_port != 0) {
+      BOOST_LOG(warning) << "hestia_webtransport_port requires a Hermes build with WebTransport enabled";
+    }
+    if (config::nvhttp.browser_webtransport_port != 0 || !config::nvhttp.browser_websocket_url.empty()) {
+      BOOST_LOG(warning) << "Hestia browser transport requires a Hermes build with WebTransport enabled";
+    }
+#endif
+
     // Wait for any event. Meanwhile, keep retrying a save that failed, so a
     // revocation it held reaches the state file once the file is writable again.
     while (!shutdown_event->view(30s)) {
       retry_pending_state_save();
+#ifdef HERMES_BUILD_WEBTRANSPORT
+      browser_listener.refresh();
+#endif
     }
 
     {
@@ -2876,6 +3080,10 @@ namespace nvhttp {
       map_id_sess.clear();
     }
 
+#ifdef HERMES_BUILD_WEBTRANSPORT
+    browser_listener.stop();
+    webtransport_listener.stop();
+#endif
     https_server.stop();
     http_server.stop();
 

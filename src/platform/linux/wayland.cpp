@@ -14,6 +14,8 @@
 #include <cstring>
 #include <map>
 #include <memory>
+#include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <utility>
@@ -94,6 +96,89 @@ namespace wl {
       (int) std::lround(envelope.width * s_x),
       (int) std::lround(envelope.height * s_y),
     };
+  }
+
+  std::vector<output_rect_t> output_rects(const std::vector<std::unique_ptr<monitor_t>> &monitors) {
+    std::vector<output_rect_t> rects;
+    rects.reserve(monitors.size());
+    for (const auto &monitor : monitors) {
+      if (monitor->removed) {
+        continue;
+      }
+      const auto &viewport = monitor->viewport;
+      const int width = monitor->logical_width > 0 ? monitor->logical_width : viewport.width;
+      const int height = monitor->logical_height > 0 ? monitor->logical_height : viewport.height;
+      rects.push_back({viewport.offset_x, viewport.offset_y, width, height});
+    }
+    return rects;
+  }
+
+  std::vector<monitor_layout_t> layout_signature(const std::vector<std::unique_ptr<monitor_t>> &monitors) {
+    std::vector<monitor_layout_t> layout;
+    layout.reserve(monitors.size());
+    for (const auto &monitor : monitors) {
+      if (monitor->removed) {
+        continue;
+      }
+      layout.push_back({
+        monitor.get(),
+        monitor->viewport.offset_x,
+        monitor->viewport.offset_y,
+        monitor->logical_width,
+        monitor->logical_height,
+        monitor->viewport.width,
+        monitor->viewport.height,
+      });
+    }
+    return layout;
+  }
+
+  std::vector<int> number_outputs(std::map<std::string, int> &known, const std::vector<std::string> &names) {
+    std::vector<int> numbers(names.size(), -1);
+    std::set<int> taken;
+    std::set<std::string> seen;
+
+    // Outputs seen before go first, so that a new one cannot take their number.
+    for (std::size_t i = 0; i < names.size(); ++i) {
+      const auto it = known.find(names[i]);
+      if (it != known.end() && seen.insert(names[i]).second && taken.insert(it->second).second) {
+        numbers[i] = it->second;
+      }
+    }
+
+    int next = 0;
+    for (std::size_t i = 0; i < names.size(); ++i) {
+      if (numbers[i] >= 0) {
+        continue;
+      }
+      while (!taken.insert(next).second) {
+        ++next;
+      }
+      numbers[i] = next;
+      // An unnamed output, or a second one of the same name, cannot be recognised later.
+      if (!names[i].empty() && seen.insert(names[i]).second) {
+        // The number belongs to this output from now on, not to an absent one.
+        std::erase_if(known, [next](const auto &entry) {
+          return entry.second == next;
+        });
+        known[names[i]] = next;
+      }
+    }
+    return numbers;
+  }
+
+  std::vector<int> monitor_numbers(const std::vector<std::unique_ptr<monitor_t>> &monitors) {
+    static std::mutex mutex;
+    static std::map<std::string, int> known;
+
+    std::vector<std::string> names;
+    names.reserve(monitors.size());
+    for (const auto &monitor : monitors) {
+      names.push_back(monitor->name);
+    }
+
+    std::lock_guard lock {mutex};
+    return number_outputs(known, names);
   }
 
   // Helper to call C++ method from wayland C callback
@@ -452,23 +537,81 @@ namespace wl {
       return it == head.modes.end() ? nullptr : it->get();
     }
 
+    struct live_head_t {
+      int x, y;
+      int logical_width, logical_height;
+      int mode_width, mode_height;
+      int refresh_rate;
+    };
+
+    /**
+     * @brief The layout xdg-output and wl_output report, keyed by output name.
+     *
+     * Hyprland's wlr-output-management omits current_mode for headless outputs
+     * (and does not list the custom mode in their modes), so that protocol
+     * alone cannot say how wide an existing virtual output is or which mode to
+     * keep it on. A second, ordinary Wayland connection still gets the full
+     * picture through xdg-output and wl_output.
+     */
+    std::map<std::string, live_head_t> live_head_layout() {
+      std::map<std::string, live_head_t> result;
+      for (const auto &monitor : monitors()) {
+        if (monitor->removed || monitor->name.empty()) {
+          continue;
+        }
+        const auto &viewport = monitor->viewport;
+        result[monitor->name] = {
+          viewport.offset_x,
+          viewport.offset_y,
+          monitor->logical_width > 0 ? monitor->logical_width : viewport.width,
+          monitor->logical_height > 0 ? monitor->logical_height : viewport.height,
+          viewport.width,
+          viewport.height,
+          monitor->refresh_rate,
+        };
+      }
+      return result;
+    }
+
     bool apply_configuration(output_control_t &control, output_head_t &virtual_head, int width, int height, int refresh_rate, bool exclusive, bool restore) {
       auto *configuration = zwlr_output_manager_v1_create_configuration(control.manager, control.serial);
       if (!configuration) {
         return false;
       }
 
+      std::map<std::string, live_head_t> live_layout;
+      bool loaded_live_layout = false;
+      const auto live_for = [&](const output_head_t &head) -> const live_head_t * {
+        if (!loaded_live_layout) {
+          live_layout = live_head_layout();
+          loaded_live_layout = true;
+        }
+        const auto it = live_layout.find(head.name);
+        return it == live_layout.end() ? nullptr : &it->second;
+      };
+
       bool valid = true;
       int right_edge = 0;
       for (const auto &head : control.heads) {
-        if (head->enabled && head->current_mode && head.get() != &virtual_head) {
-          // Positions are logical, so the edge has to be logical too. Adding
-          // the mode width instead leaves a gap after a scaled output, which
-          // the cursor cannot cross.
-          int logical_width = 0;
-          int logical_height = 0;
+        if (!head->enabled || head.get() == &virtual_head) {
+          continue;
+        }
+        // Positions are logical, so the edge has to be logical too. Adding
+        // the mode width instead leaves a gap after a scaled output, which
+        // the cursor cannot cross.
+        int left = head->x;
+        int logical_width = 0;
+        int logical_height = 0;
+        if (head->current_mode) {
           logical_size(head->current_mode->width, head->current_mode->height, head->transform, head->scale, logical_width, logical_height);
-          right_edge = std::max(right_edge, head->x + logical_width);
+        } else if (const auto *live = live_for(*head)) {
+          left = live->x;
+          logical_width = live->logical_width;
+        } else if (auto *mode = preferred_or_current_mode(*head)) {
+          logical_size(mode->width, mode->height, head->transform, head->scale, logical_width, logical_height);
+        }
+        if (head->current_mode || logical_width > 0) {
+          right_edge = std::max(right_edge, left + logical_width);
         }
       }
 
@@ -480,6 +623,9 @@ namespace wl {
         int transform = head->transform;
         wl_fixed_t scale = head->scale;
         bool custom_mode = false;
+        int custom_width = width;
+        int custom_height = height;
+        int custom_refresh = refresh_rate;
 
         if (restore) {
           const auto saved = saved_output_layout.find(head->name);
@@ -501,6 +647,20 @@ namespace wl {
           scale = wl_fixed_from_int(1);
         } else if (exclusive) {
           enable = false;
+        } else if (!head->current_mode) {
+          // Keep an output whose current_mode Hyprland did not announce on
+          // the mode it is actually running and where it actually sits.
+          if (const auto *live = live_for(*head); live && live->mode_width > 0 && live->mode_height > 0) {
+            x = live->x;
+            y = live->y;
+            mode = matching_mode(*head, live->mode_width, live->mode_height, live->refresh_rate);
+            if (!mode) {
+              custom_mode = true;
+              custom_width = live->mode_width;
+              custom_height = live->mode_height;
+              custom_refresh = live->refresh_rate > 0 ? live->refresh_rate : refresh_rate;
+            }
+          }
         }
 
         if (!enable) {
@@ -516,7 +676,7 @@ namespace wl {
 
         auto *configured_head = zwlr_output_configuration_v1_enable_head(configuration, head->proxy);
         if (custom_mode) {
-          zwlr_output_configuration_head_v1_set_custom_mode(configured_head, width, height, refresh_rate);
+          zwlr_output_configuration_head_v1_set_custom_mode(configured_head, custom_width, custom_height, custom_refresh);
         } else {
           zwlr_output_configuration_head_v1_set_mode(configured_head, mode->proxy);
         }
@@ -541,7 +701,7 @@ namespace wl {
     }
   }  // namespace
 
-  inline monitor_t::monitor_t(wl_output *output):
+  monitor_t::monitor_t(wl_output *output):
       output {output},
       wl_listener {
         &CLASS_CALL(monitor_t, wl_geometry),
@@ -593,11 +753,16 @@ namespace wl {
   ) {
     viewport.width = width;
     viewport.height = height;
+    refresh_rate = refresh;
 
     BOOST_LOG(info) << "Resolution: "sv << width << 'x' << height;
   }
 
   void monitor_t::listen(zxdg_output_manager_v1 *output_manager) {
+    if (listening || !output_manager) {
+      return;
+    }
+    listening = true;
     auto xdg_output = zxdg_output_manager_v1_get_xdg_output(output_manager, output);
     zxdg_output_v1_add_listener(xdg_output, &xdg_listener, this);
     wl_output_add_listener(output, &wl_listener, this);
@@ -620,6 +785,17 @@ namespace wl {
     wl_registry_add_listener(registry, &listener, this);
   }
 
+  void interface_t::listen_monitors() {
+    if (!output_manager) {
+      return;
+    }
+    for (auto &monitor : monitors) {
+      if (!monitor->removed) {
+        monitor->listen(output_manager);
+      }
+    }
+  }
+
   void interface_t::add_interface(
     wl_registry *registry,
     std::uint32_t id,
@@ -630,16 +806,20 @@ namespace wl {
 
     if (!std::strcmp(interface, wl_output_interface.name)) {
       BOOST_LOG(info) << "Found interface: "sv << interface << '(' << id << ") version "sv << version;
-      monitors.emplace_back(
-        std::make_unique<monitor_t>(
-          (wl_output *) wl_registry_bind(registry, id, &wl_output_interface, 2)
-        )
+      auto monitor = std::make_unique<monitor_t>(
+        (wl_output *) wl_registry_bind(registry, id, &wl_output_interface, 2)
       );
+      monitor->registry_id = id;
+      if (output_manager) {
+        monitor->listen(output_manager);
+      }
+      monitors.emplace_back(std::move(monitor));
     } else if (!std::strcmp(interface, zxdg_output_manager_v1_interface.name)) {
       BOOST_LOG(info) << "Found interface: "sv << interface << '(' << id << ") version "sv << version;
       output_manager = (zxdg_output_manager_v1 *) wl_registry_bind(registry, id, &zxdg_output_manager_v1_interface, version);
 
       this->interface[XDG_OUTPUT] = true;
+      listen_monitors();
     } else if (!std::strcmp(interface, zwlr_screencopy_manager_v1_interface.name)) {
       BOOST_LOG(info) << "Found interface: "sv << interface << '(' << id << ") version "sv << version;
       screencopy_manager = (zwlr_screencopy_manager_v1 *) wl_registry_bind(registry, id, &zwlr_screencopy_manager_v1_interface, version);
@@ -665,6 +845,13 @@ namespace wl {
   }
 
   void interface_t::del_interface(wl_registry *registry, uint32_t id) {
+    for (auto &monitor : monitors) {
+      if (!monitor->removed && monitor->registry_id == id) {
+        monitor->removed = true;
+        BOOST_LOG(info) << "Removed Wayland output "sv << monitor->name << '(' << id << ')';
+        return;
+      }
+    }
     BOOST_LOG(info) << "Delete: "sv << id;
   }
 

@@ -256,7 +256,8 @@ namespace cuda {
     float scale,
     const viewport_t viewport,
     const pixel::matrix_t *const matrix,
-    std::uint32_t max_code
+    std::uint32_t max_code,
+    const pixel::tone_map_t map
   ) {
     int idX = (threadIdx.x + blockDim.x * blockIdx.x) * 2;
     int idY = (threadIdx.y + blockDim.y * blockIdx.y) * 2;
@@ -274,10 +275,10 @@ namespace cuda {
     idX += viewport.offsetX;
     idY += viewport.offsetY;
 
-    const auto lt = fetch_rgb(srcImage, layout, linear, x, y);
-    const auto rt = fetch_rgb(srcImage, layout, linear, x + scale, y);
-    const auto lb = fetch_rgb(srcImage, layout, linear, x, y + scale);
-    const auto rb = fetch_rgb(srcImage, layout, linear, x + scale, y + scale);
+    const auto lt = pixel::tone_map(map, fetch_rgb(srcImage, layout, linear, x, y));
+    const auto rt = pixel::tone_map(map, fetch_rgb(srcImage, layout, linear, x + scale, y));
+    const auto lb = pixel::tone_map(map, fetch_rgb(srcImage, layout, linear, x, y + scale));
+    const auto rb = pixel::tone_map(map, fetch_rgb(srcImage, layout, linear, x + scale, y + scale));
 
     auto *dstY0 = reinterpret_cast<sample_t *>(dstY + idY * dstPitchY) + idX;
     auto *dstY1 = reinterpret_cast<sample_t *>(dstY + (idY + 1) * dstPitchY) + idX;
@@ -427,6 +428,18 @@ namespace cuda {
     return sws;
   }
 
+  int sws_t::apply_sdr_tone_map(const pixel::tone_map_t &map) {
+    // The original kernel has no tone map.
+    if (!code_matrix) {
+      code_matrix = make_ptr<pixel::matrix_t>();
+      if (!code_matrix) {
+        return -1;
+      }
+    }
+    tone_map = map;
+    return 0;
+  }
+
   int sws_t::convert(std::uint8_t *Y, std::uint8_t *UV, std::uint32_t pitchY, std::uint32_t pitchUV, cudaTextureObject_t texture, stream_t::pointer stream) {
     return convert(Y, UV, pitchY, pitchUV, texture, stream, viewport);
   }
@@ -446,9 +459,9 @@ namespace cuda {
 
     auto matrix = (const pixel::matrix_t *) code_matrix.get();
     if (output_bits == 10) {
-      RGB_to_YUV420<std::uint16_t><<<grid, block, 0, stream>>>(texture, layout, linear, Y, UV, pitchY, pitchUV, scale, viewport, matrix, 1023);
+      RGB_to_YUV420<std::uint16_t><<<grid, block, 0, stream>>>(texture, layout, linear, Y, UV, pitchY, pitchUV, scale, viewport, matrix, 1023, tone_map);
     } else {
-      RGB_to_YUV420<std::uint8_t><<<grid, block, 0, stream>>>(texture, layout, linear, Y, UV, pitchY, pitchUV, scale, viewport, matrix, 255);
+      RGB_to_YUV420<std::uint8_t><<<grid, block, 0, stream>>>(texture, layout, linear, Y, UV, pitchY, pitchUV, scale, viewport, matrix, 255, tone_map);
     }
 
     return CU_CHECK_IGNORE(cudaGetLastError(), "RGB_to_YUV420 failed");

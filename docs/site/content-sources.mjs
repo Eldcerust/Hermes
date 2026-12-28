@@ -13,7 +13,7 @@ export const remoteSources = [
     id: 'hestia-rs',
     title: 'Hestia-rs',
     repository: 'Open-Pantheon/hestia',
-    revision: '684986785952c513c950151fed4cc0f092220e60',
+    revision: 'f8af72d11f1883f594c92d16484d0b4d86904629',
     license: 'GPL-3.0',
     paths: [
       'README.md',
@@ -21,6 +21,8 @@ export const remoteSources = [
       'docs/FRONTENDS.md',
       'docs/ROADMAP.md',
       'docs/VIDEO.md',
+      'docs/RESEARCH.md',
+      'docs/QUIC-VALIDATION.md',
     ],
   },
   {

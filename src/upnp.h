@@ -143,6 +143,28 @@ namespace upnp {
   [[nodiscard]] std::optional<std::size_t> select_outer_igd(const std::vector<std::string> &igd_hosts, std::size_t inner, std::string_view inner_external_addr);
 
   /**
+   * @brief UPnP port mapping description and lease state.
+   */
+  struct mapping_t {
+    struct {
+      std::string wan;  ///< External gateway port exposed by the mapping.
+      std::string lan;  ///< Internal Hermes port targeted by the mapping.
+      std::string proto;  ///< Transport protocol used by the mapping.
+    } port;  ///< WAN/LAN/protocol tuple for the mapped port.
+
+    std::string description;  ///< Human-readable UPnP lease description advertised to the gateway.
+  };
+
+  /**
+   * @brief Ports Hermes asks the router to forward.
+   * @details Streaming, microphone, bandwidth test, GameStream HTTP(S), and the HTTPS port shared
+   * by the Web UI and the Hestia API. The Hestia API needs a paired client certificate, and the
+   * Web UI keeps refusing requests from outside `origin_web_ui_allowed`.
+   * @return The mappings in request order.
+   */
+  [[nodiscard]] std::vector<mapping_t> requested_mappings();
+
+  /**
    * @brief Start UPnP port mapping and return its shutdown guard.
    *
    * @return Start status.

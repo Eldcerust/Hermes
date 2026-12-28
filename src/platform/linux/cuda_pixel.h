@@ -7,6 +7,7 @@
  */
 #pragma once
 
+#include <cmath>
 #include <cstdint>
 
 #if defined(__CUDACC__)
@@ -47,6 +48,71 @@ namespace cuda::pixel {
 
   CUDA_PIXEL_FN rgb_t average(rgb_t a, rgb_t b, rgb_t c, rgb_t d) {
     return {(a.r + b.r + c.r + d.r) * 0.25f, (a.g + b.g + c.g + d.g) * 0.25f, (a.b + b.b + c.b + d.b) * 0.25f};
+  }
+
+  /// PQ (SMPTE ST 2084) to light, as a share of 10000 cd/m².
+  CUDA_PIXEL_FN float pq_to_light(float pq) {
+    const float p = powf(pq > 0.0f ? (pq < 1.0f ? pq : 1.0f) : 0.0f, 32.0f / 2523.0f);
+    const float above = p - 3424.0f / 4096.0f;
+    return powf((above > 0.0f ? above : 0.0f) / (2413.0f / 128.0f - 2392.0f / 128.0f * p), 16384.0f / 2610.0f);
+  }
+
+  CUDA_PIXEL_FN float light_to_pq(float light) {
+    const float y = powf(light > 0.0f ? (light < 1.0f ? light : 1.0f) : 0.0f, 2610.0f / 16384.0f);
+    return powf((3424.0f / 4096.0f + 2413.0f / 128.0f * y) / (1.0f + 2392.0f / 128.0f * y), 2523.0f / 32.0f);
+  }
+
+  /// The PQ to SDR conversion, as egl::game_hdr_glsl does it. Off by default.
+  struct tone_map_t {
+    float peak_pq {};  ///< The source's peak.
+    float white_pq {};  ///< SDR white.
+    float white {};  ///< SDR white as a share of 10000 cd/m²; 0 keeps pixels as they are.
+  };
+
+  inline tone_map_t make_tone_map(float source_peak_nits, float white_nits) {
+    return {light_to_pq(source_peak_nits / 10000.0f), light_to_pq(white_nits / 10000.0f), white_nits / 10000.0f};
+  }
+
+  CUDA_PIXEL_FN float srgb_from_light(float light) {
+    if (!(light > 0.0f)) {
+      return 0.0f;
+    }
+    if (light >= 1.0f) {
+      return 1.0f;
+    }
+    return light <= 0.0031308f ? light * 12.92f : 1.055f * powf(light, 1.0f / 2.4f) - 0.055f;
+  }
+
+  /**
+   * PQ BT.2020 to SDR BT.709. The brightest channel is rolled off with the
+   * BT.2390 EETF, from the source's peak to SDR white, and the others follow.
+   */
+  CUDA_PIXEL_FN rgb_t tone_map(const tone_map_t &map, rgb_t pq) {
+    if (!(map.white > 0.0f)) {
+      return pq;
+    }
+    const rgb_t in {pq_to_light(pq.r), pq_to_light(pq.g), pq_to_light(pq.b)};
+    const float r = 1.6605f * in.r - 0.5876f * in.g - 0.0728f * in.b;
+    const float g = -0.1246f * in.r + 1.1329f * in.g - 0.0083f * in.b;
+    const float b = -0.0182f * in.r - 0.1006f * in.g + 1.1187f * in.b;
+    const float peak = r > g ? (r > b ? r : b) : (g > b ? g : b);
+
+    float scale = 1.0f;
+    if (peak > 0.0f && map.peak_pq > map.white_pq) {
+      const float ratio = light_to_pq(peak) / map.peak_pq;
+      const float level = ratio < 1.0f ? ratio : 1.0f;
+      const float top = map.white_pq / map.peak_pq;
+      const float knee = 1.5f * top - 0.5f > 0.0f ? 1.5f * top - 0.5f : 0.0f;
+      if (level > knee) {
+        const float t = (level - knee) / (1.0f - knee);
+        const float t2 = t * t;
+        const float t3 = t2 * t;
+        const float mapped = (2.0f * t3 - 3.0f * t2 + 1.0f) * knee + (t3 - 2.0f * t2 + t) * (1.0f - knee) + (3.0f * t2 - 2.0f * t3) * top;
+        scale = pq_to_light(mapped * map.peak_pq) / peak;
+      }
+    }
+    scale /= map.white;
+    return {srgb_from_light(r * scale), srgb_from_light(g * scale), srgb_from_light(b * scale)};
   }
 
   /**

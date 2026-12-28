@@ -184,4 +184,26 @@ namespace {
     EXPECT_EQ(width, 0);
     EXPECT_EQ(height, 0);
   }
+
+  constexpr std::chrono::steady_clock::time_point NOW {1h};
+
+  uint64_t driver_time(std::chrono::nanoseconds time) {
+    return static_cast<uint64_t>(time.count());
+  }
+
+  TEST(HermesCaptureTime, IsTheCommitTimeHoweverLateItIsRead) {
+    const auto commit = NOW - 3ms;
+    for (const auto delay : {0ns, 1ns, 40000ns, 3000000ns, 100000000ns}) {
+      EXPECT_EQ(capture_time(driver_time(commit.time_since_epoch()), commit + delay), commit);
+    }
+  }
+
+  TEST(HermesCaptureTime, IsNowWithoutAUsableCommitTime) {
+    EXPECT_EQ(capture_time(0, NOW), NOW);
+    EXPECT_EQ(capture_time(0, NOW - 1h + 5ms), NOW - 1h + 5ms);  // Just booted: 0 is still no time.
+    EXPECT_EQ(capture_time(driver_time(1h + 1ns), NOW), NOW);  // In the future.
+    EXPECT_EQ(capture_time(UINT64_MAX, NOW), NOW);
+    EXPECT_EQ(capture_time(driver_time(1h - 100ms - 1ns), NOW), NOW);  // An old picture.
+    EXPECT_EQ(capture_time(1, NOW), NOW);
+  }
 }  // namespace

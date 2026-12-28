@@ -53,6 +53,24 @@ namespace VDISPLAY::hermes_kms {
   };
 
   /**
+   * The capture time of a picture: when the driver took it from the compositor.
+   * Unlike the time Hermes gets to it, that doesn't vary with how fast the
+   * capture thread wakes up or how long it waits for a free image.
+   *
+   * @param commit_ns The driver's CLOCK_MONOTONIC time, or 0 when there is none.
+   * @param now Used instead of a missing, future or old time. The first picture
+   * of a stream may have been on the display for hours.
+   */
+  inline std::chrono::steady_clock::time_point capture_time(uint64_t commit_ns, std::chrono::steady_clock::time_point now) {
+    constexpr std::chrono::nanoseconds oldest = std::chrono::milliseconds {100};
+    const auto now_ns = static_cast<uint64_t>(std::chrono::nanoseconds {now.time_since_epoch()}.count());
+    if (!commit_ns || commit_ns > now_ns || now_ns - commit_ns > static_cast<uint64_t>(oldest.count())) {
+      return now;
+    }
+    return now - std::chrono::nanoseconds {now_ns - commit_ns};
+  }
+
+  /**
    * Wait for a real scanout, not merely the mode accepted at hotplug time.
    * Query returns zero or an errno; clock/sleep injection keeps the deadline
    * and delayed-compositor tests deterministic without touching a live display.

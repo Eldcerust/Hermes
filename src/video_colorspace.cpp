@@ -28,14 +28,23 @@ namespace video {
     return colorspace.colorspace == colorspace_e::bt2020;
   }
 
+  bool needs_sdr_tone_map(bool hdr_display, const sunshine_colorspace_t &colorspace) {
+    return hdr_display && !colorspace_is_hdr(colorspace);
+  }
+
+  float sdr_tone_map_peak(unsigned max_display_nits, unsigned max_content_nits) {
+    const auto peak = max_display_nits > max_content_nits ? max_display_nits : max_content_nits;
+    return peak == 0 || peak > 10000 ? 1000.0f : static_cast<float>(peak);
+  }
+
   sunshine_colorspace_t colorspace_from_client_config(const config_t &config, bool hdr_display) {
     sunshine_colorspace_t colorspace;
 
     /* See video::config_t declaration for details */
 
-    BOOST_LOG(info) << "Client dynamicRange: " << config.dynamicRange << ", Display is HDR: " << hdr_display;
+    BOOST_LOG(info) << "Client dynamicRange: " << config.dynamicRange << ", Display is HDR: " << hdr_display << (config.force_sdr ? ", the stream is set to SDR" : "");
 
-    if (config.dynamicRange > 0 && hdr_display) {
+    if (config.accepts_hdr() && hdr_display) {
       // Rec. 2020 with ST 2084 perceptual quantizer
       colorspace.colorspace = colorspace_e::bt2020;
     } else {
@@ -81,6 +90,10 @@ namespace video {
 
     if (colorspace.colorspace == colorspace_e::bt2020sdr && colorspace.bit_depth != 10) {
       BOOST_LOG(error) << "BT.2020 SDR colorspace expects 10-bit color depth, falling back to Rec. 709";
+      colorspace.colorspace = colorspace_e::rec709;
+    }
+    if (hdr_display && config.force_sdr && colorspace.colorspace == colorspace_e::bt2020sdr) {
+      // What the tone map makes.
       colorspace.colorspace = colorspace_e::rec709;
     }
 

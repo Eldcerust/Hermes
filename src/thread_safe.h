@@ -36,6 +36,15 @@ namespace safe {
       }
 
       _cv.notify_all();
+      if (_on_raise) {
+        _on_raise();
+      }
+    }
+
+    /// Calls @p fn after every raise(), for a reader that waits on something else than this event.
+    void on_raise(std::function<void()> fn) {
+      std::lock_guard lg {_lock};
+      _on_raise = std::move(fn);
     }
 
     // pop and view should not be used interchangeably
@@ -146,6 +155,7 @@ namespace safe {
 
     std::condition_variable _cv;
     std::mutex _lock;
+    std::function<void()> _on_raise;
   };
 
   template<class T>
@@ -273,6 +283,15 @@ namespace safe {
       _queue.emplace_back(std::forward<Args>(args)...);
 
       _cv.notify_all();
+      if (_on_raise) {
+        _on_raise();
+      }
+    }
+
+    /// Calls @p fn after every raise(), for a reader that waits on something else than this queue.
+    void on_raise(std::function<void()> fn) {
+      std::lock_guard lg {_lock};
+      _on_raise = std::move(fn);
     }
 
     bool peek() {
@@ -342,6 +361,7 @@ namespace safe {
 
     std::mutex _lock;
     std::condition_variable _cv;
+    std::function<void()> _on_raise;
 
     std::vector<T> _queue;
   };

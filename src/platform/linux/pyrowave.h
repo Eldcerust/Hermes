@@ -42,6 +42,12 @@ namespace pyrowave {
     virtual pyrowave_device device() const = 0;
 
     /**
+     * Whether this GPU can encode 10-bit frames of this size. set_frame() makes
+     * the 10-bit planes when it gets a P010 frame.
+     */
+    virtual bool can_encode_ten_bit(int width, int height) = 0;
+
+    /**
      * @brief Describe the last converted frame to the encoder.
      *
      * @p acquire orders the encode after the conversion that wrote the planes,
@@ -86,8 +92,30 @@ namespace pyrowave {
    */
   std::unique_ptr<platf::avcodec_encode_device_t> make_ram_encode_device(int width, int height, file_t &&render_device, std::uint32_t fourcc = 0);
 
-  /** As above, on the render node the configured adapter names (or the first one). */
+  /**
+   * As above, on the GPU the configured adapter names. When none is set, on
+   * the first GPU that works, trying graphics cards before built-in GPUs.
+   */
   std::unique_ptr<platf::avcodec_encode_device_t> make_ram_encode_device(int width, int height, std::uint32_t fourcc = 0);
+
+  /**
+   * The device that encodes frames converted on the CPU: the configured
+   * adapter or, when none is set, the first GPU whose encoder works at this
+   * size, graphics cards first. The caller destroys it; null when none works.
+   */
+  pyrowave_device open_encoder_device(int width, int height);
+
+  /**
+   * Whether a stream can be encoded. Creates Vulkan devices, so callers keep
+   * the result.
+   * @param any_gpu Whether frames are captured into system memory, which every
+   * GPU can take. Otherwise they stay on the capture's GPU and another GPU's
+   * encoder is no help, so only the default device is asked.
+   */
+  bool probe(bool any_gpu);
+
+  /** Try can_encode_ten_bit() on the GPU a capture into system memory would use. */
+  bool probe_ten_bit();
 
 }  // namespace pyrowave
 

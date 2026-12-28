@@ -29,6 +29,13 @@ namespace video {
 
   bool colorspace_is_hdr(const sunshine_colorspace_t &colorspace);
 
+  /// Whether the display's PQ frames would be encoded, and labelled, as SDR.
+  bool needs_sdr_tone_map(bool hdr_display, const sunshine_colorspace_t &colorspace);
+
+  /// The peak to tone-map from, in cd/m²: the brighter of the display's and
+  /// the content's, or 1000 when neither says anything usable.
+  float sdr_tone_map_peak(unsigned max_display_nits, unsigned max_content_nits);
+
   // Declared in video.h
   struct config_t;
 

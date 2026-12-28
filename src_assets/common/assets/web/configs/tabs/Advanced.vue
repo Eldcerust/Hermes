@@ -90,6 +90,14 @@ const config = ref(props.config)
               default="false"
     ></Checkbox>
 
+    <!-- Strict GPU-only streaming (beta) -->
+    <Checkbox class="mb-3"
+              id="strict_gpu_only"
+              locale-prefix="config"
+              v-model="config.strict_gpu_only"
+              default="false"
+    ></Checkbox>
+
     <!-- HEVC Support -->
     <div class="mb-3">
       <label for="hevc_mode" class="form-label">{{ $t('config.hevc_mode') }}</label>

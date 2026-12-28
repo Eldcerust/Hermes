@@ -79,6 +79,21 @@ namespace {
     EXPECT_FALSE(audio::route_mic_packet(sessions, sequence, encrypt(key, malformed_opus)));
   }
 
+  TEST(ClientMicRouterTest, AnIsolatedSessionNeverFallsBackToTheHostsMicrophone) {
+    using crypto::PERM;
+    EXPECT_EQ(audio::client_mic_source(true, "source-session", "host", PERM::_all), "source-session");
+    EXPECT_EQ(audio::client_mic_source(true, "source-session", "host", PERM::_default), "source-session");
+    EXPECT_EQ(audio::client_mic_source(true, "", "host", PERM::_all), "");
+  }
+
+  TEST(ClientMicRouterTest, TheHostHearsOnlyClientsAllowedToSendInput) {
+    using crypto::PERM;
+    EXPECT_EQ(audio::client_mic_source(false, "", "host", PERM::_all), "host");
+    EXPECT_EQ(audio::client_mic_source(false, "", "host", PERM::input_controller), "host");
+    EXPECT_EQ(audio::client_mic_source(false, "", "host", PERM::_default), "");
+    EXPECT_EQ(audio::client_mic_source(false, "", "", PERM::_all), "");
+  }
+
   TEST(ClientMicRouterTest, UsesTheCurrentStreamsKeyIdAfterReconnect) {
     const crypto::aes_t key(16, 0x22);
     crypto::cipher::cbc_t old_stream {key};

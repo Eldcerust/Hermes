@@ -87,6 +87,23 @@ namespace {
     "(2560, 0, 1.0, 0, false, [('Virtual-1', 'HRM', 'Hermes KMS', '0x00000001')], {})], "
     "{'layout-mode': <uint32 1>})";
 
+  /** GNOME 49 with an HDR monitor, and HDR on for the virtual output too. */
+  constexpr const char *kCurrentStateHdr =
+    "(uint32 5, "
+    "[(('DP-2', 'VSC', 'VA2932 SERIES', 'WL5242501007'), "
+    "[('3840x2160@120.000', 3840, 2160, 120.0, 1.0, [1.0], {'is-current': <true>})], "
+    "{'is-underscanning': <true>, 'is-builtin': <false>, 'display-name': <'HDR: 27\\\"'>, 'is-for-lease': <false>, "
+    "'color-mode': <uint32 1>, 'supported-color-modes': <[uint32 0, 1]>, 'rgb-range': <uint32 2>}), "
+    "(('Virtual-1', 'HRM', 'Hermes KMS', '0x00000001'), "
+    "[('1600x1068@89.991', 1600, 1068, 89.990867614746094, 1.0, [1.0], {}), "
+    "('3840x2160@60.000', 3840, 2160, 60.0, 1.0, [1.0], {}), "
+    "('1920x1080@60.000', 1920, 1080, 60.0, 1.0, [1.0], {'is-current': <true>})], "
+    "{'is-builtin': <false>, 'color-mode': <uint32 1>, 'supported-color-modes': <[uint32 0, 1]>, "
+    "'rgb-range': <uint32 1>})], "
+    "[(0, 0, 1.0, uint32 0, true, [('DP-2', 'VSC', 'VA2932 SERIES', 'WL5242501007')], @a{sv} {}), "
+    "(3840, 0, 1.0, 0, false, [('Virtual-1', 'HRM', 'Hermes KMS', '0x00000001')], {})], "
+    "{'layout-mode': <uint32 1>})";
+
   /** Mutter probed the connector but has not placed it in the layout yet. */
   constexpr const char *kCurrentStateNotPlaced =
     "(uint32 9, "
@@ -710,6 +727,49 @@ TEST(MutterRestoreLayout, RejectsUnusableReplies) {
   EXPECT_FALSE(VDISPLAY::buildMutterRestoreLayout("", serial, argument));
   EXPECT_FALSE(VDISPLAY::buildMutterRestoreLayout("not a variant", serial, argument));
   EXPECT_TRUE(argument.empty());
+}
+
+TEST(MutterMonitorProperties, APhysicalMonitorKeepsItsHdrMode) {
+  std::string serial;
+  std::string argument;
+  const std::string kept =
+    "[('DP-2', '3840x2160@120.000', @a{sv} {'underscanning': <true>, 'color-mode': <uint32 1>, 'rgb-range': <uint32 2>})]";
+
+  ASSERT_TRUE(VDISPLAY::buildMutterRestoreLayout(kCurrentStateHdr, serial, argument));
+  EXPECT_NE(argument.find(kept), std::string::npos) << argument;
+  ASSERT_TRUE(VDISPLAY::buildMutterLayoutWithoutConnector(kCurrentStateHdr, "Virtual-1", serial, argument));
+  EXPECT_EQ(argument, "[(0, 0, 1.0, uint32 0, true, " + kept + ")]");
+  ASSERT_TRUE(VDISPLAY::buildMutterLayoutWithMode(kCurrentStateHdr, "Virtual-1", 1600, 1068, 90000, serial, argument));
+  EXPECT_NE(argument.find(kept), std::string::npos) << argument;
+}
+
+TEST(MutterMonitorProperties, AMirroredMonitorKeepsItsHdrMode) {
+  std::string serial;
+  std::string argument;
+  ASSERT_TRUE(VDISPLAY::buildMutterMirrorLayout(kCurrentStateHdr, "Virtual-1", serial, argument));
+  EXPECT_NE(argument.find("'3840x2160@120.000', @a{sv} {'underscanning': <true>, 'color-mode': <uint32 1>"), std::string::npos)
+    << argument;
+  EXPECT_NE(argument.find("('Virtual-1', '3840x2160@60.000', @a{sv} {})"), std::string::npos) << argument;
+}
+
+TEST(MutterMonitorProperties, TheOutputHermesDrivesStartsFromTheDefaults) {
+  std::string serial;
+  std::string argument;
+  ASSERT_TRUE(VDISPLAY::buildMutterLayoutWithMode(kCurrentStateHdr, "Virtual-1", 1600, 1068, 90000, serial, argument));
+  EXPECT_NE(argument.find("('Virtual-1', '1600x1068@89.991', @a{sv} {})"), std::string::npos) << argument;
+  ASSERT_TRUE(VDISPLAY::buildMutterExclusiveLayout(kCurrentStateHdr, "Virtual-1", serial, argument));
+  EXPECT_EQ(argument, "[(0, 0, 1.0, uint32 0, true, [('Virtual-1', '1920x1080@60.000', @a{sv} {})])]");
+}
+
+TEST(MutterMonitorProperties, OnlyPlainValuesReachTheCommand) {
+  std::string reply = kCurrentStateHdr;
+  const std::string color_mode = "'color-mode': <uint32 1>";
+  reply.replace(reply.find(color_mode), color_mode.size(), "'color-mode': <'$(id)'>");
+  std::string serial;
+  std::string argument;
+  ASSERT_TRUE(VDISPLAY::buildMutterLayoutWithoutConnector(reply, "Virtual-1", serial, argument));
+  EXPECT_EQ(argument.find("color-mode"), std::string::npos) << argument;
+  EXPECT_EQ(argument.find('$'), std::string::npos) << argument;
 }
 
 TEST(MutterInputMapping, BindsADeviceToTheVirtualMonitorsIdentity) {

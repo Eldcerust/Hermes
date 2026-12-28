@@ -14,13 +14,29 @@
 #include "thread_safe.h"
 #include "crypto.h"
 
+#ifdef HERMES_BUILD_WEBTRANSPORT
+namespace webtransport {
+  class media_offer_t;
+}
+#endif
+
 namespace input {
   struct input_t;
   class gamepad_state_file_t;
 
   void print(void *input);
   void reset(std::shared_ptr<input_t> &input);
+
+  /// Release the keys and mouse buttons a stream holds. The stream goes on.
+  void release_held(std::shared_ptr<input_t> &input);
+
   void passthrough(std::shared_ptr<input_t> &input, std::vector<std::uint8_t> &&input_data, const crypto::PERM& permission);
+
+#ifdef HERMES_BUILD_WEBTRANSPORT
+  // Read this launch's controller on the serialized input task pool.
+  void start_webtransport_gamepad(std::shared_ptr<input_t> input, std::shared_ptr<webtransport::media_offer_t> offer,
+                                 std::function<bool()> permitted);
+#endif
 
   [[nodiscard]] std::unique_ptr<platf::deinit_t> init();
 

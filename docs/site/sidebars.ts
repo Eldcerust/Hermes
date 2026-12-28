@@ -68,6 +68,14 @@ const sidebars: SidebarsConfig = {
       items: [hestia('docs/FRONTENDS'), hestia('docs/ARCHITECTURE'), hestia('docs/VIDEO')],
     },
     hestia('docs/ROADMAP'),
+    {
+      type: 'category',
+      label: 'Research',
+      items: [
+        { type: 'doc', id: hestia('docs/RESEARCH'), label: 'Transport research' },
+        { type: 'doc', id: hestia('docs/QUIC-VALIDATION'), label: 'QUIC validation' },
+      ],
+    },
   ],
   hermesKms: [
     'docs/hermes-kms/overview',

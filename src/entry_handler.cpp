@@ -70,6 +70,12 @@ namespace lifetime {
     }
   }
 
+  void mark_failed() {
+    // systemd only restarts Hermes on failure, so a fatal error must not exit with 0
+    int zero = 0;
+    desired_exit_code.compare_exchange_strong(zero, 1);
+  }
+
   void debug_trap() {
     std::raise(SIGTRAP);
     // If debug trap still doesn't work, abort

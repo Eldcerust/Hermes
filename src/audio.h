@@ -10,6 +10,7 @@
 #include "utility.h"
 
 #include <bitset>
+#include <chrono>
 #include <memory>
 #include <optional>
 #include <string>
@@ -95,7 +96,11 @@ namespace audio {
   };
 
   using buffer_t = util::buffer_t<std::uint8_t>;
-  using packet_t = std::pair<void *, buffer_t>;
+  struct packet_t {
+    void *channel_data;
+    buffer_t data;
+    std::chrono::steady_clock::time_point source_timestamp;
+  };
   using audio_ctx_ref_t = safe::shared_t<audio_ctx_t>::ptr_t;
 
   void capture(safe::mail_t mail, config_t config, void *channel_data);
@@ -116,7 +121,7 @@ namespace audio {
    */
   void remove_session_sink(const std::string &name);
 
-  /// Decodes a client's Opus microphone packets into a session mic.
+  /// Decodes a client's Opus microphone packets into a mic on the host.
   class client_mic_t {
   public:
     client_mic_t(std::unique_ptr<platf::mic_writer_t> writer);
@@ -130,12 +135,13 @@ namespace audio {
     std::optional<std::uint16_t> last_sequence;
   };
 
-  /// nullptr if the session mic cannot be opened.
+  /// nullptr if the mic cannot be opened.
   std::unique_ptr<client_mic_t> open_client_mic(const std::string &source);
 
   /**
    * @brief Get the reference to the audio context.
-   * @returns A shared pointer reference to audio context.
+   * @returns A shared pointer reference to audio context, or an empty one while
+   *          the sound server cannot be used.
    * @note Aside from the configuration purposes, it can be used to extend the
    *       audio sink lifetime to capture sink earlier and restore it later.
    *

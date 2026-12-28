@@ -23,12 +23,40 @@ it needs to install packages or change system settings.
 curl -fsSL https://raw.githubusercontent.com/Open-Pantheon/Hermes/main/scripts/install.sh | bash
 ```
 
-The official script supports **x86_64 Arch/CachyOS, Ubuntu 24.04 or 26.04,
-and Fedora 43, 44 or 45** on systems with systemd. It needs `curl`, `sudo`, and
+The official script is tested on **x86_64 Arch/CachyOS, Ubuntu 24.04 or 26.04,
+Fedora 43, 44 or 45, PikaOS 4, and Debian testing or unstable** on systems with
+systemd. It also runs on
+[other distributions](#other-distributions), with a warning. It needs `curl`, `sudo`, and
 `sha256sum`. Use the [image-based instructions](#image-based-distributions-bazzite-silverblue-steamos)
 for Bazzite, Silverblue, or SteamOS. You can
 [read the script on GitHub](https://github.com/Open-Pantheon/Hermes/blob/main/scripts/install.sh)
-or [preview the commands](#update-preview-or-inspect) before installing.
+or [preview the commands](#preview-or-inspect) before installing.
+
+### Other distributions
+
+PikaOS 4 and Debian testing or unstable use the Ubuntu 26.04 package. The script
+asks nothing extra there, but these systems change all the time, so it checks
+each time that the package still fits. Debian 13 and older cannot install the
+published packages, because their libraries are too old.
+
+On a distribution that is not in the list above, such as Linux Mint or
+Nobara, the script says that it has not been tested there and may fail, and
+asks whether to continue. It asks even with `--yes`, and stops without changing
+anything when there is no terminal to ask in. It then:
+
+- finds the package manager that owns the system: apt, dnf or pacman. The name
+  in `/etc/os-release` does not have to be a known one;
+- on apt and dnf systems, asks the package manager which of the published
+  Ubuntu or Fedora packages can be installed, and uses the first that can. On
+  apt systems it also refuses a package that would remove others;
+- goes on without an optional part, such as the display driver, that cannot be
+  installed, and lists it in the summary.
+
+If it finds no such package manager, or no package can be installed, it stops
+and says so. That means only that the script could not set Hermes up
+automatically, not that Hermes is incompatible with your distribution. Please
+[open an issue](https://github.com/Open-Pantheon/Hermes/issues/new?template=04-install-build.yml)
+with the lines the script prints, and try [building from source](building.md).
 
 ### What the installer does
 
@@ -41,8 +69,8 @@ or [preview the commands](#update-preview-or-inspect) before installing.
 2. **Offers a virtual display driver.** Choose Hermes-KMS if you want its
    virtual displays or plan to set up independent sessions or pre-login
    streaming. For physical-display capture only, you can skip the driver and
-   any later EVDI offer. The script defaults to the pinned Hermes-KMS release
-   (`v0.4.1` currently), uses a matching native package where available, and
+   any later EVDI offer. The script defaults to the latest Hermes-KMS
+   release, uses a matching native package where available, and
    can offer a DKMS build of that exact release tag if the package is missing.
    It checks that development headers match the running kernel. The prompt to
    make Hermes-KMS your virtual-display backend controls whether Hermes
@@ -100,36 +128,82 @@ or [preview the commands](#update-preview-or-inspect) before installing.
    enabled pre-login streaming, run `hermes --prelogin status` after reboot
    and test with a paired client while the host is at its login screen.
 
-### Update, preview or inspect
+### Preview or inspect
 
 ```bash
 # Print planned commands without installing packages or adjusting configuration.
 curl -fsSL https://raw.githubusercontent.com/Open-Pantheon/Hermes/main/scripts/install.sh | bash -s -- --dry-run
 
-# Update Hermes and existing stack components through the stable channel.
-curl -fsSL https://raw.githubusercontent.com/Open-Pantheon/Hermes/main/scripts/install.sh | bash -s -- --update
-
 # Show the current installer options.
 curl -fsSL https://raw.githubusercontent.com/Open-Pantheon/Hermes/main/scripts/install.sh | bash -s -- --help
 ```
 
-- Use `--nightly` for the rolling Hermes build. The Hermes-KMS release remains
-  pinned unless you separately choose a development build during interactive
-  installation.
+- Use `--nightly` for the rolling Hermes build. Hermes-KMS still comes from its
+  latest release unless you separately choose a development build during
+  interactive installation.
 - Use `--yes` to take the default answer to every prompt. A run without a
-  terminal also uses defaults. The release Hermes-KMS install prompt defaults
+  terminal also uses defaults. The one exception is the confirmation on a
+  [distribution that was not tested](#other-distributions). The release Hermes-KMS install prompt defaults
   to yes. Development builds, independent sessions, and pre-login setup
   default to no.
-- Use `--update --dry-run` to preview an update. Update mode considers existing
-  components and can offer to repair a missing DKMS build. If your driver was
-  installed from `main`, rerun the interactive installer and choose its source
-  option to update that driver.
 - Use `--prelogin-access` on an existing pre-login setup to grant the Hermes
   account read access to the existing Hermes-KMS host render node. This is
   a targeted repair for an access warning, separate from setting up pre-login
   streaming from scratch.
 - If GitHub rate-limits release lookups, retry later or provide a `GITHUB_TOKEN`
   or `GH_TOKEN` for your own quota.
+
+## Updating
+
+The dashboard at `https://localhost:47990` says when a new version is out and
+shows the command that installs it. It is the same on Arch, CachyOS, Ubuntu,
+Fedora and the other systems the script supports:
+
+```bash
+# Stable releases
+curl -fsSL https://raw.githubusercontent.com/Open-Pantheon/Hermes/main/scripts/install.sh | bash -s -- --update
+
+# Nightly builds
+curl -fsSL https://raw.githubusercontent.com/Open-Pantheon/Hermes/main/scripts/install.sh | bash -s -- --update --nightly
+```
+
+Run it in a terminal on the host, as the user who runs Hermes. Over SSH works
+too. The script:
+
+1. Looks for a newer version of Hermes. If there is none, it says that Hermes
+   is up to date. Otherwise it shows the installed and the new version and asks
+   before updating.
+2. Does the same for the parts of the stack that are already installed:
+   Hermes-KMS, Gamescope and EVDI. It does not add new ones, and your settings
+   and paired devices stay. It also offers to install the current Gamescope
+   again if the installed one does not start.
+3. Asks whether to restart Hermes. The default is no, because a restart ends
+   active streams, but the old version keeps running until you do. To restart
+   later:
+
+   ```bash
+   systemctl --user restart hermes
+   ```
+
+The dashboard then shows the new version. It looks for nightly builds only if
+**Nightly Update Notifications** is on in the general settings.
+
+- On Arch and CachyOS, `pacman -Syu` alone does not update Hermes, because the
+  package comes from GitHub and not from a pacman repository.
+- Add `--dry-run` to see what an update would do.
+- Update mode can offer to repair a missing DKMS build. If your driver was
+  installed from `main`, rerun the interactive installer and choose its source
+  option to update that driver.
+- The script updates packages only. If you built Hermes yourself, pull the new
+  sources and build again. For a [container](container.md), run
+  `docker compose build --no-cache` and then `docker compose up -d` in
+  `packaging/container`.
+- The script does not run on Bazzite and other Fedora Atomic images. Download
+  the new `.rpm` from the
+  [releases](https://github.com/Open-Pantheon/Hermes/releases), replace the
+  layered package with
+  `rpm-ostree uninstall hermes --install=./hermes-<version>.fc44.x86_64.rpm`,
+  and reboot.
 
 ## Binaries
 
@@ -264,7 +338,7 @@ kernel module has to exist on the host. See `packaging/container/README.md`.
 
 ### The virtual display driver
 
-For the current installer and pinned driver release, see
+For the current installer and driver release, see
 [What the installer does](#what-the-installer-does). The manual notes below also
 include compatibility information for Hermes 0.6.0.
 
@@ -282,8 +356,8 @@ A virtual display needs a kernel module, installed separately from Hermes:
   fall back to EVDI on its own when Hermes-KMS is selected but unavailable.
 
 Several features exist only on Hermes-KMS: zero-copy capture on AMD/Intel,
-HDR10 on a virtual display, multi-output, independent sessions and streaming
-before login — see
+HDR10 on a virtual display, multi-output (except on Hyprland), independent
+sessions and streaming before login — see
 [What needs Hermes-KMS](https://github.com/Open-Pantheon/Hermes/blob/e1cbddf53a55578d5d750541219782fa0b29838f/README.md#what-needs-hermes-kms).
 
 The Audio/Video settings tab shows a live diagnostic and a step-by-step install
@@ -625,7 +699,7 @@ All shortcuts start with `Ctrl+Alt+Shift`, just like Moonlight.
 Streaming HDR content is experimental.
 
 For a KDE Plasma Wayland virtual display, select the Hermes-KMS backend during
-host setup and use a driver that advertises HDR10 by default. Turn on HDR in
+host setup, with driver 0.5.0 or newer. Turn on HDR in
 Hestia RS on a compatible display. Hermes enables HDR on the virtual output
 before capture. AMD uses VAAPI and NVIDIA uses NVENC. See [Hermes-KMS HDR10](hermes_kms_hdr.md).
 
@@ -633,8 +707,13 @@ before capture. AMD uses VAAPI and NVIDIA uses NVENC. See [Hermes-KMS HDR10](her
 
   * HDR must be activated in the host OS, which may require an HDR-capable display or EDID emulator dongle
     connected to your host PC.
-  * Enable HDR in Hestia or your compatible client, otherwise the stream will be SDR
-    (and probably overexposed if your host is HDR).
+  * Enable HDR in Hestia or your compatible client, otherwise the stream will be SDR.
+    Hermes converts an HDR monitor to SDR on the GPU with VA-API, NVENC and PyroWave. With software encoding the
+    colours look washed out, and Vulkan Video refuses: turn HDR off on the host for those.
+  * On KDE Plasma, the graphics card can finish an HDR monitor's picture after the point where Hermes captures it, so
+    the stream is too dark with highlights that are too bright. Hermes logs a warning and shows a notification when
+    it sees this. To fix it, set the monitor's **Color accuracy** to **Prefer color accuracy** (System Settings >
+    Display & Monitor). Plasma says this can cost performance.
   * A good HDR experience relies on proper HDR display calibration both in the OS and in game. HDR calibration can
     differ significantly between client and host displays.
   * You may also need to tune the brightness slider or HDR calibration options in game to the different HDR brightness

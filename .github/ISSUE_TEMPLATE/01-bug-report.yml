@@ -129,8 +129,9 @@ body:
           echo "== session =="; echo "desktop=$XDG_CURRENT_DESKTOP session=$XDG_SESSION_TYPE"
           echo "== gpu ==";     lspci -nnk 2>/dev/null | grep -A3 -E "VGA|3D controller|Display controller"
           echo "== packages =="
-          pacman -Q 2>/dev/null | grep -Ei "hermes|evdi|^mesa|nvidia-utils|kscreen|gamescope"
-          rpm -qa  2>/dev/null | grep -Ei "hermes|evdi|nvidia-driver"
+          pacman -Q 2>/dev/null | grep -Ei "hermes|evdi|^mesa|nvidia-utils|kscreen|^kwin|gamescope"
+          rpm -qa  2>/dev/null | grep -Ei "hermes|evdi|nvidia-driver|^kwin"
+          dpkg-query -W 2>/dev/null | grep -Ei "hermes|evdi|^mesa|nvidia-driver|kscreen|^kwin|gamescope"
           echo "== drivers ==";  dkms status 2>/dev/null; lsmod | grep -E "hermes_kms|evdi"
           echo "== kms ==";      grep -H . /sys/module/hermes_kms/parameters/* 2>/dev/null
           echo "== drm ==";      ls -l /dev/dri/ /dev/dri/by-path/ 2>/dev/null

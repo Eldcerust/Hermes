@@ -22,6 +22,7 @@ extern "C" {
 
 // local includes
 #include "cuda.h"
+#include "game_hdr_glsl.h"
 #include "graphics.h"
 #include "misc.h"
 #include "src/logging.h"
@@ -86,6 +87,10 @@ namespace cuda {
 
   class img_t: public platf::img_t {
   public:
+    platf::pixel_memory_e pixel_memory() const override {
+      return platf::pixel_memory_e::gpu;
+    }
+
     tex_t tex;
   };
 
@@ -278,11 +283,19 @@ namespace cuda {
       }
 
       sws = std::move(*sws_opt);
+      if (sdr_tone_map_peak_nits > 0 && sws.apply_sdr_tone_map(pixel::make_tone_map(sdr_tone_map_peak_nits, egl::sdr_white_nits))) {
+        return -1;
+      }
 
       linear_interpolation = width != frame->width || height != frame->height;
       sws.linear = linear_interpolation;
 
       return 0;
+    }
+
+    bool enable_sdr_tone_map(float source_peak_nits) override {
+      sdr_tone_map_peak_nits = source_peak_nits;
+      return true;
     }
 
     void apply_colorspace() override {
@@ -328,13 +341,16 @@ namespace cuda {
     /// Channel layout of the frames this device converts.
     pixel::layout_e layout {pixel::layout_e::bgra8};
 
+    float sdr_tone_map_peak_nits {};  ///< 0 without a tone map.
+
     sws_t sws;
   };
 
   class cuda_ram_t: public cuda_t {
   public:
     int convert(platf::img_t &img) override {
-      return sws.load_ram(img, tex.array) || sws.convert(frame->data[0], frame->data[1], frame->linesize[0], frame->linesize[1], tex_obj(tex), stream.get());
+      // A positive convert() result means "not ready"; these are failures.
+      return sws.load_ram(img, tex.array) || sws.convert(frame->data[0], frame->data[1], frame->linesize[0], frame->linesize[1], tex_obj(tex), stream.get()) ? -1 : 0;
     }
 
     int set_frame(AVFrame *frame, AVBufferRef *hw_frames_ctx) override {
@@ -358,7 +374,7 @@ namespace cuda {
   class cuda_vram_t: public cuda_t {
   public:
     int convert(platf::img_t &img) override {
-      return sws.convert(frame->data[0], frame->data[1], frame->linesize[0], frame->linesize[1], tex_obj(((img_t *) &img)->tex), stream.get());
+      return sws.convert(frame->data[0], frame->data[1], frame->linesize[0], frame->linesize[1], tex_obj(((img_t *) &img)->tex), stream.get()) ? -1 : 0;
     }
   };
 
@@ -484,7 +500,8 @@ namespace cuda {
         return -1;
       }
 
-      auto sws_opt = egl::sws_t::make(width, height, frame->width, frame->height, sw_format);
+      // PQ needs 10 bits on its way to the tone map.
+      auto sws_opt = egl::sws_t::make(width, height, frame->width, frame->height, sdr_tone_map_peak_nits > 0 ? AV_PIX_FMT_P010 : sw_format);
       if (!sws_opt) {
         return -1;
       }
@@ -570,11 +587,16 @@ namespace cuda {
       return 0;
     }
 
-    /**
-     * @brief Configures shader parameters for the specified colorspace.
-     */
+    bool enable_sdr_tone_map(float source_peak_nits) override {
+      sdr_tone_map_peak_nits = source_peak_nits;
+      return true;
+    }
+
     void apply_colorspace() override {
       sws.apply_colorspace(colorspace);
+      if (sdr_tone_map_peak_nits > 0) {
+        sws.apply_sdr_tone_map(sdr_tone_map_peak_nits);
+      }
     }
 
     file_t file;
@@ -589,6 +611,7 @@ namespace cuda {
     egl::sws_t sws;
     egl::nv12_t nv12;
     AVPixelFormat sw_format;
+    float sdr_tone_map_peak_nits {};  ///< 0 without a tone map.
 
     int width, height;
 

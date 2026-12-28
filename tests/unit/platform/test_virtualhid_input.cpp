@@ -455,6 +455,268 @@ namespace {
     send(0x4C, MODIFIER_ALT, KEY_UP_EVENT_MAGIC);
   }
 
+  /// One stream on fake devices, for what it holds down.
+  class HeldInputTest: public VirtualHidInputTest {
+  protected:
+    std::shared_ptr<platf::input_t> platform = std::make_shared<platf::input_t>(new platf::input_raw_t("hermes-kms-1", fake_runtime()));
+    platf::input_raw_t *raw = static_cast<platf::input_raw_t *>(platform->get());
+    std::shared_ptr<input::input_t> stream = input::alloc_for_testing(mailbox, platform, std::make_unique<platf::client_input_raw_t>(*platform, fake_runtime()));
+
+    void TearDown() override {
+      input::reset(stream);
+      drain();
+      stream.reset();
+      drain();
+      VirtualHidInputTest::TearDown();
+    }
+
+    static void drain() {
+      while (auto task = task_pool.pop()) {
+        (*task)->run();
+      }
+    }
+
+    /// Queue a packet without handling it, as when several arrive together.
+    void queue(auto packet, std::uint32_t magic, crypto::PERM permission = crypto::PERM::_all_inputs) {
+      packet.header.magic = util::endian::little(magic);
+      packet.header.size = util::endian::big(static_cast<std::uint32_t>(sizeof(packet) - sizeof(packet.header.size)));
+      const auto *bytes = reinterpret_cast<const std::uint8_t *>(&packet);
+      input::passthrough(stream, std::vector<std::uint8_t>(bytes, bytes + sizeof(packet)), permission);
+    }
+
+    void key(short key_code, bool release, crypto::PERM permission = crypto::PERM::_all_inputs) {
+      NV_KEYBOARD_PACKET packet {};
+      packet.keyCode = util::endian::little(key_code);
+      queue(packet, release ? KEY_UP_EVENT_MAGIC : KEY_DOWN_EVENT_MAGIC, permission);
+    }
+
+    void button(int number, bool release, crypto::PERM permission = crypto::PERM::_all_inputs) {
+      NV_MOUSE_BUTTON_PACKET packet {};
+      packet.button = number;
+      queue(packet, release ? MOUSE_BUTTON_UP_EVENT_MAGIC_GEN5 : MOUSE_BUTTON_DOWN_EVENT_MAGIC_GEN5, permission);
+    }
+
+    void move(short x, short y) {
+      NV_REL_MOUSE_MOVE_PACKET packet {};
+      packet.deltaX = util::endian::big(x);
+      packet.deltaY = util::endian::big(y);
+      queue(packet, MOUSE_MOVE_REL_MAGIC_GEN5);
+    }
+
+    void scroll(short amount) {
+      NV_SCROLL_PACKET packet {};
+      packet.scrollAmt1 = packet.scrollAmt2 = util::endian::big(amount);
+      queue(packet, SCROLL_MAGIC_GEN5);
+    }
+
+    void hscroll(short amount) {
+      SS_HSCROLL_PACKET packet {};
+      packet.scrollAmount = util::endian::big(amount);
+      queue(packet, SS_HSCROLL_MAGIC);
+    }
+
+    /// Handle everything queued and list the mouse events it became.
+    std::vector<lvh::MouseEvent> mouse_events() {
+      std::vector<lvh::MouseEvent> events;
+      auto count = raw->mouse->submit_count();
+      while (auto task = task_pool.pop()) {
+        (*task)->run();
+        if (raw->mouse->submit_count() != count) {
+          count = raw->mouse->submit_count();
+          events.push_back(raw->mouse->last_submitted_event());
+        }
+      }
+      return events;
+    }
+  };
+
+  TEST_F(HeldInputTest, ReleaseHeldLetsGoOfKeysAndButtonsAndTheStreamGoesOn) {
+    key(0x41, false);
+    button(BUTTON_X2, false);
+    drain();
+    ASSERT_TRUE(raw->keyboard->last_submitted_event().pressed);
+    ASSERT_TRUE(raw->mouse->last_submitted_event().pressed);
+
+    input::release_held(stream);
+    drain();
+    EXPECT_EQ(raw->keyboard->last_submitted_event().key_code, 0x41);
+    EXPECT_FALSE(raw->keyboard->last_submitted_event().pressed);
+    EXPECT_EQ(raw->mouse->last_submitted_event().button, lvh::MouseButton::extra);
+    EXPECT_FALSE(raw->mouse->last_submitted_event().pressed);
+
+    // The client's own releases arrive late and change nothing.
+    const auto keys = raw->keyboard->submit_count();
+    const auto buttons = raw->mouse->submit_count();
+    key(0x41, true);
+    button(BUTTON_X2, true);
+    input::release_held(stream);
+    drain();
+    EXPECT_EQ(raw->keyboard->submit_count(), keys);
+    EXPECT_EQ(raw->mouse->submit_count(), buttons);
+
+    key(0x41, false);
+    button(BUTTON_X2, false);
+    drain();
+    EXPECT_TRUE(raw->keyboard->last_submitted_event().pressed);
+    EXPECT_TRUE(raw->mouse->last_submitted_event().pressed);
+  }
+
+  TEST_F(HeldInputTest, ASecondLeftClickInsideTheReleaseDelayIsItsOwnClick) {
+    button(BUTTON_LEFT, false);
+    button(BUTTON_LEFT, true);
+    button(BUTTON_LEFT, false);
+    drain();
+    EXPECT_EQ(raw->mouse->submit_count(), 3U);
+    EXPECT_EQ(raw->mouse->last_submitted_event().button, lvh::MouseButton::left);
+    EXPECT_TRUE(raw->mouse->last_submitted_event().pressed);
+
+    button(BUTTON_LEFT, true);
+    drain();
+    std::this_thread::sleep_for(20ms);
+    drain();
+    EXPECT_EQ(raw->mouse->submit_count(), 4U);
+    EXPECT_FALSE(raw->mouse->last_submitted_event().pressed);
+
+    // The right button can be held again.
+    button(BUTTON_RIGHT, false);
+    drain();
+    EXPECT_EQ(raw->mouse->last_submitted_event().button, lvh::MouseButton::right);
+    EXPECT_TRUE(raw->mouse->last_submitted_event().pressed);
+  }
+
+  TEST_F(HeldInputTest, ARelativeMoveSendsTheDelayedLeftReleaseFirst) {
+    button(BUTTON_LEFT, false);
+    button(BUTTON_LEFT, true);
+    NV_REL_MOUSE_MOVE_PACKET move {};
+    move.deltaX = util::endian::big<short>(5);
+    queue(move, MOUSE_MOVE_REL_MAGIC_GEN5);
+    button(BUTTON_LEFT, false);
+    drain();
+    EXPECT_EQ(raw->mouse->submit_count(), 4U);
+    EXPECT_TRUE(raw->mouse->last_submitted_event().pressed);
+
+    // Relative mode has no delay.
+    button(BUTTON_LEFT, true);
+    drain();
+    EXPECT_EQ(raw->mouse->submit_count(), 5U);
+    EXPECT_FALSE(raw->mouse->last_submitted_event().pressed);
+  }
+
+  TEST_F(HeldInputTest, ResetSendsADelayedLeftRelease) {
+    button(BUTTON_LEFT, false);
+    button(BUTTON_LEFT, true);
+    input::reset(stream);
+    drain();
+    EXPECT_EQ(raw->mouse->submit_count(), 2U);
+    EXPECT_EQ(raw->mouse->last_submitted_event().button, lvh::MouseButton::left);
+    EXPECT_FALSE(raw->mouse->last_submitted_event().pressed);
+  }
+
+  TEST_F(HeldInputTest, QueuedMovesAndScrollsAreSentAsOne) {
+    move(5, -7);
+    move(3, -1);
+    move(-1, 2);
+    auto events = mouse_events();
+    ASSERT_EQ(events.size(), 1U);
+    EXPECT_EQ(events[0].x, 7);
+    EXPECT_EQ(events[0].y, -6);
+
+    scroll(120);
+    scroll(90);
+    scroll(-30);
+    events = mouse_events();
+    ASSERT_EQ(events.size(), 1U);
+    EXPECT_EQ(events[0].kind, lvh::MouseEventKind::vertical_scroll);
+    EXPECT_EQ(events[0].high_resolution_scroll, 180);
+
+    hscroll(-120);
+    hscroll(-30);
+    events = mouse_events();
+    ASSERT_EQ(events.size(), 1U);
+    EXPECT_EQ(events[0].kind, lvh::MouseEventKind::horizontal_scroll);
+    EXPECT_EQ(events[0].high_resolution_scroll, -150);
+  }
+
+  TEST_F(HeldInputTest, ASumBeyond16BitsIsSentInParts) {
+    using move_t = std::pair<short, short>;
+    for (const auto &[first, second] : {
+           std::pair {move_t {32767, 1}, move_t {1, 1}},
+           std::pair {move_t {1, -32768}, move_t {1, -1}},
+           std::pair {move_t {32767, -32768}, move_t {1, -1}},
+         }) {
+      move(first.first, first.second);
+      move(second.first, second.second);
+      const auto events = mouse_events();
+      ASSERT_EQ(events.size(), 2U);
+      EXPECT_EQ(events[0].x, first.first);
+      EXPECT_EQ(events[0].y, first.second);
+      EXPECT_EQ(events[1].x, second.first);
+      EXPECT_EQ(events[1].y, second.second);
+    }
+
+    scroll(32767);
+    scroll(120);
+    auto events = mouse_events();
+    ASSERT_EQ(events.size(), 2U);
+    EXPECT_EQ(events[0].high_resolution_scroll, 32767);
+    EXPECT_EQ(events[1].high_resolution_scroll, 120);
+
+    hscroll(-32768);
+    hscroll(-120);
+    events = mouse_events();
+    ASSERT_EQ(events.size(), 2U);
+    EXPECT_EQ(events[0].high_resolution_scroll, -32768);
+    EXPECT_EQ(events[1].high_resolution_scroll, -120);
+  }
+
+  TEST_F(HeldInputTest, MovesAreNotMergedPastAButtonOrAScroll) {
+    move(1, 1);
+    move(1, 1);
+    button(BUTTON_RIGHT, false);
+    move(2, 2);
+    move(2, 2);
+    scroll(120);
+    move(3, 3);
+    const auto events = mouse_events();
+    ASSERT_EQ(events.size(), 5U);
+    EXPECT_EQ(events[0].x, 2);
+    EXPECT_EQ(events[1].kind, lvh::MouseEventKind::button);
+    EXPECT_EQ(events[2].x, 4);
+    EXPECT_EQ(events[3].kind, lvh::MouseEventKind::vertical_scroll);
+    EXPECT_EQ(events[4].x, 3);
+  }
+
+  TEST_F(HeldInputTest, ARevokedPermissionStillLetsHeldInputGo) {
+    constexpr auto none = static_cast<crypto::PERM>(0);
+    key(0x41, false);
+    button(BUTTON_X1, false);
+    drain();
+    key(0x41, true, none);
+    button(BUTTON_X1, true, crypto::PERM::input_kbd);
+    drain();
+    EXPECT_EQ(raw->keyboard->last_submitted_event().key_code, 0x41);
+    EXPECT_FALSE(raw->keyboard->last_submitted_event().pressed);
+    EXPECT_EQ(raw->mouse->last_submitted_event().button, lvh::MouseButton::side);
+    EXPECT_FALSE(raw->mouse->last_submitted_event().pressed);
+
+    // Presses stay blocked, and a release of something not held does nothing.
+    const auto keys = raw->keyboard->submit_count();
+    const auto buttons = raw->mouse->submit_count();
+    for (const auto permission : {none, crypto::PERM::input_controller}) {
+      for (const bool release : {false, true}) {
+        key(0x42, release, permission);
+        for (int number = 0; number <= BUTTON_X2 + 1; ++number) {
+          button(number, release, permission);
+        }
+      }
+    }
+    drain();
+    std::this_thread::sleep_for(20ms);
+    drain();
+    EXPECT_EQ(raw->keyboard->submit_count(), keys);
+    EXPECT_EQ(raw->mouse->submit_count(), buttons);
+  }
+
   TEST_F(VirtualHidInputTest, DualSenseIdentityIsDistinctAcrossRuntimesAndStableWhenRequested) {
     platf::input_raw_t one {"hermes-kms-1", fake_runtime()};
     platf::input_raw_t two {"hermes-kms-12", fake_runtime()};

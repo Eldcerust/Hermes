@@ -85,6 +85,13 @@ layer.
 - **Steam.** `stop-desktop-steam` shuts down a Steam running on the desktop
   first, since Steam runs once per user. The host's Discord IPC sockets are
   linked into the session's runtime directory.
+- **HDR.** A client that asks for HDR gets it when the host can encode it:
+  Gamescope runs with `--hdr-enabled`, and games get `DXVK_HDR=1` when
+  Gamescope's Vulkan layer is installed. The build from source in
+  `scripts/install.sh` leaves that layer out, so games stay in SDR with it. In
+  Steam mode, Steam's own display settings can turn HDR off. A session that
+  started in SDR stays in SDR when an HDR client resumes it. `"hdr": "off"`
+  keeps an app in SDR.
 
 ## Per-app settings
 

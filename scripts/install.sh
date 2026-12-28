@@ -16,7 +16,6 @@ set -euo pipefail
 
 HERMES_REPO="Open-Pantheon/Hermes"
 KMS_REPO="Open-Pantheon/Hermes-KMS"
-KMS_RELEASE="v0.4.1"  # Stable release matching Hermes 0.8.1 and current nightlies / UAPI 14
 KMS_DEVELOPMENT_BRANCH="main"
 GAMESCOPE_REPO="Open-Pantheon/hermescope"
 GAMESCOPE_BRANCH="hermes"
@@ -46,14 +45,25 @@ need_reboot=0
 config_changed=0
 config_backed_up=0
 service_was_active=0
+kernel_modules_dir=/lib/modules
+restart_pending=0
 updated_hermes=0
+hermes_apt_flags=()
 updated_kms=0
 updated_gamescope=0
 updated_evdi=0
 kms_source_dir=""
 kms_fedora_broker_rpm=""
-kms_expected_version="${KMS_RELEASE#v}"
+# The newest Hermes-KMS release and its files, once find_kms_release looked it up.
+KMS_RELEASE=""
+kms_release_assets=""
+kms_expected_version=""
 notes=()
+
+# What the exit handler needs to explain a run that stopped early.
+current_step="the checks before installing"
+last_command=""
+failure_explained=0
 
 # ---------------------------------------------------------------------------
 # Output and questions
@@ -64,11 +74,15 @@ else
   bold='' dim='' red='' green='' yellow='' reset=''
 fi
 
-step() { printf '\n%s==> %s%s\n' "$bold" "$*" "$reset"; }
+step() {
+  current_step=$*
+  printf '\n%s==> %s%s\n' "$bold" "$*" "$reset"
+}
 info() { printf '    %s\n' "$*"; }
 ok() { printf '    %s%s%s\n' "$green" "$*" "$reset"; }
 warn() { printf '    %s%s%s\n' "$yellow" "$*" "$reset" >&2; }
 die() {
+  failure_explained=1
   printf '%serror:%s %s\n' "$red" "$reset" "$*" >&2
   exit 1
 }
@@ -86,16 +100,28 @@ explain() {
 # itself arrives on stdin (curl | bash); with --yes, or with no terminal at
 # all, the default is taken and said.
 ask() {
-  local question=$1 default=$2 hint answer
-  [ "$default" = y ] && hint='[Y/n]' || hint='[y/N]'
-  if [ "$ASSUME_YES" = 1 ] || ! { : </dev/tty; } 2>/dev/null; then
+  local question=$1 default=$2 hint
+  if [ "$ASSUME_YES" = 1 ] || ! has_terminal; then
+    [ "$default" = y ] && hint='[Y/n]' || hint='[y/N]'
     printf '    %s %s %s\n' "$question" "$hint" "$default"
     [ "$default" = y ]
     return
   fi
+  ask_terminal "$question" "$default"
+}
+
+has_terminal() {
+  { : </dev/tty; } 2>/dev/null
+}
+
+# Asks a person, whatever --yes says. The third argument is the answer when
+# the terminal closes without one; the default if it is left out.
+ask_terminal() {
+  local question=$1 default=$2 unanswered=${3:-$2} hint answer
+  [ "$default" = y ] && hint='[Y/n]' || hint='[y/N]'
   while true; do
     printf '    %s%s%s %s ' "$bold" "$question" "$reset" "$hint"
-    IFS= read -r answer </dev/tty || answer=''
+    IFS= read -r answer </dev/tty || answer=$unanswered
     answer=${answer:-$default}
     case "${answer,,}" in
       y | yes) return 0 ;;
@@ -104,8 +130,15 @@ ask() {
   done
 }
 
+# What an update question is about, printed right before it.
+show_versions() {
+  info "Installed: $1"
+  info "Available: $2"
+}
+
 # Commands are shown before they run, and only shown with --dry-run.
 run() {
+  last_command=$*
   printf '    %s$ %s%s\n' "$dim" "$*" "$reset"
   [ "$DRY_RUN" = 1 ] || "$@"
 }
@@ -127,15 +160,21 @@ Usage: install.sh [options]
 
 Installs or updates Hermes and its existing ecosystem components.
 
+Tested on Arch, CachyOS, Ubuntu 24.04/26.04, Fedora 43/44/45, PikaOS 4 and
+Debian testing/unstable. Elsewhere it looks for apt, dnf or pacman, says that
+the system is untested, and only installs a package whose dependencies the
+system can satisfy.
+
 Options:
   --update    update installed Hermes and existing components only
   --prelogin-access
               grant this account read access to the existing Hermes-KMS host
               render node for pre-login streaming
   --nightly   install the rolling nightly build of main instead of the
-              latest release (the default Hermes-KMS release is ${KMS_RELEASE})
+              latest release (Hermes-KMS always comes from its latest one)
   --yes       take the default answer to every question (optional pieces
-              that default to no stay off)
+              that default to no stay off); a system the installer was not
+              tested on still has to be confirmed in a terminal
   --dry-run   show what would run without changing anything
   -h, --help  show this help
 
@@ -146,34 +185,194 @@ Environment:
 EOF
 }
 
+# The package family (arch, ubuntu for every apt system, or fedora) and the
+# release of the packages to use from it.
 distro=""
 distro_version=""
+# 1 on the systems listed in detect_distro. Anywhere else the installer says
+# that the system is untested, and asks before it goes on.
+distro_tested=1
+# 1 where Hermes publishes a package built for that very release. Elsewhere one
+# built for another system is used, so the installer checks first that it fits.
+distro_packaged=1
+distro_checked=0
+distro_label=""
+distro_ids=""
+# Package releases to try where none is built for the system, best guess first.
+release_candidates=()
+# Extra apt-get options where the package was built for another system.
+apt_guard=()
+
+os_release_file() {
+  local file
+  for file in /etc/os-release /usr/lib/os-release; do
+    if [ -r "$file" ]; then
+      printf '%s\n' "$file"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# The family whose package database holds the system's C library. Finding a
+# tool in PATH says little: apt, dnf and pacman can each be installed as an
+# ordinary program on a system that another one manages.
+package_database_family() {
+  if command -v apt-get >/dev/null 2>&1 &&
+    dpkg-query -W -f='${db:Status-Status}\n' libc6 2>/dev/null | grep -Fxq installed; then
+    echo ubuntu
+  elif command -v pacman >/dev/null 2>&1 && pacman -Q glibc >/dev/null 2>&1; then
+    echo arch
+  elif command -v dnf >/dev/null 2>&1 && rpm -q glibc >/dev/null 2>&1; then
+    echo fedora
+  else
+    return 1
+  fi
+}
+
+# Package managers Hermes publishes nothing for, to name in the message.
+other_package_managers() {
+  local tool found=""
+  for tool in zypper xbps-install apk emerge eopkg nix-env guix swupd slackpkg urpmi; do
+    if command -v "$tool" >/dev/null 2>&1; then found="${found:+$found, }$tool"; fi
+  done
+  printf '%s\n' "$found"
+}
+
+family_packages() {
+  case "$distro" in
+    arch) echo Arch ;;
+    ubuntu) echo Ubuntu ;;
+    fedora) echo Fedora ;;
+  esac
+}
+
+package_manager_name() {
+  case "$distro" in
+    arch) echo pacman ;;
+    ubuntu) echo apt ;;
+    fedora) echo dnf ;;
+    *) other_package_managers ;;
+  esac
+}
+
+# How to call this system in a message.
+system_name() {
+  if [ "$distro_packaged" = 1 ]; then
+    echo "${distro}${distro_version:+ $distro_version}"
+  else
+    echo "$distro_label"
+  fi
+}
 
 detect_distro() {
-  [ -r /etc/os-release ] || die "cannot read /etc/os-release; this installer supports Arch, CachyOS, Ubuntu and Fedora."
-  # shellcheck disable=SC1091
-  . /etc/os-release
-  local ids=" ${ID:-} ${ID_LIKE:-} "
-  distro_version=${VERSION_ID:-}
+  local file ids others
+  # Declared here so that values from the caller's environment do not count.
+  local ID='' ID_LIKE='' VERSION_ID='' PRETTY_NAME='' NAME='' UBUNTU_CODENAME=''
+  if file=$(os_release_file); then
+    # shellcheck disable=SC1090
+    . "$file"
+  fi
+  ids=" ${ID} ${ID_LIKE} "
+  distro_label=${PRETTY_NAME:-${NAME:-this distribution}}
+  distro_ids="ID=${ID:-?} ID_LIKE=${ID_LIKE:-?} VERSION_ID=${VERSION_ID:-?}"
+  distro_version=$VERSION_ID
+  distro_checked=1
   case "$ids" in
     *" arch "* | *" cachyos "*) distro=arch ;;
     *" fedora "*) distro=fedora ;;
     *" ubuntu "*) distro=ubuntu ;;
-    *) die "${PRETTY_NAME:-this distribution} is not supported here. Hermes packages exist for Arch/CachyOS, Ubuntu 24.04/26.04 and Fedora 43/44/45; see https://github.com/${HERMES_REPO}#installing." ;;
+    *) distro=$(package_database_family) || distro="" ;;
   esac
   # Derivatives report their own VERSION_ID; the packages follow the base.
-  if [ "$distro" = ubuntu ] && [ "${ID:-}" != ubuntu ] && [ -n "${UBUNTU_CODENAME:-}" ]; then
+  if [ "$distro" = ubuntu ] && [ "$ID" != ubuntu ] && [ -n "$UBUNTU_CODENAME" ]; then
     case "$UBUNTU_CODENAME" in
       noble) distro_version=24.04 ;;
       resolute) distro_version=26.04 ;;
     esac
+  elif [ "$distro" = fedora ] && [ "$ID" != fedora ] && command -v rpm >/dev/null 2>&1; then
+    distro_version=$(rpm -E '%{?fedora}' 2>/dev/null || true)
+    distro_version=${distro_version:-$VERSION_ID}
   fi
+
+  case "${ID}:${distro_version}" in
+    arch:* | cachyos:* | ubuntu:24.04 | ubuntu:26.04 | fedora:43 | fedora:44 | fedora:45)
+      distro_tested=1
+      distro_packaged=1
+      return 0
+      ;;
+    # The newest Ubuntu package installs on these, until a library it needs
+    # changes there. Debian's stable releases have a VERSION_ID and older
+    # libraries; testing and unstable have none. PikaOS follows unstable since
+    # version 4.
+    pika:4 | debian:) distro_tested=1 ;;
+    *) distro_tested=0 ;;
+  esac
+  distro_packaged=0
+  if [ -z "$distro" ]; then
+    others=$(other_package_managers)
+    if [ -n "$others" ]; then
+      die "found ${others} on ${distro_label}, but Hermes has no package for it yet. The installer needs apt, dnf or pacman."
+    fi
+    die "could not find a package manager this installer can use on ${distro_label}. It needs apt, dnf or pacman."
+  fi
+  # Library transitions on a rolling system can make apt propose removing
+  # half the desktop; with -y it would go ahead.
+  apt_guard=(--no-remove)
+}
+
+# Going on here is the user's decision, so --yes does not make it for them.
+confirm_untested_system() {
+  [ "$distro_tested" = 0 ] || return 0
+  warn "This installer has not been tested on ${distro_label} yet, so it may fail."
+  explain <<EOF
+The system uses $(package_manager_name), so the installer can try the Hermes packages built for
+$(family_packages). It does not install one whose dependencies are missing here. A later
+step, such as a display driver, may still fail or need setting up by hand.
+EOF
+  if [ "$DRY_RUN" = 1 ]; then
+    info "Dry-run: would ask whether to continue on this untested system, even with --yes."
+    return 0
+  fi
+  if ! has_terminal; then
+    # Not a failure to report: nobody has been asked yet.
+    distro_checked=0
+    die "continuing on an untested system needs your confirmation, and there is no terminal to ask in. Nothing was changed; run the installer in a terminal."
+  fi
+  if ! ask_terminal "Continue on this untested system?" y n; then
+    info "Nothing was changed."
+    exit 0
+  fi
+}
+
+# Shown whenever a run ends early on a system Hermes has no package of its own for.
+explain_unpackaged_failure() {
+  cat <<EOF
+
+    This does not mean that Hermes is incompatible with ${distro_label}. It only
+    means that this installer could not set it up there automatically.
+
+    Please open an issue, so that support for your system can be added:
+      https://github.com/${HERMES_REPO}/issues/new?template=04-install-build.yml
+    and include the output above and these lines:
+      System:          ${distro_label} (${distro_ids})
+      Kernel:          $(uname -r)
+      Package manager: $(package_manager_name | grep . || echo "none recognized")
+      Stopped during:  ${current_step}
+
+    Installing a package by hand or building from source may still work:
+      https://open-pantheon.github.io/Hermes/getting_started
+EOF
+}
+
+apt_install() {
+  as_root apt-get install -y ${apt_guard[@]+"${apt_guard[@]}"} "$@"
 }
 
 pkg_install() {
   case "$distro" in
     arch) as_root pacman -S --needed --noconfirm "$@" ;;
-    ubuntu) as_root apt-get install -y "$@" ;;
+    ubuntu) apt_install "$@" ;;
     fedora) as_root dnf install -y "$@" ;;
   esac
 }
@@ -181,16 +380,113 @@ pkg_install() {
 install_local_package() {
   case "$distro" in
     arch) as_root pacman -U --noconfirm "$@" ;;
-    ubuntu) as_root apt-get install -y "$@" ;;
+    ubuntu) apt_install "$@" ;;
     fedora) as_root dnf install -y "$@" ;;
   esac
 }
 
-workdir=""
-cleanup() {
-  [ -z "$workdir" ] || rm -rf -- "$workdir"
+# The driver packages recommend linux-headers-generic. On Debian that is the
+# headers of Debian's own kernel, which a derivative with another kernel does
+# not run, and DKMS would build for it. The right headers are in place by now.
+install_driver_package() {
+  if [ "$distro" = ubuntu ] && [ "$distro_packaged" = 0 ]; then
+    apt_install --no-install-recommends "$@"
+  else
+    install_local_package "$@"
+  fi
 }
-trap cleanup EXIT
+
+# Asks the package manager whether it could install a file, changing nothing.
+# pacman makes that check itself before it installs.
+package_fits() {
+  local file=$1 output
+  case "$distro" in
+    ubuntu)
+      if output=$(LC_ALL=C apt-get install --simulate --no-remove -y ${hermes_apt_flags[@]+"${hermes_apt_flags[@]}"} "$file" 2>&1); then return 0; fi
+      printf '%s\n' "$output" | grep -E 'Depends:|^E: ' | head -n 6 | explain || true
+      return 1
+      ;;
+    fedora) as_root dnf install -y --setopt=install_weak_deps=False --setopt=tsflags=test "$file" ;;
+    *) return 0 ;;
+  esac
+}
+
+# The releases a set of assets has Hermes packages for, newest first.
+package_releases() {
+  local assets=$1
+  case "$distro" in
+    ubuntu) printf '%s\n' "$assets" | sed -nE 's#^.*/hermes_[0-9][^/]*_ubuntu([0-9]+[.][0-9]+)_amd64[.]deb$#\1#p' ;;
+    fedora) printf '%s\n' "$assets" | sed -nE 's#^.*/hermes-[0-9][^/]*[.]fc([0-9]+)[.]x86_64[.]rpm$#\1#p' ;;
+  esac | sort -Vru
+}
+
+# Without a package for this system, line up the releases worth trying: the base
+# it names, if there is a package for it, and then the others, newest first.
+order_package_releases() {
+  local assets=$1 release named=$distro_version
+  [ "$distro_packaged" = 0 ] && [ "$distro" != arch ] || return 0
+  release_candidates=()
+  while IFS= read -r release; do
+    [ -n "$release" ] || continue
+    if [ "$release" = "$named" ]; then
+      release_candidates=("$release" ${release_candidates[@]+"${release_candidates[@]}"})
+    else
+      release_candidates+=("$release")
+    fi
+  done < <(package_releases "$assets")
+  if [ "${#release_candidates[@]}" -gt 0 ]; then
+    distro_version=${release_candidates[0]}
+  fi
+}
+
+# Download the Hermes package to hermes_file. Without a package for this system,
+# that is the first candidate the package manager can install.
+hermes_file=""
+fetch_hermes_package() {
+  local assets=$1 url release
+  if [ "${#release_candidates[@]}" = 0 ] || [ "$DRY_RUN" = 1 ]; then
+    url=$(release_asset_url "$assets" "$(hermes_package_pattern)")
+    hermes_file="${workdir}/$(url_basename "$url")"
+    download_verified "$url" "$hermes_file" ||
+      die "the Hermes package could not be downloaded or did not pass its check; Hermes was not changed."
+    if [ "${#release_candidates[@]}" -gt 0 ]; then
+      info "Dry-run: would use the first of these $(family_packages) packages that fits: ${release_candidates[*]}."
+    fi
+    return 0
+  fi
+  for release in "${release_candidates[@]}"; do
+    distro_version=$release
+    url=$(release_asset_url "$assets" "$(hermes_package_pattern)")
+    hermes_file="${workdir}/$(url_basename "$url")"
+    download_verified "$url" "$hermes_file" ||
+      die "the Hermes package could not be downloaded or did not pass its check; Hermes was not changed."
+    info "Checking whether the $(family_packages) ${release} package fits ${distro_label}..."
+    if package_fits "$hermes_file"; then
+      ok "The $(family_packages) ${release} package fits."
+      return 0
+    fi
+    warn "The $(family_packages) ${release} package does not fit."
+  done
+  return 1
+}
+
+workdir=""
+# Also explains a run that a failing command ended: without this the output
+# would simply stop, with nothing said about what is and is not installed.
+on_exit() {
+  local status=$?
+  [ -z "$workdir" ] || rm -rf -- "$workdir"
+  # 128 and up is a signal, such as Ctrl-C.
+  if [ "$status" -eq 0 ] || [ "$status" -ge 128 ] || [ "$distro_checked" = 0 ]; then
+    return 0
+  fi
+  if [ "$failure_explained" = 0 ]; then
+    printf '\n%serror:%s the installer stopped during "%s".\n' "$red" "$reset" "$current_step" >&2
+    [ -z "$last_command" ] || printf '    The last command it ran was: %s\n' "$last_command" >&2
+  fi
+  [ "$distro_packaged" = 1 ] || explain_unpackaged_failure >&2
+}
+trap on_exit EXIT
 
 # GitHub API reads. Without a token the anonymous limit (60 requests an hour
 # per address) applies; GITHUB_TOKEN or GH_TOKEN raises it. The header goes
@@ -257,9 +553,11 @@ download() {
 
 # Download a release asset and check it against the digest GitHub published
 # for it. Releases that predate asset digests are still accepted over HTTPS.
+# The caller decides whether the run can go on without the file, and must not
+# install it when this fails.
 download_verified() {
   local url=$1 dest=$2 expected actual
-  download "$url" "$dest"
+  download "$url" "$dest" || { warn "Could not download ${dest##*/}."; return 1; }
   [ "$DRY_RUN" = 1 ] && return 0
   expected=$(asset_digest "$url")
   if [ -z "$expected" ]; then
@@ -268,7 +566,10 @@ download_verified() {
   fi
   actual=$(sha256sum "$dest")
   actual=${actual%% *}
-  [ "$actual" = "$expected" ] || die "Checksum mismatch for ${dest##*/} against GitHub's published digest; aborting."
+  if [ "$actual" != "$expected" ]; then
+    warn "Checksum mismatch for ${dest##*/} against GitHub's published digest; it will not be installed."
+    return 1
+  fi
   ok "Verified ${dest##*/} against GitHub's published SHA-256 digest."
 }
 
@@ -283,6 +584,30 @@ kernel_headers_package() {
     ubuntu) echo "linux-headers-$(uname -r)" ;;
     fedora) echo "kernel-devel-$(uname -r)" ;;
   esac
+}
+
+kernel_headers_present() {
+  [ -f "${kernel_modules_dir}/$(uname -r)/build/Makefile" ]
+}
+
+# What DKMS needs to build a driver. The headers package may have another name
+# or be gone from the repositories, and apt reports an error on every run while
+# an unrelated package is half-installed. Neither matters when the tools and
+# the running kernel's headers are there.
+install_driver_build_tools() {
+  local headers
+  local -a tools
+  headers=$(kernel_headers_package)
+  case "$distro" in
+    arch) tools=(base-devel dkms) ;;
+    ubuntu) tools=(build-essential dkms) ;;
+    fedora) tools=(make gcc dkms) ;;
+  esac
+  pkg_install "${tools[@]}" "$headers" && return 0
+  kernel_headers_present || return 1
+  info "The headers of the running kernel are already installed; trying without the ${headers} package."
+  pkg_install "${tools[@]}" && return 0
+  command -v dkms >/dev/null 2>&1 && command -v make >/dev/null 2>&1 && command -v gcc >/dev/null 2>&1
 }
 
 # Gamescope's wlroots needs newer libwayland, libdrm and libxkbcommon than
@@ -360,27 +685,47 @@ release_asset_url() {
   printf '%s\n' "$assets" | grep -E "$pattern" | head -n1 || true
 }
 
-# The native Hermes-KMS package of the pinned release: core (the DKMS module)
-# or broker (the private-seat helper). Fedora's are noarch DKMS packages that
-# only depend on dkms, acl, kmod, make and gcc, so when the release has no
-# build for this Fedora release, another Fedora build of the same version is
-# the same package; dnf still resolves its dependencies before installing.
+# Looks up the newest Hermes-KMS release, once per run. When GitHub does not
+# answer, KMS_RELEASE stays empty and the next caller tries again.
+find_kms_release() {
+  local assets tag
+  [ -z "$KMS_RELEASE" ] || return 0
+  assets=$(release_assets "$KMS_REPO" latest) || return 1
+  tag=${assets%%$'\n'*}
+  tag=${tag#*/releases/download/}
+  tag=${tag%%/*}
+  if ! [[ "$tag" =~ ^v[0-9]+[.][0-9]+[.][0-9]+$ ]]; then
+    warn "Could not tell the version of the latest Hermes-KMS release."
+    return 1
+  fi
+  KMS_RELEASE=$tag
+  kms_release_assets=$assets
+  kms_expected_version=${tag#v}
+}
+
+# The native Hermes-KMS package of a release: core (the DKMS module), broker
+# (the private-seat helper) or compositor (GPU rendering for KWin). Fedora's
+# core and broker are noarch packages that only depend on dkms, acl, kmod, make
+# and gcc, so when the release has no build for this Fedora release, another
+# Fedora build of the same version is the same package; dnf still resolves its
+# dependencies before installing.
 kms_package_url() {
-  local assets=$1 kind=$2 name url
+  local assets=$1 kind=$2 name url arch=any deb=all rpm=noarch
   case "$kind" in
     core) name=hermes-kms-dkms ;;
     broker) name=hermes-kms-seatd ;;
+    compositor) name=hermes-kms-compositor arch=x86_64 deb=amd64 rpm=x86_64 ;;
     *) return 1 ;;
   esac
   case "$distro" in
-    arch) release_asset_url "$assets" "/${name}-git-[0-9][^/]*-any[.]pkg[.]tar[.]zst$" ;;
-    ubuntu) release_asset_url "$assets" "/${name}_[0-9][^/]*_all[.]deb$" ;;
+    arch) release_asset_url "$assets" "/${name}-git-[0-9][^/]*-${arch}[.]pkg[.]tar[.]zst$" ;;
+    ubuntu) release_asset_url "$assets" "/${name}_[0-9][^/]*_${deb}[.]deb$" ;;
     fedora)
-      url=$(release_asset_url "$assets" "/${name}-[0-9][^/]*[.]fc${distro_version}[.]noarch[.]rpm$")
+      url=$(release_asset_url "$assets" "/${name}-[0-9][^/]*[.]fc${distro_version}[.]${rpm}[.]rpm$")
       if [ -z "$url" ]; then
-        url=$(release_asset_url "$assets" "/${name}-[0-9][^/]*[.]fc[0-9]+[.]noarch[.]rpm$")
+        url=$(release_asset_url "$assets" "/${name}-[0-9][^/]*[.]fc[0-9]+[.]${rpm}[.]rpm$")
         if [ -n "$url" ]; then
-          info "No Fedora ${distro_version} build of ${name} ${KMS_RELEASE}; using $(url_basename "$url") (noarch, same release)." >&2
+          info "No Fedora ${distro_version} build of ${name} ${KMS_RELEASE}; using $(url_basename "$url") (same release)." >&2
         fi
       fi
       printf '%s\n' "$url"
@@ -388,24 +733,62 @@ kms_package_url() {
   esac
 }
 
+# Like download_verified, with the checksums of the Hermes-KMS release. A file
+# without a checksum fails too.
 download_checked_kms() {
   local assets=$1 url=$2 dest=$3 checksum_url checksum_file expected actual
   checksum_url=$(release_asset_url "$assets" '/SHA256SUMS$')
-  [ -n "$checksum_url" ] || die "No SHA256SUMS in Hermes-KMS ${KMS_RELEASE}."
-  download "$url" "$dest"
+  if [ -z "$checksum_url" ]; then
+    warn "No SHA256SUMS in Hermes-KMS ${KMS_RELEASE}; ${dest##*/} will not be installed."
+    return 1
+  fi
+  download "$url" "$dest" || { warn "Could not download ${dest##*/}."; return 1; }
   checksum_file="${workdir}/kms-SHA256SUMS"
-  download "$checksum_url" "$checksum_file"
+  download "$checksum_url" "$checksum_file" ||
+    { warn "Could not download the checksums of Hermes-KMS ${KMS_RELEASE}; ${dest##*/} will not be installed."; return 1; }
   [ "$DRY_RUN" = 1 ] && return 0
   expected=$(awk -v filename="${dest##*/}" '$2 == filename || $2 == "*" filename {print $1; exit}' "$checksum_file")
-  [ "${#expected}" -eq 64 ] || die "Missing SHA-256 checksum for ${dest##*/}."
+  if [ "${#expected}" -ne 64 ]; then
+    warn "Missing SHA-256 checksum for ${dest##*/}; it will not be installed."
+    return 1
+  fi
   actual=$(sha256sum "$dest")
-  [ "${actual%% *}" = "$expected" ] || die "Checksum mismatch for ${dest##*/}; aborting."
+  if [ "${actual%% *}" != "$expected" ]; then
+    warn "Checksum mismatch for ${dest##*/}; it will not be installed."
+    return 1
+  fi
   ok "Verified ${dest##*/} against the release checksums."
+}
+
+# Installs the driver of the release found, together with the helper packages
+# that are already there: they depend on the driver's exact version. Returns 2
+# when one could not be downloaded or checked, so that none was installed.
+install_kms_packages() {
+  local kind name url file files=()
+  for kind in core broker compositor; do
+    case "$kind" in
+      core) name=$(kms_core_package_name) ;;
+      broker) name=$(kms_broker_package_name) ;;
+      compositor) name=$(kms_compositor_package_name) ;;
+    esac
+    if [ "$kind" != core ] && [ -z "$(installed_package_version "$name" || true)" ]; then
+      continue
+    fi
+    url=$(kms_package_url "$kms_release_assets" "$kind")
+    if [ -z "$url" ]; then
+      warn "Hermes-KMS ${KMS_RELEASE} has no ${name} package for this system."
+      return 1
+    fi
+    file="${workdir}/$(url_basename "$url")"
+    download_checked_kms "$kms_release_assets" "$url" "$file" || return 2
+    files+=("$file")
+  done
+  install_driver_package "${files[@]}" || return 1
 }
 
 # DKMS checks must match the complete version and running kernel.
 has_kms_installed() {
-  [ "$DRY_RUN" = 0 ] || return 1
+  [ "$DRY_RUN" = 0 ] && [ -n "$kms_expected_version" ] || return 1
   command -v dkms >/dev/null 2>&1 || return 1
   dkms status -m hermes-kms 2>/dev/null | awk -F '[/,:]' \
     -v expected_version="$kms_expected_version" -v expected_kernel="$(uname -r)" \
@@ -423,6 +806,12 @@ has_kms_installed() {
       if (version_ok && kernel == expected_kernel && state ~ /^installed([[:space:]]|$)/) found = 1
     }
     END { exit !found }'
+}
+
+# Without the new packages, a driver that was installed before stays in use.
+use_installed_kms() {
+  kms_expected_version=$(kms_base_version "$1")
+  if has_kms_installed; then kms_ready=1; fi
 }
 
 verify_kms_installed() {
@@ -499,21 +888,17 @@ kms_runtime_diagnostics() {
 }
 
 
-# The package manager is authoritative; the digest cache avoids repeated
-# installation of rolling assets which may keep the same version string.
-installer_state_dir() {
-  printf '%s\n' "${XDG_STATE_HOME:-$HOME/.local/state}/hermes/installer"
-}
-
 installed_package_version() {
-  local pkg=$1
+  local pkg=$1 version
   case "$distro" in
     arch) command -v pacman >/dev/null 2>&1 || return 1
       pacman -Q "$pkg" 2>/dev/null | awk 'NR == 1 { print $2 }' ;;
     ubuntu) command -v dpkg-query >/dev/null 2>&1 || return 1
       dpkg-query -W -f='${Version}' "$pkg" 2>/dev/null ;;
+    # For a missing package rpm says so on stdout, where a version is expected.
     fedora) command -v rpm >/dev/null 2>&1 || return 1
-      rpm -q --qf '%{VERSION}-%{RELEASE}\n' "$pkg" 2>/dev/null ;;
+      version=$(rpm -q --qf '%{VERSION}-%{RELEASE}\n' "$pkg" 2>/dev/null) || return 1
+      printf '%s\n' "$version" ;;
   esac
 }
 
@@ -568,6 +953,9 @@ kms_broker_package_name() {
   case "$distro" in arch) echo hermes-kms-seatd-git ;; *) echo hermes-kms-seatd ;; esac
 }
 
+kms_compositor_package_name() {
+  case "$distro" in arch) echo hermes-kms-compositor-git ;; *) echo hermes-kms-compositor ;; esac
+}
 gamescope_package_name() { echo gamescope-hermes; }
 
 hermes_asset_version() {
@@ -586,6 +974,33 @@ hermes_asset_version() {
   esac
 }
 
+# Whether the running kernel is no longer installed, as after a kernel update
+# on Arch. Modules for it can no longer be built or loaded.
+running_kernel_replaced() {
+  [ ! -d "${kernel_modules_dir}/$(uname -r)/kernel" ] && ! kernel_headers_present
+}
+
+# Says which installed kernels have Hermes-KMS and which do not.
+kms_restart_note() {
+  local dir kernel status ready="" missing=""
+  for dir in "${kernel_modules_dir}"/*/kernel; do
+    [ -d "$dir" ] || continue
+    kernel=${dir%/kernel}
+    kernel=${kernel##*/}
+    status=$(dkms status -m hermes-kms -k "$kernel" 2>/dev/null || true)
+    if [[ "$status" == *': installed'* ]]; then
+      ready+=", $kernel"
+    else
+      missing+=", $kernel"
+    fi
+  done
+  printf 'The running kernel %s is no longer installed. Restart before updating or testing Hermes-KMS.' "$(uname -r)"
+  if [ -n "$ready" ]; then printf ' It is ready for: %s.' "${ready#, }"; fi
+  if [ -n "$missing" ]; then
+    printf ' It is missing for: %s. After starting that kernel, run this updater again.' "${missing#, }"
+  fi
+}
+
 # Prints newer, older or same for candidate relative to installed version.
 candidate_relation() {
   local installed=$1 candidate=$2 result first
@@ -598,25 +1013,27 @@ candidate_relation() {
     elif [ "$result" -lt 0 ]; then echo older
     else echo same; fi
   else
-    first=$(printf '%s\n%s\n' "$installed" "$candidate" | LC_ALL=C sort -V | head -n1)
-    if [ "$first" = "$candidate" ]; then echo older; else echo newer; fi
+    # sort -V puts "+" before "-", and so 0.8.1+<build>-1 before 0.8.1-1. rpm
+    # compares version and release apart; "~" sorts before everything.
+    first=$(printf '%s\n%s\n' "${installed/-/\~}" "${candidate/-/\~}" | LC_ALL=C sort -V | head -n1)
+    if [ "$first" = "${candidate/-/\~}" ]; then echo older; else echo newer; fi
   fi
 }
 
-cached_asset_matches() {
-  local component=$1 digest=$2 file
-  [ "$DRY_RUN" = 0 ] || return 1
-  file="$(installer_state_dir)/${component}.sha256"
-  [ -f "$file" ] && [ "$(cat "$file")" = "$digest" ]
+# Two builds of the same version differ only in what follows the "+": the time of
+# the commit and its name. Older builds have only the name, which says nothing
+# about which one is newer, but package managers sort by it.
+unordered_builds() {
+  local build='^([^+]+)[+]([0-9]{14}[.])?[0-9a-f]{7,40}(-.*)?$' version time
+  [ "$1" != "$2" ] && [[ "$1" =~ $build ]] || return 1
+  version=${BASH_REMATCH[1]} time=${BASH_REMATCH[2]}
+  [[ "$2" =~ $build ]] && [ "${BASH_REMATCH[1]}" = "$version" ] || return 1
+  [ -z "$time" ] || [ -z "${BASH_REMATCH[2]}" ]
 }
 
-remember_asset() {
-  [ "$DRY_RUN" = 0 ] || return 0
-  local component=$1 digest=$2 path
-  path="$(installer_state_dir)/${component}.sha256"
-  mkdir -p "$(dirname "$path")"
-  [ ! -L "$path" ] || { warn "Refusing symlinked installer cache: $path"; return 1; }
-  printf '%s\n' "$digest" >"$path"
+# apt refuses a package it sorts below the installed one unless it is told to.
+allow_hermes_downgrade() {
+  if [ "$distro" = ubuntu ]; then hermes_apt_flags=(--allow-downgrades); fi
 }
 
 backup_config_for_update() {
@@ -626,8 +1043,8 @@ backup_config_for_update() {
   file=$(config_file)
   [ -f "$file" ] || return 0
   [ ! -L "$file" ] || { warn "Refusing symlinked Hermes configuration: $file"; return 1; }
-  backup=$(mktemp "${file}.bak.XXXXXXXX")
-  cp -p -- "$file" "$backup"
+  backup=$(mktemp "${file}.bak.XXXXXXXX") || return 1
+  cp -p -- "$file" "$backup" || return 1
   config_backed_up=1
   ok "Preserved Hermes configuration at $backup"
 }
@@ -639,6 +1056,53 @@ kms_installed_version() {
   command -v dkms >/dev/null 2>&1 || return 1
   dkms status -m hermes-kms 2>/dev/null |
     awk -F '[/,:]' '$1 == "hermes-kms" && $2 != "" { print $2; exit }'
+}
+
+# The full version of the release's driver package, which on Arch also names the
+# commit, or the version of the release when it has no package for this system.
+kms_release_version() {
+  local name
+  name=$(url_basename "$(kms_package_url "$kms_release_assets" core 2>/dev/null)")
+  case "$distro" in
+    arch) name=${name#hermes-kms-dkms-git-} name=${name%-any.pkg.tar.zst} ;;
+    ubuntu) name=${name#hermes-kms-dkms_} name=${name%_all.deb} ;;
+    fedora) name=${name#hermes-kms-dkms-} name=${name%.noarch.rpm} ;;
+  esac
+  echo "${name:-${KMS_RELEASE#v}}"
+}
+
+# Prints newer, older or same for the latest release relative to the installed
+# driver. Development builds carry the driver version of a release before and
+# after it, so the packages decide when that is equal. "other" is a build of the
+# same driver version that cannot be put in order.
+kms_release_relation() {
+  local installed=$1 candidate relation dist='[.]fc[0-9]+$' commit='[.]g[0-9a-f]+'
+  relation=$(candidate_relation "$(kms_base_version "$installed")" "${KMS_RELEASE#v}")
+  if [ "$relation" != same ] || [ "$installed" = "${KMS_RELEASE#v}" ]; then echo "$relation"; return 0; fi
+  candidate=$(kms_release_version)
+  if [ "$candidate" = "${KMS_RELEASE#v}" ]; then echo other; return 0; fi
+  # Another Fedora build of a version is the same package, see kms_package_url.
+  if [ "$distro" = fedora ]; then
+    installed=$(sed -E "s/$dist//" <<<"$installed")
+    candidate=$(sed -E "s/$dist//" <<<"$candidate")
+  fi
+  relation=$(candidate_relation "$installed" "$candidate")
+  # The number of commits puts builds in order, the commit's name does not.
+  if [ "$relation" != same ]; then
+    relation=$(candidate_relation "$(sed -E "s/$commit//" <<<"$installed")" "$(sed -E "s/$commit//" <<<"$candidate")")
+    [ "$relation" != same ] || relation=other
+  fi
+  echo "$relation"
+}
+
+# Says how a driver that stays and works compares to the latest release.
+report_kms_current() {
+  local installed=$1 relation=$2
+  case "$relation" in
+    same) ok "Hermes-KMS $installed is up to date and installed for this kernel." ;;
+    older) ok "Hermes-KMS $installed is installed for this kernel and newer than the latest release, $(kms_release_version)." ;;
+    *) ok "Hermes-KMS $installed is installed for this kernel. The latest release, $(kms_release_version), has the same driver version." ;;
+  esac
 }
 
 kms_base_version() {
@@ -872,9 +1336,9 @@ install_kms_from_source() {
   pkg_install git || return 1
   run git clone --depth 1 --single-branch --branch "$ref" "https://github.com/${KMS_REPO}.git" "$src" || return 1
   if [ "$ref" = "$KMS_DEVELOPMENT_BRANCH" ] && [ "$DRY_RUN" = 0 ]; then
-    commit=$(git -C "$src" rev-parse --verify HEAD) || die "Cannot identify the cloned Hermes-KMS commit."
-    [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || die "Invalid Hermes-KMS commit ID."
-    kms_expected_version=$(kms_source_version "$src") || die "Cannot determine the Hermes-KMS source version."
+    commit=$(git -C "$src" rev-parse --verify HEAD) || { warn "Cannot identify the cloned Hermes-KMS commit."; return 1; }
+    [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || { warn "Invalid Hermes-KMS commit ID."; return 1; }
+    kms_expected_version=$(kms_source_version "$src") || { warn "Cannot determine the Hermes-KMS source version."; return 1; }
     info "Building Hermes-KMS $kms_expected_version from $ref commit $commit."
     printf '%s\n' "$commit" >"$src/kernel/.hermes-installer-main" || return 1
   fi
@@ -912,46 +1376,113 @@ preflight() {
     die "Immutable/ostree hosts need the Hermes-KMS image-based installation; this DKMS installer is for mutable distributions."
   fi
   detect_distro
-  info "Distribution: ${distro} ${distro_version}, kernel $(uname -r), user ${USER}."
+  confirm_untested_system
+  info "Distribution: $(system_name), kernel $(uname -r), user ${USER}."
   if systemctl --user is-active --quiet hermes 2>/dev/null; then
     service_was_active=1
   fi
   if [ "$DRY_RUN" = 0 ]; then
-    info "sudo will ask for your password once."
+    info "sudo may ask for your password."
     sudo -v || die "sudo is needed to install packages."
+    if ! sudo test -w /usr; then
+      die "/usr is read-only, as on image-based systems, so packages cannot be installed here. See https://open-pantheon.github.io/Hermes/getting_started#image-based-distributions-bazzite-silverblue-steamos."
+    fi
   fi
   workdir=$(mktemp -d -t hermes-install.XXXXXX)
   if [ "$distro" = ubuntu ]; then
-    as_root apt-get update
+    as_root apt-get update ||
+      warn "apt could not refresh every package list; continuing with the ones it has."
   fi
 }
 
 install_hermes() {
   step "Hermes"
-  local tag=latest pattern assets url file
+  local tag=latest assets url installed candidate downgrade=0
   [ "$CHANNEL" = nightly ] && tag=nightly
-  pattern=$(hermes_package_pattern)
   info "Looking for the ${CHANNEL} package in ${HERMES_REPO}..."
   # A failed lookup (offline, rate limited) is not a missing package, so it
   # never leads to the question about switching channels.
   assets=$(release_assets "$HERMES_REPO" "$tag") ||
     die "could not read the ${CHANNEL} release from GitHub; nothing was installed."
-  url=$(printf '%s\n' "$assets" | grep -E "$pattern" | head -n1 || true)
+  order_package_releases "$assets"
+  url=$(release_asset_url "$assets" "$(hermes_package_pattern)")
   if [ -z "$url" ]; then
     if [ "$CHANNEL" = release ]; then
-      warn "No stable release package for ${distro} ${distro_version}."
+      warn "No stable release package for $(system_name)."
       if ask "Use the rolling nightly build instead (experimental)?" n; then
         assets=$(release_assets "$HERMES_REPO" nightly) || die "could not read the nightly release from GitHub."
-        url=$(printf '%s\n' "$assets" | grep -E "$pattern" | head -n1 || true)
+        order_package_releases "$assets"
+        url=$(release_asset_url "$assets" "$(hermes_package_pattern)")
         CHANNEL=nightly
       fi
     fi
-    [ -n "$url" ] || die "no Hermes package for ${distro} ${distro_version} in the releases at https://github.com/${HERMES_REPO}/releases."
+    [ -n "$url" ] || die "no Hermes package for $(system_name) in the releases at https://github.com/${HERMES_REPO}/releases."
   fi
-  file="${workdir}/$(url_basename "$url")"
-  download_verified "$url" "$file"
-  install_local_package "$file"
+  installed=$(installed_package_version "$(hermes_package_name)" || true)
+  # dpkg still names the version of a package that was removed but not purged.
+  if [ "$distro" = ubuntu ] &&
+    [ "$(dpkg-query -W -f='${db:Status-Status}' hermes 2>/dev/null)" = config-files ]; then
+    installed=""
+  fi
+  if [ -n "$installed" ]; then
+    candidate=$(hermes_asset_version "$url") || die "Could not parse candidate Hermes version."
+    if [ "$(candidate_relation "$installed" "$candidate")" = older ]; then
+      # As in an update, another nightly is not a downgrade unless its time says so.
+      if [ "$CHANNEL" != nightly ] || ! unordered_builds "$installed" "$candidate"; then
+        show_versions "Hermes $installed" "Hermes $candidate ($CHANNEL)"
+        warn "The selected $CHANNEL build is older than the installed package."
+        if ! ask "Explicitly downgrade Hermes $installed to $candidate?" n; then
+          ok "Keeping Hermes $installed."
+          return 0
+        fi
+        downgrade=1
+      fi
+      allow_hermes_downgrade
+    fi
+  fi
+  fetch_hermes_package "$assets" ||
+    die "none of the published Hermes packages can be installed on $(system_name); nothing was installed."
+  if [ "$downgrade" = 1 ]; then
+    backup_config_for_update || warn "Going on without a copy of the configuration."
+  fi
+  if ! install_local_package ${hermes_apt_flags[@]+"${hermes_apt_flags[@]}"} "$hermes_file"; then
+    keep_hermes_after_error "$(hermes_asset_version "$hermes_file")"
+  fi
   ok "Hermes installed."
+}
+
+# The package manager also reports an error when only a recommended package
+# failed, typically EVDI not building for a new kernel. Go on when Hermes
+# itself is in place.
+keep_hermes_after_error() {
+  local version=$1 installed broken=""
+  if [ "$distro" = ubuntu ]; then
+    broken=$(dpkg-query -W -f='${db:Status-Status} ${Package}\n' 2>/dev/null |
+      awk '$1 == "half-configured" || $1 == "half-installed" { printf "%s%s", sep, $2; sep = " " }')
+    installed=$(dpkg-query -W -f='${db:Status-Status} ${Version}' hermes 2>/dev/null || true)
+    installed=${installed#installed }
+  else
+    installed=$(installed_package_version "$(hermes_package_name)" || true)
+  fi
+  [ "$installed" = "$version" ] || die "the package manager could not install Hermes; its output above says why."
+  warn "Hermes is installed, but the package manager reported an error for another package."
+  if [ -n "$broken" ]; then
+    notes+=("apt could not finish setting up ${broken}, and reports an error on every run until that is fixed or removed: sudo apt-get remove ${broken}")
+  else
+    notes+=("The package manager reported an error while installing Hermes, probably for a recommended package such as EVDI; check its output above.")
+  fi
+}
+
+choose_kms_backend() {
+  explain <<'EOF'
+EVDI remains the default Hermes virtual-display backend. Select Hermes-KMS
+to enable its zero-copy path and the independent-session capabilities.
+EOF
+  if ask "Make Hermes-KMS Hermes' virtual display backend?" y; then
+    set_config virtual_display_backend hermes_kms
+  else
+    notes+=("Hermes-KMS installed but not selected: set virtual_display_backend = hermes_kms in $(config_file) to use it.")
+  fi
 }
 
 install_kms() {
@@ -959,39 +1490,68 @@ install_kms() {
   explain <<EOF
 Hermes-KMS provides virtual displays with zero-copy capture. It is needed for
 independent sessions and streaming the login screen; EVDI is an alternative for
-basic streaming. The published Hermes-KMS ${KMS_RELEASE} release is the default.
+basic streaming. The latest published Hermes-KMS release is the default.
 You can instead build the current ${KMS_DEVELOPMENT_BRANCH} branch with DKMS.
 Development changes may require a newer Hermes and can break compatibility.
 EOF
-  if ! ask "Install Hermes-KMS?" y; then
+  local installed relation keep=0 rc=0 question="Install Hermes-KMS?"
+  installed=$(kms_installed_version || true)
+  if [ -n "$installed" ] && ! kms_main_provenance >/dev/null && find_kms_release; then
+    relation=$(kms_release_relation "$installed")
+    if [ "$relation" = newer ]; then
+      show_versions "Hermes-KMS $installed" "Hermes-KMS $(kms_release_version)"
+      question="Update Hermes-KMS?"
+    else
+      # A driver newer than the release is looked for by its own version.
+      kms_expected_version=$(kms_base_version "$installed")
+      keep=1
+      if DRY_RUN=0 has_kms_installed; then
+        kms_ready=1
+        report_kms_current "$installed" "$relation"
+      elif [ "$relation" = same ]; then
+        keep=0
+        warn "Hermes-KMS $installed is the latest version, but it is not installed for the running kernel $(uname -r)."
+        question="Reinstall Hermes-KMS $installed?"
+      else
+        if [ "$relation" = older ]; then
+          warn "Hermes-KMS $installed is newer than the latest release, $(kms_release_version); not downgrading."
+        fi
+        warn "Hermes-KMS $installed is not installed for the running kernel $(uname -r)."
+        notes+=("Hermes-KMS $installed was kept, but is not installed for $(uname -r); inspect dkms status and kernel headers.")
+      fi
+    fi
+  fi
+  if [ "$keep" = 0 ] && ! ask "$question" y; then
     keep_installed_kms_main && return 0
-    if has_kms_installed; then
+    if find_kms_release && has_kms_installed; then
       kms_ready=1
       info "Using the installed Hermes-KMS module."
     fi
     return 0
   fi
 
-  local headers assets url file from_main=0
+  local from_main=0
   if ask "Build Hermes-KMS from upstream ${KMS_DEVELOPMENT_BRANCH} (experimental)?" n; then
     if ! can_install_kms_from_source "$KMS_DEVELOPMENT_BRANCH"; then
-      if has_kms_installed; then kms_ready=1; fi
+      if find_kms_release && has_kms_installed; then kms_ready=1; fi
       notes+=("Kept the installed Hermes-KMS packages; the requested development build was skipped.")
       return 0
     fi
     from_main=1
   elif keep_installed_kms_main; then
     return 0
+  elif [ "$keep" = 1 ]; then
+    if [ "$kms_ready" = 1 ] && [ "$(config_value virtual_display_backend)" != hermes_kms ]; then
+      choose_kms_backend
+    fi
+    return 0
   fi
 
-  headers=$(kernel_headers_package)
-  case "$distro" in
-    arch) pkg_install base-devel dkms "$headers" ;;
-    ubuntu) pkg_install build-essential dkms "$headers" ;;
-    fedora) pkg_install make gcc dkms "$headers" ;;
-  esac
-  if [ "$DRY_RUN" = 0 ] && [ ! -f "/lib/modules/$(uname -r)/build/Makefile" ]; then
-    warn "No matching kernel headers for $(uname -r); Hermes-KMS installation skipped."
+  # Hermes itself is installed by now and works without this driver, so a
+  # failure from here on is reported and the installation goes on.
+  if ! install_driver_build_tools || { [ "$DRY_RUN" = 0 ] && ! kernel_headers_present; }; then
+    warn "The build tools or headers for kernel $(uname -r) are missing; Hermes-KMS installation skipped."
+    notes+=("Hermes-KMS was not installed: install the headers for kernel $(uname -r) and rerun this installer.")
     return 0
   fi
 
@@ -1001,15 +1561,22 @@ EOF
       return 0
     fi
   else
-    assets=$(release_assets "$KMS_REPO" "$KMS_RELEASE") ||
-      die "Cannot read Hermes-KMS ${KMS_RELEASE} release metadata."
-    url=$(kms_package_url "$assets" core)
-    if [ -n "$url" ]; then
-      file="${workdir}/$(url_basename "$url")"
-      download_checked_kms "$assets" "$url" "$file"
-      install_local_package "$file"
+    if ! find_kms_release; then
+      notes+=("Hermes-KMS was not installed: its latest release could not be read from GitHub. Rerun this installer later.")
+      return 0
+    fi
+    info "The latest Hermes-KMS release is ${KMS_RELEASE#v}."
+    if [ -n "$(kms_package_url "$kms_release_assets" core)" ]; then
+      # Whether the driver was built is checked below.
+      install_kms_packages || rc=$?
+      if [ "$rc" = 2 ]; then
+        notes+=("Hermes-KMS ${KMS_RELEASE#v} was not installed: a package could not be downloaded or did not pass its check. Rerun this installer later.")
+        use_installed_kms "$installed"
+        return 0
+      fi
+      [ "$rc" = 0 ] || warn "Hermes-KMS ${KMS_RELEASE} could not be installed completely."
     else
-      warn "No matching ${KMS_RELEASE} driver package for ${distro} ${distro_version}."
+      warn "No matching ${KMS_RELEASE} driver package for $(system_name)."
       explain <<'EOF'
 You can build this exact stable release tag via DKMS instead. This avoids
 fetching unreviewed changes from the moving development branch.
@@ -1033,15 +1600,7 @@ EOF
   kms_ready=1
   need_reboot=1
 
-  explain <<'EOF'
-EVDI remains the default Hermes virtual-display backend. Select Hermes-KMS
-to enable its zero-copy path and the independent-session capabilities.
-EOF
-  if ask "Make Hermes-KMS Hermes' virtual display backend?" y; then
-    set_config virtual_display_backend hermes_kms
-  else
-    notes+=("Hermes-KMS installed but not selected: set virtual_display_backend = hermes_kms in $(config_file) to use it.")
-  fi
+  choose_kms_backend
   ok "Hermes-KMS installation completed. Reboot before testing."
 }
 
@@ -1067,15 +1626,16 @@ install_kms_broker() {
     as_root systemctl daemon-reload
     as_root udevadm control --reload-rules
   else
-    assets=$(release_assets "$KMS_REPO" "$KMS_RELEASE") || die "Cannot read Hermes-KMS broker release."
+    find_kms_release || { warn "Cannot read Hermes-KMS broker release."; return 1; }
+    assets=$kms_release_assets
     url=$(kms_package_url "$assets" broker)
     if [ -z "$url" ]; then
-      warn "No matching private-seat package for ${distro} ${distro_version}."
+      warn "No matching private-seat package for $(system_name)."
       return 1
     fi
     file="${workdir}/$(url_basename "$url")"
-    download_checked_kms "$assets" "$url" "$file"
-    install_local_package "$file"
+    download_checked_kms "$assets" "$url" "$file" || return 1
+    install_driver_package "$file"
   fi
 
   if [ "$DRY_RUN" = 0 ] && [ ! -x /usr/lib/hermes-kms/hermes-kms-setup ]; then
@@ -1130,6 +1690,13 @@ verify_gamescope_binary() {
 }
 
 install_gamescope() {
+  if [ -n "$(installed_package_version "$(gamescope_package_name)" || true)" ]; then
+    update_gamescope
+    # The installed build also counts when a newer one was declined or could
+    # not be looked up.
+    if [ "$did_gamescope" = 0 ] && verify_gamescope_binary; then did_gamescope=1; fi
+    return 0
+  fi
   explain <<EOF
 Isolated application sessions run the game in Gamescope, on the session's own
 Hermes-KMS card and seat. Stock Gamescope can do neither: it scans out on the
@@ -1152,8 +1719,14 @@ EOF
     url=$(printf '%s\n' "$assets" | grep -E "$pattern" | head -n1) &&
     [ -n "$url" ]; then
     file="${workdir}/$(url_basename "$url")"
-    download_verified "$url" "$file"
-    install_local_package "$file"
+    if ! download_verified "$url" "$file"; then
+      notes+=("Hermes' Gamescope was not installed: its package could not be downloaded or did not pass its check. Rerun this installer later.")
+      return 0
+    fi
+    if ! install_local_package "$file"; then
+      warn "The package manager could not install Hermes' Gamescope."
+      return 0
+    fi
     if ! verify_gamescope_binary; then
       notes+=("Gamescope was installed but its private DRM interface could not be verified.")
       return 0
@@ -1165,13 +1738,19 @@ EOF
 
   if [ "$distro" = arch ]; then
     info "No prebuilt package was found; building it (a few minutes)."
-    pkg_install base-devel git
     src="${workdir}/gamescope"
-    run git clone --recursive --branch "$GAMESCOPE_BRANCH" "https://github.com/${GAMESCOPE_REPO}.git" "$src"
-    if [ "$DRY_RUN" = 0 ]; then
-      (cd "$src/packaging/hermes" && run makepkg -si --noconfirm --needed)
-    else
-      run makepkg -si --noconfirm --needed
+    if ! {
+      pkg_install base-devel git &&
+        run git clone --recursive --branch "$GAMESCOPE_BRANCH" "https://github.com/${GAMESCOPE_REPO}.git" "$src" &&
+        if [ "$DRY_RUN" = 0 ]; then
+          (cd "$src/packaging/hermes" && run makepkg -si --noconfirm --needed)
+        else
+          run makepkg -si --noconfirm --needed
+        fi
+    }; then
+      warn "Hermes' Gamescope could not be built."
+      notes+=("Hermes' Gamescope was not built and installed; the output above says why.")
+      return 0
     fi
     if ! verify_gamescope_binary; then
       notes+=("Gamescope was installed but its private DRM interface could not be verified.")
@@ -1188,7 +1767,7 @@ EOF
   fi
 
   explain <<EOF
-No package was found for ${distro} ${distro_version}; it can be built from
+No package was found for $(system_name); it can be built from
 source into ${GAMESCOPE_SOURCE_PREFIX}, the other place Hermes looks. Gamescope
 needs recent libraries, and the build may fail on an older release. The WSI
 layer is left out, since it needs newer Vulkan headers than most releases ship.
@@ -1219,12 +1798,18 @@ EOF
       ;;
   esac
   local src="${workdir}/gamescope"
-  run git clone --recursive --branch "$GAMESCOPE_BRANCH" "https://github.com/${GAMESCOPE_REPO}.git" "$src"
-  run meson setup "$src/build" "$src" --prefix="$GAMESCOPE_SOURCE_PREFIX" --buildtype=release \
-    -Dforce_fallback_for=libliftoff,vkroots,wlroots,libdisplay-info \
-    -Denable_openvr_support=false -Denable_tests=false -Denable_gamescope_wsi_layer=false
-  run ninja -C "$src/build"
-  as_root meson install -C "$src/build" --skip-subprojects
+  if ! {
+    run git clone --recursive --branch "$GAMESCOPE_BRANCH" "https://github.com/${GAMESCOPE_REPO}.git" "$src" &&
+      run meson setup "$src/build" "$src" --prefix="$GAMESCOPE_SOURCE_PREFIX" --buildtype=release \
+        -Dforce_fallback_for=libliftoff,vkroots,wlroots,libdisplay-info \
+        -Denable_openvr_support=false -Denable_tests=false -Denable_gamescope_wsi_layer=false &&
+      run ninja -C "$src/build" &&
+      as_root meson install -C "$src/build" --skip-subprojects
+  }; then
+    warn "Hermes' Gamescope could not be built."
+    notes+=("Hermes' Gamescope was not built and installed; the output above says why.")
+    return 0
+  fi
   if ! verify_gamescope_binary; then
     notes+=("Built Gamescope, but its private DRM interface could not be verified.")
     return 0
@@ -1241,6 +1826,7 @@ has_evdi_installed() {
 }
 
 install_evdi_if_needed() {
+  local failed=0
   [ "$kms_ready" = 0 ] || return 0
   step "Alternative virtual display backend: EVDI"
   if has_evdi_installed; then
@@ -1248,7 +1834,7 @@ install_evdi_if_needed() {
     return 0
   fi
   explain <<'EOF'
-Hermes-KMS was not selected, and no EVDI module was detected. Existing physical
+Hermes-KMS is not in use, and no EVDI module was detected. Existing physical
 desktop capture may still work, but virtual-display streaming needs a backend.
 EVDI is the default, stable virtual-display backend; it does not support the
 independent-session features offered by Hermes-KMS.
@@ -1260,9 +1846,9 @@ EOF
   case "$distro" in
     arch)
       if command -v paru >/dev/null 2>&1; then
-        run paru -S --needed --noconfirm evdi
+        run paru -S --needed --noconfirm evdi || failed=1
       elif command -v yay >/dev/null 2>&1; then
-        run yay -S --needed --noconfirm evdi
+        run yay -S --needed --noconfirm evdi || failed=1
       else
         warn "An AUR helper (paru or yay) is required for the Arch evdi package."
         notes+=("Install EVDI from the AUR manually, or rerun to install Hermes-KMS.")
@@ -1271,7 +1857,7 @@ EOF
       ;;
     ubuntu)
       if apt-cache show evdi-dkms >/dev/null 2>&1; then
-        pkg_install evdi-dkms
+        pkg_install evdi-dkms || failed=1
       else
         warn "evdi-dkms is not available from the configured APT repositories."
         notes+=("See docs/getting_started.md for the available EVDI installation options.")
@@ -1284,7 +1870,12 @@ EOF
       return 0
       ;;
   esac
+  [ "$failed" = 0 ] || warn "The package manager reported an error while installing EVDI."
   if [ "$DRY_RUN" = 0 ] && ! has_evdi_installed; then
+    if [ "$failed" = 1 ]; then
+      notes+=("EVDI was not installed completely; the output above says why.")
+      return 0
+    fi
     warn "EVDI was installed but a module for the running kernel was not found."
     notes+=("Check EVDI DKMS build logs and matching kernel headers.")
     return 0
@@ -1467,13 +2058,16 @@ Application isolation is a hardware-dependent experiment. It launches games
 on private DRM cards and input seats, not inside the host desktop. This can
 conflict with unsupported GPU drivers or other session management.
 EOF
-  case "$distro" in
-    arch | ubuntu) pkg_install seatd pipewire pipewire-pulse wireplumber ;;
-    fedora) pkg_install seatd pipewire pipewire-pulseaudio wireplumber ;;
-  esac
+  local pulse=pipewire-pulse
+  [ "$distro" = fedora ] && pulse=pipewire-pulseaudio
+  if ! pkg_install seatd pipewire "$pulse" wireplumber; then
+    warn "seatd or PipeWire could not be installed; Gamescope isolation was not set up."
+    notes+=("Gamescope isolation was not set up: it needs seatd, pipewire, ${pulse} and wireplumber.")
+    return 0
+  fi
   install_gamescope
   if [ "$did_gamescope" != 1 ]; then
-    notes+=("Hermes' Gamescope is not installed; use the KWin virtual desktop until it is.")
+    notes+=("Hermes' Gamescope is not ready; use the KWin virtual desktop until it is.")
     return 0
   fi
   if ! install_kms_broker; then
@@ -1754,11 +2348,13 @@ EOF
 
 enable_service() {
   step "Hermes service"
-  run systemctl --user daemon-reload
+  # Without a reachable user manager (a plain su, a container) both fail.
+  run systemctl --user daemon-reload || true
   if run systemctl --user enable --now hermes; then
     ok "hermes.service is enabled."
   else
     warn "Could not start hermes.service now; check systemctl --user status hermes."
+    notes+=("Hermes was not started. From a desktop login, run: systemctl --user enable --now hermes")
     return 0
   fi
   if [ "$service_was_active" = 1 ] && [ "$DRY_RUN" = 0 ]; then
@@ -1803,6 +2399,24 @@ check_isolation_method() {
   fi
 }
 
+# A package can install and still not start, when a library it was built with
+# has another version here.
+check_hermes_libraries() {
+  local binary missing
+  binary=$(command -v hermes) || return 0
+  command -v ldd >/dev/null 2>&1 || return 0
+  missing=$(ldd "$binary" 2>&1 | grep -F 'not found' | sed -E 's/^[[:space:]]+//' | sort -u || true)
+  [ -n "$missing" ] || return 0
+  warn "Hermes cannot start: this system lacks libraries it was built with."
+  explain <<<"$missing"
+  notes+=("Hermes is installed but cannot start here: libraries are missing (see the post-install checks). Please report it at https://github.com/${HERMES_REPO}/issues.")
+}
+
+# Stopped, and not failed or in between two tries to start.
+hermes_is_stopped() {
+  [ "$(systemctl --user is-active hermes 2>/dev/null || true)" = inactive ]
+}
+
 post_install_checks() {
   step "Post-install checks"
   if [ "$DRY_RUN" = 1 ]; then
@@ -1811,11 +2425,14 @@ post_install_checks() {
   fi
   if command -v hermes >/dev/null 2>&1; then
     ok "Hermes executable found in PATH."
+    check_hermes_libraries
   else
     warn "Hermes executable missing from PATH."
   fi
   if systemctl --user is-active --quiet hermes 2>/dev/null; then
     ok "Hermes user service is active."
+  elif [ "$MODE" = update ] && [ "$service_was_active" = 0 ] && hermes_is_stopped; then
+    info "Hermes user service is stopped, as it was before the update."
   else
     warn "Service not active: run systemctl --user status hermes."
   fi
@@ -1838,7 +2455,11 @@ post_install_checks() {
     fi
   done
   info "Package checks cannot verify real GPU capture, input or private sessions."
-  info "After a reboot, use the Hermes Audio/Video diagnostics and test a stream."
+  if [ "$need_reboot" = 1 ] || [ "$restart_pending" = 1 ]; then
+    info "After a reboot, use the Hermes Audio/Video diagnostics and test a stream."
+  else
+    info "Use the Hermes Audio/Video diagnostics and test a stream."
+  fi
 }
 
 summary() {
@@ -1848,9 +2469,17 @@ summary() {
     return 0
   fi
   if [ "$MODE" = update ]; then
-    info "Update summary (1=updated; 0=unchanged/skipped): Hermes=$updated_hermes KMS=$updated_kms Gamescope=$updated_gamescope EVDI=$updated_evdi"
+    local updated=""
+    [ "$updated_hermes" = 1 ] && updated+=", Hermes"
+    [ "$updated_kms" = 1 ] && updated+=", Hermes-KMS"
+    [ "$updated_gamescope" = 1 ] && updated+=", Gamescope"
+    [ "$updated_evdi" = 1 ] && updated+=", EVDI"
+    updated=${updated#, }
+    info "Updated: ${updated:-nothing}."
+    info "Web UI: https://localhost:47990"
+  else
+    info "Web UI: https://localhost:47990 (create a username and password on first visit)."
   fi
-  info "Web UI: https://localhost:47990 (create a username and password on first visit)."
   [ "$kms_ready" = 1 ] && info "Hermes-KMS: DKMS installed for this kernel."
   [ "$did_kwin_virtual" = 1 ] && info "KWin virtual desktop: enabled (needs KDE Plasma 6 Wayland)."
   [ "$did_broker" = 1 ] && info "Private-seat brokers: configured."
@@ -1864,6 +2493,10 @@ summary() {
   for note in ${notes[@]+"${notes[@]}"}; do
     warn "$note"
   done
+  if [ "$distro_tested" = 0 ]; then
+    info "${distro_label} is not on the list of tested systems yet. If a stream works, or something above"
+    info "did not, please tell us: https://github.com/${HERMES_REPO}/issues/new/choose"
+  fi
   if [ "$need_reboot" = 1 ]; then
     printf '\n    %sReboot before testing the new driver or private DRM seats.%s\n' "$bold" "$reset"
   fi
@@ -1875,82 +2508,97 @@ summary() {
 install_local_update_package() {
   case "$distro" in
     arch) as_root pacman -U --noconfirm "$@" ;;
-    ubuntu) as_root apt-get install --reinstall -y "$@" ;;
+    ubuntu) apt_install --reinstall "$@" ;;
     fedora) as_root dnf reinstall -y "$@" ;;
   esac
 }
 
 update_hermes() {
   step "Update Hermes host"
-  local installed tag=latest pattern assets url candidate relation file digest
+  local installed tag=latest assets url candidate relation
   installed=$(installed_package_version "$(hermes_package_name)" || true)
   [ -n "$installed" ] ||
     die "--update requires a package-managed Hermes installation; run without --update for initial setup."
   [ "$CHANNEL" = nightly ] && tag=nightly
-  pattern=$(hermes_package_pattern)
   assets=$(release_assets "$HERMES_REPO" "$tag") ||
     die "Cannot fetch Hermes $CHANNEL release metadata; installed package was preserved."
-  url=$(release_asset_url "$assets" "$pattern")
+  order_package_releases "$assets"
+  url=$(release_asset_url "$assets" "$(hermes_package_pattern)")
   [ -n "$url" ] ||
-    die "No $CHANNEL package for $distro $distro_version; leaving Hermes $installed installed."
+    die "No $CHANNEL package for $(system_name); leaving Hermes $installed installed."
   candidate=$(hermes_asset_version "$url") || die "Could not parse candidate Hermes version."
   relation=$(candidate_relation "$installed" "$candidate")
-  info "Installed Hermes $installed; selected $CHANNEL candidate $candidate."
-  if [ "$relation" = same ] && [ "$CHANNEL" = release ]; then
-    ok "Already on the latest stable Hermes package."
+  if [ "$relation" = older ]; then
+    allow_hermes_downgrade
+    # The nightly is always the latest main, so another build is an update,
+    # unless the times in both versions say that it is an older one.
+    if [ "$CHANNEL" = nightly ] && unordered_builds "$installed" "$candidate"; then
+      relation=newer
+    fi
+  fi
+  # A nightly's version names its commit, so the same version is the same build.
+  if [ "$relation" = same ]; then
+    ok "Hermes $installed is up to date (latest $CHANNEL)."
     return 0
   fi
+  show_versions "Hermes $installed" "Hermes $candidate ($CHANNEL)"
   if [ "$relation" = older ]; then
     warn "The selected $CHANNEL build is older than the installed package."
     ask "Explicitly downgrade Hermes $installed to $candidate?" n || return 0
   else
     ask "Update Hermes to $candidate ($CHANNEL)?" y || return 0
   fi
-  file="${workdir}/$(url_basename "$url")"
-  download_verified "$url" "$file"
+  fetch_hermes_package "$assets" ||
+    die "none of the published Hermes packages can be installed on $(system_name); leaving Hermes $installed installed."
   if [ "$DRY_RUN" = 1 ]; then
-    info "Dry-run: would inspect the asset and update Hermes if needed."
-    return 0
-  fi
-  digest=$(sha256sum "$file")
-  digest=${digest%% *}
-  if [ "$relation" = same ] && cached_asset_matches "hermes-$CHANNEL" "$digest"; then
-    ok "Hermes $CHANNEL artifact unchanged; no reinstall needed."
+    info "Dry-run: would install Hermes $candidate."
     return 0
   fi
   backup_config_for_update
-  if [ "$relation" = same ]; then
-    install_local_update_package "$file"
-  else
-    install_local_package "$file"
-  fi
+  install_local_package ${hermes_apt_flags[@]+"${hermes_apt_flags[@]}"} "$hermes_file" || keep_hermes_after_error "$candidate"
   updated_hermes=1
-  remember_asset "hermes-$CHANNEL" "$digest"
   ok "Hermes updated. Existing user configuration was preserved."
 }
 
-# No KMS package is added during updates. A pinned 0.4.1 is never used to
-# downgrade a newer driver just because Hermes itself was updated.
+# No KMS package is added during updates, and a driver newer than the latest
+# release is never downgraded.
 update_kms() {
   step "Update existing Hermes-KMS"
+  local current core_version relation native_version src rc=0
+  if running_kernel_replaced && [ -n "$(kms_installed_version || true)" ]; then
+    restart_pending=1
+    if [ "$DRY_RUN" = 1 ]; then warn "$(kms_restart_note)"; else notes+=("$(kms_restart_note)"); fi
+    return 0
+  fi
   keep_installed_kms_main && return 0
-  local current core_version relation headers assets url broker_url
-  local core_file broker_file broker_version native_version src
   current=$(kms_installed_version || true)
   if [ -z "$current" ]; then
     info "Hermes-KMS is not installed; skipping optional driver."
     return 0
   fi
   core_version=$(kms_base_version "$current")
-  relation=$(candidate_relation "$core_version" "${KMS_RELEASE#v}")
-  if [ "$relation" = older ]; then
-    warn "Hermes-KMS $current is newer than pinned ${KMS_RELEASE#v}; not downgrading."
+  if find_kms_release; then
+    relation=$(kms_release_relation "$current")
+  else
+    # Hermes may be updated already, so the run goes on with this driver.
+    warn "Could not look up the latest Hermes-KMS release; keeping $current."
+    notes+=("Hermes-KMS was not checked for updates. Rerun this installer later.")
+    kms_expected_version=$core_version
+    relation=unknown
+  fi
+  if [ "$relation" = older ] && [ "$core_version" != "${KMS_RELEASE#v}" ]; then
+    warn "Hermes-KMS $current is newer than the latest release ${KMS_RELEASE#v}; not downgrading."
     return 0
   fi
-  if [ "$relation" = same ]; then
-    if has_kms_installed; then
+  if [ "$relation" != newer ]; then
+    # Looking changes nothing, so a dry run looks too.
+    if DRY_RUN=0 has_kms_installed; then
       kms_ready=1
-      ok "Hermes-KMS $current is already installed for this kernel."
+      if [ "$relation" != unknown ]; then
+        report_kms_current "$current" "$relation"
+      else
+        ok "Hermes-KMS $current is already installed for this kernel."
+      fi
       return 0
     fi
     warn "Hermes-KMS exists, but its DKMS build is missing for $(uname -r)."
@@ -1958,12 +2606,13 @@ update_kms() {
       notes+=("Hermes-KMS is registered but not installed for $(uname -r).")
       return 0
     fi
-    pkg_install "$(kernel_headers_package)"
+    kernel_headers_present || pkg_install "$(kernel_headers_package)" ||
+      warn "The headers package for $(uname -r) could not be installed."
     if [ "$DRY_RUN" = 1 ]; then
       info "Dry-run: would rebuild and install the registered Hermes-KMS DKMS module."
       return 0
     fi
-    if [ ! -f "/lib/modules/$(uname -r)/build/Makefile" ]; then
+    if ! kernel_headers_present; then
       warn "Missing exact kernel headers; cannot repair DKMS."
       return 0
     fi
@@ -1987,54 +2636,56 @@ update_kms() {
     fi
     return 0
   fi
-  ask "Update installed Hermes-KMS $current to ${KMS_RELEASE#v}?" y || return 0
+  show_versions "Hermes-KMS $current" "Hermes-KMS $(kms_release_version)"
+  if ! ask "Update Hermes-KMS?" y; then
+    # An older build of the same driver version stays in use.
+    if DRY_RUN=0 has_kms_installed; then kms_ready=1; fi
+    return 0
+  fi
   native_version=$(installed_package_version "$(kms_core_package_name)" || true)
-  broker_version=$(installed_package_version "$(kms_broker_package_name)" || true)
-  headers=$(kernel_headers_package)
-  assets=$(release_assets "$KMS_REPO" "$KMS_RELEASE") ||
-    die "Cannot fetch pinned Hermes-KMS release metadata; old driver remains."
-  url=$(kms_package_url "$assets" core)
-  if [ -z "$url" ] && [ -n "$native_version" ]; then
+  local packaged=1
+  [ -n "$(kms_package_url "$kms_release_assets" core)" ] || packaged=0
+  if [ "$packaged" = 0 ] && [ -n "$native_version" ]; then
     warn "No matching native KMS package. Refusing to overwrite a package-managed driver with a source install."
     return 0
   fi
-  if [ -z "$url" ]; then
+  if [ "$packaged" = 0 ]; then
     warn "No matching native Hermes-KMS package for this distribution."
-    ask "Replace the existing source-installed DKMS driver from pinned tag?" n || return 0
+    ask "Replace the existing source-installed DKMS driver from the release tag?" n || return 0
   fi
-  if [ "$distro" = arch ]; then pkg_install base-devel dkms "$headers"
-  elif [ "$distro" = ubuntu ]; then pkg_install build-essential dkms "$headers"
-  else pkg_install make gcc dkms "$headers"; fi
-  if [ "$DRY_RUN" = 0 ] && [ ! -f "/lib/modules/$(uname -r)/build/Makefile" ]; then
+  if ! install_driver_build_tools || { [ "$DRY_RUN" = 0 ] && ! kernel_headers_present; }; then
     warn "Matching headers for $(uname -r) unavailable; not replacing driver."
     return 0
   fi
-  if [ -n "$url" ]; then
-    broker_url=''
-    if [ -n "$broker_version" ]; then
-      broker_url=$(kms_package_url "$assets" broker)
-      if [ -z "$broker_url" ]; then
-        warn "Broker package for this OS missing; cannot safely update just the core."
-        return 0
-      fi
+  if [ "$packaged" = 1 ]; then
+    install_kms_packages || rc=$?
+    if [ "$rc" = 2 ]; then
+      notes+=("Hermes-KMS was not updated: a package could not be downloaded or did not pass its check. $current stays installed. Rerun this installer later.")
+      use_installed_kms "$current"
+      return 0
     fi
-    core_file="${workdir}/$(url_basename "$url")"
-    download_checked_kms "$assets" "$url" "$core_file"
-    if [ -n "$broker_url" ]; then
-      broker_file="${workdir}/$(url_basename "$broker_url")"
-      download_checked_kms "$assets" "$broker_url" "$broker_file"
-      install_local_package "$core_file" "$broker_file"
+    if [ "$rc" != 0 ]; then
+      warn "Hermes-KMS was not updated completely; check the driver before streaming."
+      notes+=("Hermes-KMS update incomplete; inspect dkms status and kernel headers.")
+      return 0
+    fi
+    if [ -n "$(installed_package_version "$(kms_broker_package_name)" || true)" ]; then
       did_broker=1
-    else
-      install_local_package "$core_file"
     fi
   else
-    pkg_install git
     src="$workdir/Hermes-KMS"
-    run git clone --depth 1 --branch "$KMS_RELEASE" "https://github.com/${KMS_REPO}.git" "$src"
-    as_root make -C "$src" dkms-install
-    if [ -x /usr/lib/hermes-kms/hermes-kms-setup ]; then
-      as_root make -C "$src" install-broker-configs
+    if ! {
+      pkg_install git &&
+        run git clone --depth 1 --branch "$KMS_RELEASE" "https://github.com/${KMS_REPO}.git" "$src" &&
+        as_root make -C "$src" dkms-install
+    }; then
+      warn "Hermes-KMS ${KMS_RELEASE} could not be built and installed from source."
+      notes+=("Hermes-KMS update incomplete; the output above says why. Check dkms status before streaming.")
+      return 0
+    fi
+    if [ -x /usr/lib/hermes-kms/hermes-kms-setup ] && ! as_root make -C "$src" install-broker-configs; then
+      warn "The private-seat broker files of Hermes-KMS ${KMS_RELEASE} could not be installed."
+      notes+=("The private-seat broker was not updated with Hermes-KMS; the output above says why.")
     fi
   fi
   if [ "$DRY_RUN" = 1 ]; then
@@ -2053,7 +2704,7 @@ update_kms() {
 
 update_gamescope() {
   step "Update existing Hermes Gamescope"
-  local installed binary pattern assets url file digest candidate relation
+  local installed binary pattern assets url file candidate relation
   installed=$(installed_package_version "$(gamescope_package_name)" || true)
   binary=$(gamescope_binary || true)
   if [ -z "$installed" ] && [ -z "$binary" ]; then
@@ -2075,7 +2726,7 @@ update_gamescope() {
   fi
   url=$(release_asset_url "$assets" "$pattern")
   if [ -z "$url" ]; then
-    warn "No matching patched Gamescope asset for $distro $distro_version."
+    warn "No matching patched Gamescope asset for $(system_name)."
     return 0
   fi
   candidate=$(gamescope_asset_version "$url") || {
@@ -2083,86 +2734,175 @@ update_gamescope() {
     return 0
   }
   relation=$(candidate_relation "$installed" "$candidate")
-  if [ "$relation" = older ]; then
-    warn "The rolling Gamescope asset ($candidate) is older than installed $installed."
-    ask "Explicitly downgrade Gamescope?" n || return 0
+  # The version names the commit. The rolling release gets rebuilt from the
+  # same one, so another file under the same version is not an update; a build
+  # that stopped working here, say after a library update, is still replaced.
+  if [ "$relation" = same ]; then
+    # Looking changes nothing, so a dry run looks too.
+    if DRY_RUN=0 verify_gamescope_binary; then
+      did_gamescope=1
+      ok "Hermes Gamescope $installed is up to date."
+      return 0
+    fi
+    warn "Hermes Gamescope $installed is the latest version, but the installed one does not work."
+    ask "Reinstall Hermes Gamescope $installed?" y || return 0
   else
-    ask "Check/update patched Gamescope ($installed -> $candidate)?" y || return 0
+    show_versions "Hermes Gamescope $installed" "Hermes Gamescope $candidate"
+    if [ "$relation" = older ]; then
+      warn "The available Gamescope is older than the installed one."
+      ask "Explicitly downgrade Gamescope?" n || return 0
+    else
+      ask "Update Hermes Gamescope?" y || return 0
+    fi
   fi
   file="${workdir}/$(url_basename "$url")"
-  download_verified "$url" "$file"
+  if ! download_verified "$url" "$file"; then
+    notes+=("Gamescope was not updated: its package could not be downloaded or did not pass its check. Rerun this installer later.")
+    return 0
+  fi
   if [ "$DRY_RUN" = 1 ]; then
-    info "Dry-run: would compare Gamescope asset checksum."
+    info "Dry-run: would install Hermes Gamescope $candidate."
     return 0
   fi
-  digest=$(sha256sum "$file")
-  digest=${digest%% *}
-  if cached_asset_matches gamescope "$digest" && verify_gamescope_binary; then
-    did_gamescope=1
-    ok "Gamescope rolling artifact unchanged and the patched binary is usable."
-    return 0
-  fi
+  local install=(install_local_package)
   if [ "$relation" = same ]; then
-    install_local_update_package "$file"
-  else
-    install_local_package "$file"
+    install=(install_local_update_package)
+  elif [ "$relation" = older ] && [ "$distro" = ubuntu ]; then
+    install+=(--allow-downgrades)
   fi
+  if ! "${install[@]}" "$file"; then
+    # The package manager also reports an error about another package.
+    if [ "$(installed_package_version "$(gamescope_package_name)" || true)" != "$candidate" ] || [ "$relation" = same ]; then
+      notes+=("Gamescope was not updated; the package manager's output above says why.")
+      return 0
+    fi
+    notes+=("Gamescope is installed, but the package manager reported an error; its output above says why.")
+  fi
+  updated_gamescope=1
   if verify_gamescope_binary; then
     did_gamescope=1
-    updated_gamescope=1
-    remember_asset gamescope "$digest"
-    ok "Hermes Gamescope updated."
+    ok "Hermes Gamescope $candidate installed."
   else
-    notes+=("Gamescope was updated, but the patched DRM interface could not be verified.")
+    notes+=("Gamescope was installed, but the patched DRM interface could not be verified.")
   fi
 }
 
+# The version of a package that apt, paru or yay would install, or nothing when
+# that cannot be told. Only reads; an AUR helper may ask the network.
+offered_version() {
+  local tool=$1 package=$2
+  case "$tool" in
+    apt) LC_ALL=C timeout 30 apt-cache policy "$package" ;;
+    *) LC_ALL=C timeout 30 "$tool" -Si "$package" ;;
+  esac </dev/null 2>/dev/null |
+    awk '($1 == "Candidate:" || ($1 == "Version" && $2 == ":")) && version == "" {
+      version = $NF
+    }
+    END { if (version != "" && version != "(none)") print version }' || true
+}
+
 update_evdi() {
-  local package
+  local package tool="" before available failed=0
   case "$distro" in
     arch) package=evdi ;;
-    ubuntu) package=evdi-dkms ;;
+    ubuntu) package=evdi-dkms tool=apt ;;
     fedora) return 0 ;;
   esac
-  [ -n "$(installed_package_version "$package" || true)" ] || return 0
+  before=$(installed_package_version "$package" || true)
+  [ -n "$before" ] || return 0
   step "Optional EVDI update"
-  ask "Update the already installed EVDI package?" n || return 0
-  if [ "$distro" = ubuntu ]; then
-    pkg_install evdi-dkms
-  elif command -v paru >/dev/null 2>&1; then
-    run paru -S --noconfirm evdi
-  elif command -v yay >/dev/null 2>&1; then
-    run yay -S --noconfirm evdi
-  else
-    warn "Cannot update AUR EVDI without a configured AUR helper."
-    return 0
+  if [ "$distro" = arch ]; then
+    if command -v paru >/dev/null 2>&1; then tool=paru
+    elif command -v yay >/dev/null 2>&1; then tool=yay
+    else
+      info "EVDI $before is installed. Checking for a new version needs an AUR helper (paru or yay)."
+      return 0
+    fi
   fi
-  if [ "$DRY_RUN" = 0 ]; then
+  available=$(offered_version "$tool" "$package")
+  if [ -z "$available" ]; then
+    warn "Could not find out whether there is a newer EVDI than the installed $before."
+    ask "Update the already installed EVDI package?" n || return 0
+  elif [ "$(candidate_relation "$before" "$available")" != newer ]; then
+    ok "EVDI $before is up to date; $tool has no newer version."
+    return 0
+  else
+    show_versions "EVDI $before" "EVDI $available"
+    ask "Update EVDI?" n || return 0
+  fi
+  if [ "$tool" = apt ]; then
+    pkg_install "$package" || failed=1
+  else
+    run "$tool" -S --noconfirm "$package" || failed=1
+  fi
+  [ "$DRY_RUN" = 0 ] || return 0
+  if [ "$failed" = 1 ]; then
+    notes+=("EVDI was not updated completely; the output above says why.")
+  elif [ "$(installed_package_version "$package" || true)" = "$before" ]; then
+    info "EVDI was not changed; $before stays installed."
+  else
     updated_evdi=1
     need_reboot=1
   fi
 }
 
+# systemd reports a restart as done before Hermes had time to fail.
+hermes_stays_active() {
+  [ "$DRY_RUN" = 0 ] || return 0
+  sleep 3
+  systemctl --user is-active --quiet hermes 2>/dev/null
+}
+
+# True when the running Hermes was started from an executable a package has
+# replaced since. Its start time does not tell: Hermes restarts itself within
+# the same process. The executable has capabilities, so only root may read the
+# link.
+hermes_runs_replaced_executable() {
+  [ "$DRY_RUN" = 0 ] || return 1
+  local pid
+  pid=$(systemctl --user show -p MainPID --value hermes 2>/dev/null) || return 1
+  [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
+  [[ "$(sudo readlink "/proc/$pid/exe" 2>/dev/null)" == *' (deleted)' ]]
+}
+
 finish_update_service() {
-  [ "$updated_hermes" = 1 ] || return 0
+  local changed="new executable" note="Hermes was updated but not restarted; restart it when no sessions are active."
+  if [ "$updated_hermes" = 0 ]; then
+    [ "$service_was_active" = 1 ] || return 0
+    if hermes_runs_replaced_executable; then
+      note="Hermes still runs the version from before the last update. When no sessions are active, run: systemctl --user restart hermes"
+    elif [ "$config_changed" = 1 ]; then
+      changed="new configuration"
+      note="The configuration was changed, but Hermes uses it only after a restart. When no sessions are active, run: systemctl --user restart hermes"
+    else
+      return 0
+    fi
+  fi
   step "Hermes service after update"
   if [ "$service_was_active" = 0 ]; then
-    info "Hermes was stopped; preserving its stopped/disabled state."
+    info "Hermes was not running before the update, so it was not started."
     return 0
   fi
-  explain <<'EOF'
+  if [ "$changed" = "new configuration" ]; then
+    explain <<'EOF'
+The configuration was changed, but Hermes is still running with the old one.
+Restarting disconnects clients, so it requires confirmation.
+EOF
+  else
+    explain <<'EOF'
 Hermes was updated but is still running its old executable.
 Restarting disconnects clients, so it requires confirmation.
 EOF
+  fi
   if ask "Restart the existing Hermes service now?" n; then
     run systemctl --user daemon-reload
-    if run systemctl --user restart hermes; then
-      ok "Hermes restarted with the new executable."
+    if run systemctl --user restart hermes && hermes_stays_active; then
+      ok "Hermes restarted with the $changed."
     else
-      warn "Hermes service could not be restarted; check its status."
+      warn "Hermes is not running after the restart; check systemctl --user status hermes."
     fi
   else
-    notes+=("Hermes was updated but not restarted; restart it when no sessions are active.")
+    notes+=("$note")
   fi
 }
 

@@ -72,7 +72,7 @@ namespace display_device {
           if (audio_context) {
             audio_context->released = true;
 
-            const auto *audio_ctx_ptr = audio_context->audio_ctx_ref.get();
+            const auto *audio_ctx_ptr = audio_context->audio_ctx_ref ? audio_context->audio_ctx_ref.get() : nullptr;
             if (audio_ctx_ptr && !audio::is_audio_ctx_sink_available(*audio_ctx_ptr) && audio_context->retry_counter > 0) {
               // It is possible that the audio sink is not immediately available after the display is turned on.
               // Therefore, we will hold on to the audio context a little longer, until it is either available

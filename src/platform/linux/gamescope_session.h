@@ -10,11 +10,14 @@
 #pragma once
 
 #include <cctype>
+#include <filesystem>
 #include <format>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <system_error>
+#include <vector>
 
 namespace platf::gamescope {
 
@@ -144,6 +147,19 @@ namespace platf::gamescope {
     return program == "steam" || program == "hermes-gamescope-launch" || program == "apollo-gamescope-launch";
   }
 
+  /// HDR10 output, with SDR content at the reference white Hermes and Hestia use.
+  constexpr std::string_view hdr_args {"--hdr-enabled --hdr-sdr-content-nits 203"};
+
+  /// Whether a build, judged from its --help output, takes hdr_args.
+  inline bool takes_hdr_args(std::string_view help) {
+    return help_lists_option(help, "--hdr-enabled") && help_lists_option(help, "--hdr-sdr-content-nits");
+  }
+
+  /// Where the Vulkan loader finds implicit layers installed for the system.
+  inline std::vector<std::filesystem::path> system_layer_directories() {
+    return {"/usr/share/vulkan/implicit_layer.d", "/usr/local/share/vulkan/implicit_layer.d", "/etc/vulkan/implicit_layer.d"};
+  }
+
   /// The optional flags an application session gets when its app sets none.
   constexpr std::string_view default_args {"--expose-wayland --force-windows-fullscreen"};
 
@@ -190,6 +206,21 @@ namespace platf::gamescope {
     return std::nullopt;
   }
 
+  /**
+   * Whether a directory of implicit Vulkan layers holds Gamescope's WSI layer,
+   * the only way a game in Gamescope's Xwayland can present HDR.
+   */
+  inline bool has_wsi_layer(const std::filesystem::path &directory) {
+    std::error_code ec;
+    for (std::filesystem::directory_iterator entry {directory, ec}, end; !ec && entry != end; entry.increment(ec)) {
+      const auto name = entry->path().filename().string();
+      if (name.starts_with("VkLayer_FROG_gamescope_wsi") && name.ends_with(".json")) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   struct launch_t {
     std::string binary {"gamescope"};  ///< The executable; an absolute path for Hermes' own build.
     int width = 1920;
@@ -199,6 +230,7 @@ namespace platf::gamescope {
     drm_selector_e selector = drm_selector_e::none;
     std::string scanout_card;  ///< The session card's primary node.
     bool steam_mode = false;
+    bool hdr = false;  ///< Output HDR10; the session card's display offers it.
     std::string args;  ///< The app's gamescope-args; empty means default_args.
     std::string command;  ///< What runs inside Gamescope, after --.
   };
@@ -218,7 +250,7 @@ namespace platf::gamescope {
    * as SteamOS runs it, so the overlay cannot take a game's X focus - Wine
    * games minimize when it does.
    *
-   * The app's flags come after Hermes' Steam-mode flags, so Gamescope's
+   * The app's flags come after Hermes' Steam-mode and HDR flags, so Gamescope's
    * last-one-wins options (--xwayland-count) can override them. The backend,
    * the card, the mode and the connector stay Hermes'.
    */
@@ -236,6 +268,10 @@ namespace platf::gamescope {
       command += std::format(" {} {}", drm_selector_flag(launch.selector), launch.scanout_card);
     }
     command += launch.steam_mode ? " -e --xwayland-count 2" : " --xwayland-count 1";
+    if (launch.hdr) {
+      command += ' ';
+      command += hdr_args;
+    }
     command += " ";
     command += launch.args.empty() ? std::string {default_args} : launch.args;
     if (!launch.connector.empty()) {
