@@ -96,6 +96,41 @@ namespace wl {
     };
   }
 
+  std::vector<output_rect_t> output_rects(const std::vector<std::unique_ptr<monitor_t>> &monitors) {
+    std::vector<output_rect_t> rects;
+    rects.reserve(monitors.size());
+    for (const auto &monitor : monitors) {
+      if (monitor->removed) {
+        continue;
+      }
+      const auto &viewport = monitor->viewport;
+      const int width = monitor->logical_width > 0 ? monitor->logical_width : viewport.width;
+      const int height = monitor->logical_height > 0 ? monitor->logical_height : viewport.height;
+      rects.push_back({viewport.offset_x, viewport.offset_y, width, height});
+    }
+    return rects;
+  }
+
+  std::vector<monitor_layout_t> layout_signature(const std::vector<std::unique_ptr<monitor_t>> &monitors) {
+    std::vector<monitor_layout_t> layout;
+    layout.reserve(monitors.size());
+    for (const auto &monitor : monitors) {
+      if (monitor->removed) {
+        continue;
+      }
+      layout.push_back({
+        monitor.get(),
+        monitor->viewport.offset_x,
+        monitor->viewport.offset_y,
+        monitor->logical_width,
+        monitor->logical_height,
+        monitor->viewport.width,
+        monitor->viewport.height,
+      });
+    }
+    return layout;
+  }
+
   // Helper to call C++ method from wayland C callback
   template<class T, class Method, Method m, class... Params>
   static auto classCall(void *data, Params... params) -> decltype(((*reinterpret_cast<T *>(data)).*m)(params...)) {
@@ -541,7 +576,7 @@ namespace wl {
     }
   }  // namespace
 
-  inline monitor_t::monitor_t(wl_output *output):
+  monitor_t::monitor_t(wl_output *output):
       output {output},
       wl_listener {
         &CLASS_CALL(monitor_t, wl_geometry),
@@ -598,6 +633,10 @@ namespace wl {
   }
 
   void monitor_t::listen(zxdg_output_manager_v1 *output_manager) {
+    if (listening || !output_manager) {
+      return;
+    }
+    listening = true;
     auto xdg_output = zxdg_output_manager_v1_get_xdg_output(output_manager, output);
     zxdg_output_v1_add_listener(xdg_output, &xdg_listener, this);
     wl_output_add_listener(output, &wl_listener, this);
@@ -620,6 +659,17 @@ namespace wl {
     wl_registry_add_listener(registry, &listener, this);
   }
 
+  void interface_t::listen_monitors() {
+    if (!output_manager) {
+      return;
+    }
+    for (auto &monitor : monitors) {
+      if (!monitor->removed) {
+        monitor->listen(output_manager);
+      }
+    }
+  }
+
   void interface_t::add_interface(
     wl_registry *registry,
     std::uint32_t id,
@@ -630,16 +680,20 @@ namespace wl {
 
     if (!std::strcmp(interface, wl_output_interface.name)) {
       BOOST_LOG(info) << "Found interface: "sv << interface << '(' << id << ") version "sv << version;
-      monitors.emplace_back(
-        std::make_unique<monitor_t>(
-          (wl_output *) wl_registry_bind(registry, id, &wl_output_interface, 2)
-        )
+      auto monitor = std::make_unique<monitor_t>(
+        (wl_output *) wl_registry_bind(registry, id, &wl_output_interface, 2)
       );
+      monitor->registry_id = id;
+      if (output_manager) {
+        monitor->listen(output_manager);
+      }
+      monitors.emplace_back(std::move(monitor));
     } else if (!std::strcmp(interface, zxdg_output_manager_v1_interface.name)) {
       BOOST_LOG(info) << "Found interface: "sv << interface << '(' << id << ") version "sv << version;
       output_manager = (zxdg_output_manager_v1 *) wl_registry_bind(registry, id, &zxdg_output_manager_v1_interface, version);
 
       this->interface[XDG_OUTPUT] = true;
+      listen_monitors();
     } else if (!std::strcmp(interface, zwlr_screencopy_manager_v1_interface.name)) {
       BOOST_LOG(info) << "Found interface: "sv << interface << '(' << id << ") version "sv << version;
       screencopy_manager = (zwlr_screencopy_manager_v1 *) wl_registry_bind(registry, id, &zwlr_screencopy_manager_v1_interface, version);
@@ -665,6 +719,13 @@ namespace wl {
   }
 
   void interface_t::del_interface(wl_registry *registry, uint32_t id) {
+    for (auto &monitor : monitors) {
+      if (!monitor->removed && monitor->registry_id == id) {
+        monitor->removed = true;
+        BOOST_LOG(info) << "Removed Wayland output "sv << monitor->name << '(' << id << ')';
+        return;
+      }
+    }
     BOOST_LOG(info) << "Delete: "sv << id;
   }
 
