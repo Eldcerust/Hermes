@@ -208,6 +208,8 @@ namespace wl {
     // Size in the compositor's logical coordinates (xdg_output); 0 until known.
     int logical_width {0};
     int logical_height {0};
+    // Refresh rate of the mode wl_output reported, in mHz; 0 until known.
+    int refresh_rate {0};
     // Global name from wl_registry, used to match its global_remove.
     std::uint32_t registry_id {0};
     // Kept in the list after unplugging (so pointers do not dangle) but no

@@ -487,23 +487,81 @@ namespace wl {
       return it == head.modes.end() ? nullptr : it->get();
     }
 
+    struct live_head_t {
+      int x, y;
+      int logical_width, logical_height;
+      int mode_width, mode_height;
+      int refresh_rate;
+    };
+
+    /**
+     * @brief The layout xdg-output and wl_output report, keyed by output name.
+     *
+     * Hyprland's wlr-output-management omits current_mode for headless outputs
+     * (and does not list the custom mode in their modes), so that protocol
+     * alone cannot say how wide an existing virtual output is or which mode to
+     * keep it on. A second, ordinary Wayland connection still gets the full
+     * picture through xdg-output and wl_output.
+     */
+    std::map<std::string, live_head_t> live_head_layout() {
+      std::map<std::string, live_head_t> result;
+      for (const auto &monitor : monitors()) {
+        if (monitor->removed || monitor->name.empty()) {
+          continue;
+        }
+        const auto &viewport = monitor->viewport;
+        result[monitor->name] = {
+          viewport.offset_x,
+          viewport.offset_y,
+          monitor->logical_width > 0 ? monitor->logical_width : viewport.width,
+          monitor->logical_height > 0 ? monitor->logical_height : viewport.height,
+          viewport.width,
+          viewport.height,
+          monitor->refresh_rate,
+        };
+      }
+      return result;
+    }
+
     bool apply_configuration(output_control_t &control, output_head_t &virtual_head, int width, int height, int refresh_rate, bool exclusive, bool restore) {
       auto *configuration = zwlr_output_manager_v1_create_configuration(control.manager, control.serial);
       if (!configuration) {
         return false;
       }
 
+      std::map<std::string, live_head_t> live_layout;
+      bool loaded_live_layout = false;
+      const auto live_for = [&](const output_head_t &head) -> const live_head_t * {
+        if (!loaded_live_layout) {
+          live_layout = live_head_layout();
+          loaded_live_layout = true;
+        }
+        const auto it = live_layout.find(head.name);
+        return it == live_layout.end() ? nullptr : &it->second;
+      };
+
       bool valid = true;
       int right_edge = 0;
       for (const auto &head : control.heads) {
-        if (head->enabled && head->current_mode && head.get() != &virtual_head) {
-          // Positions are logical, so the edge has to be logical too. Adding
-          // the mode width instead leaves a gap after a scaled output, which
-          // the cursor cannot cross.
-          int logical_width = 0;
-          int logical_height = 0;
+        if (!head->enabled || head.get() == &virtual_head) {
+          continue;
+        }
+        // Positions are logical, so the edge has to be logical too. Adding
+        // the mode width instead leaves a gap after a scaled output, which
+        // the cursor cannot cross.
+        int left = head->x;
+        int logical_width = 0;
+        int logical_height = 0;
+        if (head->current_mode) {
           logical_size(head->current_mode->width, head->current_mode->height, head->transform, head->scale, logical_width, logical_height);
-          right_edge = std::max(right_edge, head->x + logical_width);
+        } else if (const auto *live = live_for(*head)) {
+          left = live->x;
+          logical_width = live->logical_width;
+        } else if (auto *mode = preferred_or_current_mode(*head)) {
+          logical_size(mode->width, mode->height, head->transform, head->scale, logical_width, logical_height);
+        }
+        if (head->current_mode || logical_width > 0) {
+          right_edge = std::max(right_edge, left + logical_width);
         }
       }
 
@@ -515,6 +573,9 @@ namespace wl {
         int transform = head->transform;
         wl_fixed_t scale = head->scale;
         bool custom_mode = false;
+        int custom_width = width;
+        int custom_height = height;
+        int custom_refresh = refresh_rate;
 
         if (restore) {
           const auto saved = saved_output_layout.find(head->name);
@@ -536,6 +597,20 @@ namespace wl {
           scale = wl_fixed_from_int(1);
         } else if (exclusive) {
           enable = false;
+        } else if (!head->current_mode) {
+          // Keep an output whose current_mode Hyprland did not announce on
+          // the mode it is actually running and where it actually sits.
+          if (const auto *live = live_for(*head); live && live->mode_width > 0 && live->mode_height > 0) {
+            x = live->x;
+            y = live->y;
+            mode = matching_mode(*head, live->mode_width, live->mode_height, live->refresh_rate);
+            if (!mode) {
+              custom_mode = true;
+              custom_width = live->mode_width;
+              custom_height = live->mode_height;
+              custom_refresh = live->refresh_rate > 0 ? live->refresh_rate : refresh_rate;
+            }
+          }
         }
 
         if (!enable) {
@@ -551,7 +626,7 @@ namespace wl {
 
         auto *configured_head = zwlr_output_configuration_v1_enable_head(configuration, head->proxy);
         if (custom_mode) {
-          zwlr_output_configuration_head_v1_set_custom_mode(configured_head, width, height, refresh_rate);
+          zwlr_output_configuration_head_v1_set_custom_mode(configured_head, custom_width, custom_height, custom_refresh);
         } else {
           zwlr_output_configuration_head_v1_set_mode(configured_head, mode->proxy);
         }
@@ -628,6 +703,7 @@ namespace wl {
   ) {
     viewport.width = width;
     viewport.height = height;
+    refresh_rate = refresh;
 
     BOOST_LOG(info) << "Resolution: "sv << width << 'x' << height;
   }
