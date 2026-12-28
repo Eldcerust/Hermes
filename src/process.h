@@ -252,6 +252,12 @@ namespace proc {
   };
 
   /**
+   * @p fps (in mHz) doubled, but only up to @p max_hz and never below @p fps.
+   * A @p max_hz of 0 is no limit.
+   */
+  int doubled_refresh_rate(int fps, uint32_t max_hz);
+
+  /**
    * The mode a client's virtual display gets: the size it asked for with the
    * resolution scale applied, and its frame rate, doubled when the host is set
    * to. Launch and resume must agree on it, or a reconnect changes the display.

@@ -9467,6 +9467,15 @@ namespace VDISPLAY {
     return true;
   }
 
+  uint32_t maxRefreshHz() {
+    hermes_kms::device_t device {};
+    if (selected_backend() != VirtualDisplayBackend::HERMES_KMS || !hermes_kms::open_device(device, false)) {
+      return 0;
+    }
+    hermes_kms::close_device(device);
+    return device.caps.max_refresh_hz;
+  }
+
   bool hermesKmsReportsFrameColor(int render_fd) {
     hermes_kms::caps_t caps {};
     return ::ioctl(render_fd, hermes_kms::ioctl_get_caps, &caps) == 0 &&

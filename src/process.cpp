@@ -214,6 +214,11 @@ namespace proc {
     return "the host default";
   }
 
+  int doubled_refresh_rate(int fps, uint32_t max_hz) {
+    const int doubled = fps * 2;
+    return max_hz ? std::max(fps, std::min(doubled, static_cast<int>(max_hz) * 1000)) : doubled;
+  }
+
   virtual_display_mode_t virtual_display_mode(const ctx_t &app, const rtsp_stream::launch_session_t &launch_session) {
     virtual_display_mode_t mode {
       .width = static_cast<uint32_t>(launch_session.width ? launch_session.width : 1920),
@@ -233,7 +238,7 @@ namespace proc {
       mode.fps *= 1000;
     }
     if (config::video.double_refreshrate) {
-      mode.fps *= 2;
+      mode.fps = doubled_refresh_rate(mode.fps, VDISPLAY::maxRefreshHz());
     }
     return mode;
   }
