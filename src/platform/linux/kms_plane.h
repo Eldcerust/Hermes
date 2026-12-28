@@ -6,9 +6,37 @@
 
 // standard includes
 #include <chrono>
+#include <cmath>
 #include <optional>
+#include <span>
+
+// platform includes
+#include <xf86drmMode.h>
+
+// local includes
+#include "cuda_pixel.h"
 
 namespace platf::kms {
+  /**
+   * @brief Whether a CRTC's GAMMA_LUT turns gamma 2.2 into PQ.
+   *
+   * KWin can draw an HDR monitor's picture in gamma 2.2 and leave the PQ
+   * conversion to this table, so the captured framebuffer is not PQ yet.
+   * Mutter fills the table in HDR too, but with a nearly straight line.
+   * @param lut The table. Its last entry is the monitor's peak in PQ.
+   */
+  inline bool is_gamma_to_pq(std::span<const drm_color_lut> lut) {
+    const auto pq = [&](std::size_t index) {
+      return lut[index].green / 65535.0f;
+    };
+    const float peak = cuda::pixel::pq_to_light(pq(lut.size() - 1));
+    const auto matches = [&](std::size_t index) {
+      const float light = peak * std::pow(index / (lut.size() - 1.0f), 2.2f);
+      return std::abs(pq(index) - cuda::pixel::light_to_pq(light)) < 0.01f;
+    };
+    return peak > 0.0f && matches(lut.size() / 4) && matches(lut.size() / 2);
+  }
+
   /**
    * @brief Decides when a captured plane that has lost its framebuffer should be picked again.
    *
