@@ -410,6 +410,11 @@ namespace system_tray {
     notify("Stream could not start", std::move(text), "idle", "open_ui");
   }
 
+  void update_tray_stream_warning(std::string text) {
+    std::lock_guard lock {state_mutex};
+    notify("Stream Warning", displayable(std::move(text), max_reason_size), "playing");
+  }
+
   void update_tray_require_pin() {
     std::lock_guard lock {state_mutex};
     tray_icon = "idle";

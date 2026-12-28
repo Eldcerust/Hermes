@@ -5,6 +5,7 @@
 // standard includes
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -44,6 +45,7 @@
 #include "src/logging.h"
 #include "src/platform/common.h"
 #include "src/round_robin.h"
+#include "src/system_tray.h"
 #include "src/utility.h"
 #include "src/video.h"
 #include "vaapi.h"
@@ -1412,7 +1414,35 @@ namespace platf {
           BOOST_LOG(warning) << "No KMS cursor plane found. Cursor may not be displayed while streaming!"sv;
         }
 
+        if (!config.encoder_probe && is_hdr()) {
+          warn_if_not_pq_yet();
+        }
+
         return 0;
+      }
+
+      void warn_if_not_pq_yet() {
+        const auto lut_blob_id = card.prop_value_by_name(card.crtc_props(crtc_id), "GAMMA_LUT"sv);
+        if (!lut_blob_id || *lut_blob_id == 0) {
+          return;
+        }
+
+        prop_blob_t lut = drmModeGetPropertyBlob(card.fd.el, *lut_blob_id);
+        if (!lut || !kms::is_gamma_to_pq({(const drm_color_lut *) lut->data, lut->length / sizeof(drm_color_lut)})) {
+          return;
+        }
+
+        const auto text =
+          "This HDR monitor's colours are wrong in the stream: too dark, with highlights too bright. "
+          "In Plasma's System Settings, under Display & Monitor, set the monitor's Color accuracy to \"Prefer color accuracy\"."s;
+        BOOST_LOG(warning) << text;
+#if defined HERMES_TRAY && HERMES_TRAY >= 1
+        // Capture is opened several times per stream; once per run of Hermes is enough.
+        static std::atomic_flag notified;
+        if (!notified.test_and_set()) {
+          system_tray::update_tray_stream_warning(text);
+        }
+#endif
       }
 
       bool is_hdr() {
