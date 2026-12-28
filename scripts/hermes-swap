@@ -96,19 +96,36 @@ EOF
 }
 
 cmd_status() {
-  local mode pid exe active caps
+  local mode pid exe active caps started started_usec bin_mtime stale_note
   mode="$(active_mode)"
   active="$(systemctl --user show hermes -p ActiveState --value 2>/dev/null || echo unknown)"
   pid="$(systemctl --user show hermes -p MainPID --value 2>/dev/null || echo 0)"
+  started="$(systemctl --user show hermes -p ActiveEnterTimestamp --value 2>/dev/null || echo unknown)"
+  started_usec="$(systemctl --user show hermes -p ActiveEnterTimestampMonotonic --value 2>/dev/null || echo 0)"
   exe="none"
   if [[ "$pid" =~ ^[0-9]+$ ]] && (( pid > 0 )) && [[ -L "/proc/$pid/exe" ]]; then
-    exe="$(readlink -f "/proc/$pid/exe" 2>/dev/null || echo unknown)"
+    if ! exe="$(readlink -f "/proc/$pid/exe" 2>/dev/null)"; then
+      exe="$(systemctl --user show hermes -p ExecStart --value 2>/dev/null | sed -n 's/.*path=\([^ ;]*\).*/\1/p') (pid $pid; /proc exe hidden by file caps)"
+    fi
   fi
   caps="$(getcap "$FORK_BIN" 2>/dev/null || echo 'missing')"
 
+  stale_note=""
+  if [[ "$mode" == "hermes-fork" && "$active" == "active" && -f "$FORK_BIN" ]]; then
+    local started_epoch
+    started_epoch="$(date -d "$started" +%s 2>/dev/null || echo 0)"
+    bin_mtime="$(stat -c %Y "$FORK_BIN" 2>/dev/null || echo 0)"
+    if (( started_epoch > 0 && bin_mtime > started_epoch )); then
+      stale_note="STALE (binary rebuilt $(date -d "@$bin_mtime" '+%F %T %Z') after service started $started — restart hermes.service!)"
+    fi
+  fi
+
   echo "Mode:       $mode"
-  echo "Service:    $active (PID $pid)"
+  echo "Service:    $active (PID $pid, started $started)"
   echo "Running:    $exe"
+  if [[ -n "$stale_note" ]]; then
+    echo "Status:     $stale_note"
+  fi
   echo "Stock bin:  $STOCK_BIN ($(getcap "$STOCK_BIN" 2>/dev/null | awk '{print $2}' || echo none))"
   echo "Fork bin:   $FORK_BIN (${caps#"$FORK_BIN "})"
   echo "Stock conf: $STOCK_CONF"
@@ -172,6 +189,9 @@ cmd_rebuild() {
   )
   echo "Updated $FORK_BIN"
   check_caps || true
+  if [[ "$(active_mode)" == "hermes-fork" ]] && [[ "$(systemctl --user is-active hermes.service 2>/dev/null || true)" == "active" ]]; then
+    echo "Note: hermes.service is still running the previous binary. Run 'hermes-swap fork' once no stream is active (or '--force' to restart immediately)."
+  fi
 }
 
 CMD="${1:-status}"
