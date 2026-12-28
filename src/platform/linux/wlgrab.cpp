@@ -154,6 +154,10 @@ namespace wl {
                            << " is not enabled by the compositor; refusing to capture a physical monitor."sv;
           return -1;
         }
+        // Take the monitor pointer before any roundtrip below: a new output
+        // appearing during the roundtrip can reallocate interface.monitors,
+        // invalidating an iterator into that vector.
+        monitor = monitor_it->get();
         if (hyprland_headless) {
           // A Hyprland config reload drops the runtime monitor rule that pins
           // this output to the client's mode, resetting it to 1080p. Restore
@@ -161,7 +165,6 @@ namespace wl {
           VDISPLAY::ensureHyprlandOutputMode(display_name);
           display.roundtrip();
         }
-        monitor = monitor_it->get();
         BOOST_LOG(info) << "Selected Wayland "sv << backend_label << " output " << connector;
       }
 
