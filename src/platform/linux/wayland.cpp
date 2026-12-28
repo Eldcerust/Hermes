@@ -14,6 +14,8 @@
 #include <cstring>
 #include <map>
 #include <memory>
+#include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <utility>
@@ -129,6 +131,54 @@ namespace wl {
       });
     }
     return layout;
+  }
+
+  std::vector<int> number_outputs(std::map<std::string, int> &known, const std::vector<std::string> &names) {
+    std::vector<int> numbers(names.size(), -1);
+    std::set<int> taken;
+    std::set<std::string> seen;
+
+    // Outputs seen before go first, so that a new one cannot take their number.
+    for (std::size_t i = 0; i < names.size(); ++i) {
+      const auto it = known.find(names[i]);
+      if (it != known.end() && seen.insert(names[i]).second && taken.insert(it->second).second) {
+        numbers[i] = it->second;
+      }
+    }
+
+    int next = 0;
+    for (std::size_t i = 0; i < names.size(); ++i) {
+      if (numbers[i] >= 0) {
+        continue;
+      }
+      while (!taken.insert(next).second) {
+        ++next;
+      }
+      numbers[i] = next;
+      // An unnamed output, or a second one of the same name, cannot be recognised later.
+      if (!names[i].empty() && seen.insert(names[i]).second) {
+        // The number belongs to this output from now on, not to an absent one.
+        std::erase_if(known, [next](const auto &entry) {
+          return entry.second == next;
+        });
+        known[names[i]] = next;
+      }
+    }
+    return numbers;
+  }
+
+  std::vector<int> monitor_numbers(const std::vector<std::unique_ptr<monitor_t>> &monitors) {
+    static std::mutex mutex;
+    static std::map<std::string, int> known;
+
+    std::vector<std::string> names;
+    names.reserve(monitors.size());
+    for (const auto &monitor : monitors) {
+      names.push_back(monitor->name);
+    }
+
+    std::lock_guard lock {mutex};
+    return number_outputs(known, names);
   }
 
   // Helper to call C++ method from wayland C callback
