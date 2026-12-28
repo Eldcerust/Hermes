@@ -1191,6 +1191,43 @@ namespace VDISPLAY {
   std::string getHyprlandOutputName(const std::string &displayName);
 
   /**
+   * @brief Whether a Hyprland monitor currently runs the geometry a client
+   *        asked for.
+   *
+   * Hyprland reports its refresh rate in Hz, rounded by the compositor, while
+   * Hermes carries the requested rate in mHz. Width and height must match
+   * exactly; a refresh difference of half a hertz or less counts as the same
+   * mode so floating-point rounding in a mode does not cause a needless
+   * reconfiguration. A missing rate on either side is ignored.
+   *
+   * Exposed so the comparison can be tested without a running compositor.
+   */
+  bool hyprlandHeadlessModeMatches(
+    int current_width,
+    int current_height,
+    double current_refresh_hz,
+    int requested_width,
+    int requested_height,
+    int requested_refresh_mhz
+  );
+
+  /**
+   * @brief Restore a Hyprland headless output's requested mode after a config
+   *        reload.
+   *
+   * Hyprland discards runtime monitor rules on every config reload, so an
+   * output pinned with hl.monitor() falls back to Hyprland's default 1080p
+   * mode. Capture calls this while reinitialising after a layout change: when
+   * the output is no longer at the mode the client negotiated, it re-pins the
+   * rule and waits briefly for Hyprland to publish the requested geometry.
+   *
+   * @return true when the output already matched or was restored; false when
+   *         this is not a Hyprland headless output, the mode could not be read
+   *         or re-applied, or Hyprland did not settle within the wait.
+   */
+  bool ensureHyprlandOutputMode(const std::string &displayName);
+
+  /**
    * @brief Get the DRM card index for an EVDI display.
    * @param displayName The name of the EVDI display.
    * @return The card index, or -1 if not found or not an EVDI display.

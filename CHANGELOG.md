@@ -37,6 +37,10 @@ run `scripts/bump-version.sh <major|minor|patch>` — it moves everything under
   the details to include.
 
 ### Fixed
+- On Hyprland, a config reload (for example one that disables a
+  physical monitor) no longer resets streaming virtual outputs to
+  1080p. Hermes notices the output was reset and restores the mode the
+  client negotiated.
 - Allow `capture = wlr` (`wlr-screencopy`) for Hermes-KMS virtual displays on the host's own desktop (SDR only) instead of forcing driver KMS capture, and keep their connector names resolvable across Wayland capture restarts.
 - Cancelling a start in Hestia no longer makes the next start fail with
   "Another client is still completing its RTSP handshake" for ten seconds.

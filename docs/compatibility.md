@@ -279,6 +279,12 @@ not work on a config using the non-legacy parser**; it answers `keyword can't
 work with non-legacy parsers. Use eval.` That is why the mode goes through
 wlr-output-management instead, which is also the path Hermes already had.
 
+Hyprland discards runtime monitor rules on a config reload, so a reload (for
+example one that disables a physical monitor) puts a headless output back on
+Hyprland's default 1080p mode. Capture notices the output changed while
+reinitialising and re-pins the mode the client negotiated, so the stream keeps
+its resolution and refresh rate across the reload.
+
 Hermes-KMS and EVDI remain unusable on Hyprland for the reasons below, so
 `selected_backend()` routes Hyprland to the headless path regardless of the
 configured backend.
