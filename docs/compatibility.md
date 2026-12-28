@@ -225,6 +225,15 @@ applies. The container image in `packaging/container` runs Hermes on a headless
 sway session. They also implement `wlr-screencopy`, so the `wlgrab` capture
 backend is available there in addition to Hermes-KMS.
 
+**The pointer follows layout changes on the Wayland capture path.** An absolute
+pointer spans the bounding box of all enabled outputs in logical coordinates,
+so Wayland capture measures the desktop in those units. Outputs are watched
+for the whole stream, including ones that appear later: when a monitor is
+plugged in, switched off, moved or resized during a stream, capture
+reinitialises once, measures the desktop again and republishes the touch
+port. Without that, a session that started before its neighbour existed kept
+mapping its pointer against the old bounding box.
+
 ### Hyprland — verified through its own headless output
 
 **Verified 2026-08-23** on CachyOS, kernel 7.1.8-1-cachyos, Hyprland 0.56.2-1,

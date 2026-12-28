@@ -19,7 +19,10 @@
 
   #include <src/platform/linux/wayland.h>
 
+  #include <chrono>
   #include <cmath>
+  #include <cstdlib>
+  #include <string>
   #include <vector>
 
 namespace {
@@ -145,6 +148,58 @@ TEST_F(WaylandLiveLayoutTest, TheEnvelopeCoversEveryOutputTheCompositorHas) {
     EXPECT_LE(output.logical.y + output.logical.height, envelope.y + envelope.height)
       << output.name << " runs past the bottom edge of the envelope";
   }
+}
+
+TEST_F(WaylandLiveLayoutTest, AOutputComingAndGoingChangesTheLayoutSignature) {
+  // The bug this guards: a client that joined first kept the desktop envelope
+  // it measured at init, so when a second client's output appeared (or an
+  // earlier one went away) its absolute pointer was mapped against a layout
+  // that no longer existed. The capture path now compares layout signatures
+  // around dispatching events and reinitialises when one changes; drive a
+  // real compositor output away and back to prove the events arrive and the
+  // signature moves with them.
+  using namespace std::chrono_literals;
+
+  if (!std::getenv("SWAYSOCK")) {
+    GTEST_SKIP() << "No sway IPC socket to move outputs with";
+  }
+  if (std::system("swaymsg -t get_outputs >/dev/null 2>&1") != 0) {
+    GTEST_SKIP() << "swaymsg cannot talk to the compositor";
+  }
+  if (outputs.size() < 2) {
+    GTEST_SKIP() << "Disabling the only output would take the compositor down with it";
+  }
+
+  const auto &victim = outputs.back();
+  const auto initial = wl::layout_signature(interface.monitors);
+  ASSERT_FALSE(initial.empty());
+
+  const auto wait_for_change = [&](const std::vector<wl::monitor_layout_t> &known) {
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    while (std::chrono::steady_clock::now() < deadline) {
+      display.dispatch(100ms);
+      if (wl::layout_signature(interface.monitors) != known) {
+        return true;
+      }
+    }
+    return wl::layout_signature(interface.monitors) != known;
+  };
+
+  ASSERT_EQ(std::system(("swaymsg output '" + victim.name + "' disable").c_str()), 0);
+  const bool saw_removal = wait_for_change(initial);
+  const auto disabled = wl::layout_signature(interface.monitors);
+
+  // Whatever the first half showed, bring the output back for the other
+  // cases sharing this compositor.
+  EXPECT_EQ(std::system(("swaymsg output '" + victim.name + "' enable").c_str()), 0);
+  const bool saw_return = wait_for_change(disabled);
+  EXPECT_EQ(
+    std::system(("swaymsg output '" + victim.name + "' position " + std::to_string(victim.logical.x) + " " + std::to_string(victim.logical.y)).c_str()),
+    0
+  );
+
+  EXPECT_TRUE(saw_removal) << "Disabling " << victim.name << " never changed the layout signature";
+  EXPECT_TRUE(saw_return) << "Re-enabling " << victim.name << " never changed the layout signature";
 }
 
 TEST_F(WaylandLiveLayoutTest, EveryOutputMapsInsideItsOwnCapturePixels) {
