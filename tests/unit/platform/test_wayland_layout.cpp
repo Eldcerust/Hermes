@@ -175,4 +175,41 @@ TEST(WaylandLayoutSignature, NoticesAnOutputReplacedInTheSameRectangle) {
   EXPECT_EQ(rects_after[0].width, rects_before[0].width);
 }
 
+using numbers_t = std::vector<int>;
+
+TEST(WaylandMonitorNumbers, TheFirstListingCountsInTheOrderOfTheCompositor) {
+  std::map<std::string, int> known;
+  EXPECT_EQ(wl::number_outputs(known, {"DP-2", "DP-1", "HDMI-A-1"}), (numbers_t {0, 1, 2}));
+}
+
+TEST(WaylandMonitorNumbers, TheOthersKeepTheirNumberWhenOneIsUnplugged) {
+  std::map<std::string, int> known;
+  wl::number_outputs(known, {"DP-2", "DP-1", "HDMI-A-1"});
+  EXPECT_EQ(wl::number_outputs(known, {"DP-1", "HDMI-A-1"}), (numbers_t {1, 2}));
+  // The compositor lists a returning output last.
+  EXPECT_EQ(wl::number_outputs(known, {"DP-1", "HDMI-A-1", "DP-2"}), (numbers_t {1, 2, 0}));
+}
+
+TEST(WaylandMonitorNumbers, OutputsThatLeftTogetherComeBackInAnyOrder) {
+  std::map<std::string, int> known;
+  wl::number_outputs(known, {"DP-2", "DP-1"});
+  wl::number_outputs(known, {});
+  EXPECT_EQ(wl::number_outputs(known, {"DP-1"}), (numbers_t {1}));
+  EXPECT_EQ(wl::number_outputs(known, {"DP-1", "DP-2"}), (numbers_t {1, 0}));
+}
+
+TEST(WaylandMonitorNumbers, AReplacementTakesTheFreeNumber) {
+  std::map<std::string, int> known;
+  wl::number_outputs(known, {"DP-1"});
+  EXPECT_EQ(wl::number_outputs(known, {"HDMI-A-1"}), (numbers_t {0}));
+  // DP-1 is back, but its number is in use now.
+  EXPECT_EQ(wl::number_outputs(known, {"DP-1", "HDMI-A-1"}), (numbers_t {1, 0}));
+}
+
+TEST(WaylandMonitorNumbers, OutputsWithoutTheirOwnNameStillGetDifferentNumbers) {
+  std::map<std::string, int> known;
+  EXPECT_EQ(wl::number_outputs(known, {"", "DP-1", "", "DP-1"}), (numbers_t {0, 1, 2, 3}));
+  EXPECT_EQ(known.size(), 1u);
+}
+
 #endif  // HERMES_BUILD_WAYLAND

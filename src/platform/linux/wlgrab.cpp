@@ -7,6 +7,7 @@
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <thread>
 
 // local includes
@@ -125,11 +126,12 @@ namespace wl {
 
       const bool named_virtual = display_name.rfind("VIRTUAL-", 0) == 0 || VDISPLAY::isHermesKmsDisplay(display_name) || VDISPLAY::isEvdiDisplay(display_name);
       if (!display_name.empty() && !named_virtual) {
-        // Not a virtual display, parse as numeric index
-        auto streamedMonitor = util::from_view(display_name);
+        // Not a virtual display, so a number from wl_display_names()
+        const auto numbers = monitor_numbers(interface.monitors);
+        const auto number_it = std::ranges::find(numbers, util::from_view(display_name));
 
-        if (streamedMonitor >= 0 && streamedMonitor < interface.monitors.size()) {
-          monitor = interface.monitors[streamedMonitor].get();
+        if (number_it != numbers.end()) {
+          monitor = interface.monitors[number_it - numbers.begin()].get();
         }
       } else if (named_virtual) {
         // A Hyprland headless output is named by the compositor, not by a DRM
@@ -622,12 +624,17 @@ namespace platf {
 
     BOOST_LOG(info) << "-------- Start of Wayland monitor list --------"sv;
 
-    for (int x = 0; x < interface.monitors.size(); ++x) {
-      auto monitor = interface.monitors[x].get();
+    // Listed by number, so the order does not change either when an output comes back.
+    std::map<int, const wl::monitor_t *> numbered;
+    const auto numbers = wl::monitor_numbers(interface.monitors);
+    for (std::size_t x = 0; x < interface.monitors.size(); ++x) {
+      numbered.emplace(numbers[x], interface.monitors[x].get());
+    }
 
-      BOOST_LOG(info) << "Monitor " << x << " is "sv << monitor->name << ": "sv << monitor->description;
+    for (const auto &[number, monitor] : numbered) {
+      BOOST_LOG(info) << "Monitor " << number << " is "sv << monitor->name << ": "sv << monitor->description;
 
-      display_names.emplace_back(std::to_string(x));
+      display_names.emplace_back(std::to_string(number));
     }
 
     const auto envelope = wl::desktop_envelope(wl::output_rects(interface.monitors));

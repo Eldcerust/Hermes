@@ -22,6 +22,7 @@
   #include <chrono>
   #include <cmath>
   #include <cstdlib>
+  #include <map>
   #include <string>
   #include <vector>
 
@@ -200,6 +201,42 @@ TEST_F(WaylandLiveLayoutTest, AOutputComingAndGoingChangesTheLayoutSignature) {
 
   EXPECT_TRUE(saw_removal) << "Disabling " << victim.name << " never changed the layout signature";
   EXPECT_TRUE(saw_return) << "Re-enabling " << victim.name << " never changed the layout signature";
+}
+
+TEST_F(WaylandLiveLayoutTest, AMonitorKeepsItsNumberWhenAnEarlierOneGoesAway) {
+  // Captures restart when the layout changes and then look for their monitor
+  // by number. Numbered by position, the last output would move up here and a
+  // stream of it would end up on another screen.
+  if (!std::getenv("SWAYSOCK") || std::system("swaymsg -t get_outputs >/dev/null 2>&1") != 0) {
+    GTEST_SKIP() << "No sway to move outputs with";
+  }
+  if (outputs.size() < 2) {
+    GTEST_SKIP() << "Disabling the only output would take the compositor down with it";
+  }
+
+  const auto numbered = []() {
+    std::map<std::string, int> result;
+    const auto present = wl::monitors();
+    const auto numbers = wl::monitor_numbers(present);
+    for (std::size_t i = 0; i < present.size(); ++i) {
+      result[present[i]->name] = numbers[i];
+    }
+    return result;
+  };
+
+  const auto &victim = outputs.front();
+  const auto before = numbered();
+  ASSERT_EQ(before.size(), outputs.size());
+
+  ASSERT_EQ(std::system(("swaymsg output '" + victim.name + "' disable").c_str()), 0);
+  const auto without = numbered();
+  EXPECT_EQ(std::system(("swaymsg output '" + victim.name + "' enable position " + std::to_string(victim.logical.x) + " " + std::to_string(victim.logical.y)).c_str()), 0);
+  const auto after = numbered();
+
+  auto expected = before;
+  expected.erase(victim.name);
+  EXPECT_EQ(without, expected) << "the others keep their numbers while " << victim.name << " is gone";
+  EXPECT_EQ(after, before) << victim.name << " gets its number back";
 }
 
 TEST_F(WaylandLiveLayoutTest, EveryOutputMapsInsideItsOwnCapturePixels) {

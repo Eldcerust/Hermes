@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <string>
 #include <vector>
 
 #ifdef HERMES_BUILD_WAYLAND
@@ -404,6 +405,26 @@ namespace wl {
    * the desktop envelope it measured at init has gone stale.
    */
   std::vector<monitor_layout_t> layout_signature(const std::vector<std::unique_ptr<monitor_t>> &monitors);
+
+  /**
+   * @brief Give each output a number that stays with it.
+   *
+   * Displays are listed and selected by number. The compositor's order alone
+   * is not enough for that: every output after a removed one moves up, and a
+   * capture that restarts then finds another output under its number.
+   *
+   * An output seen before keeps its number, also after it was gone for a
+   * while. A new one gets the lowest number no present output has, so the
+   * first listing counts from 0 in the compositor's order.
+   *
+   * @param known The numbers given so far, by output name. Updated.
+   * @param names The outputs present now, in the compositor's order.
+   * @return The number of each entry of names.
+   */
+  std::vector<int> number_outputs(std::map<std::string, int> &known, const std::vector<std::string> &names);
+
+  /** The numbers of these outputs, remembered for as long as Hermes runs. */
+  std::vector<int> monitor_numbers(const std::vector<std::unique_ptr<monitor_t>> &monitors);
 
   /**
    * Configure a virtual output through wlroots' output-management protocol.
