@@ -48,7 +48,6 @@ namespace platf {
         }
         memory_type = memory;
         frame_rate = config.framerate;
-        ten_bit_pyrowave = config.videoFormat == video::PYROWAVE_VIDEO_FORMAT && config.dynamicRange > 0;
         pipewire_socket = config.kwin_pipewire_socket;
         std::string error;
         connection = kwin::connection_t::open(
@@ -218,9 +217,9 @@ namespace platf {
 
 #ifdef HAVE_PYROWAVE
       std::unique_ptr<avcodec_encode_device_t> make_pyrowave_encode_device() override {
-        // Only Vulkan captures into GPU buffers here. 8-bit streams keep the
-        // conversion they always had; there is none for 10 bits on the CPU.
-        if (!ten_bit_pyrowave || memory_type == mem_type_e::vulkan) {
+        // Only Vulkan captures into GPU buffers here. For every other encoder,
+        // VAAPI and NVENC included, the frames are in system memory.
+        if (memory_type == mem_type_e::vulkan) {
           return nullptr;
         }
         return pyrowave::make_ram_encode_device(width, height);
@@ -254,7 +253,6 @@ namespace platf {
     private:
       mem_type_e memory_type {mem_type_e::system};
       std::uint32_t frame_rate {};
-      bool ten_bit_pyrowave {};
       std::string pipewire_socket;
       std::optional<kwin::dma_buf_config_t> dma_buf;
       vulkan::capture_sync_t sync {vulkan::capture_sync_t::leased_foreign};
